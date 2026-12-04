@@ -49,6 +49,21 @@ ignore = [
   # rustls/aws-lc-rs — unaffected — so an attacker is not positioned to time the
   # server's RSA private-key operations. Revisit on each IronRDP pin bump.
   "RUSTSEC-2023-0071",
+  # RUSTSEC-2026-0620 — Scalar multiplication arithmetic bug in the x86_64
+  # AVX-512 backend of `curve25519-dalek` (1.1.0..=5.0.0, patched in 5.1.0).
+  # Reached transitively through picky (=7.0.0-rc.25) / sspi (0.21.3) /
+  # ed25519-dalek / x25519-dalek under the pinned IronRDP rev (fd3798d3),
+  # where picky and sspi hard-pin `curve25519-dalek = "=5.0.0-rc.1"`.
+  # Accepted risk because: (1) per the advisory, `4.2.0..=5.0.0-rc.1` is only
+  # affected when compiled on nightly with
+  # `--cfg curve25519_dalek_backend="unstable_avx512"` — macrdp builds on
+  # stable Rust (1.95.0) for macOS / Apple Silicon without that cfg, so the
+  # vulnerable backend is never compiled; (2) serial, fiat, and AVX2 backends
+  # (and x25519-dalek) are unaffected; (3) upgrading to curve25519-dalek 5.1.0
+  # requires bumping the IronRDP pin (0.13 -> 0.14) and porting vendored
+  # ironrdp-egfx. Remove this ignore when syncing to IronRDP 0.14 /
+  # picky 7.0.0-rc.27+.
+  "RUSTSEC-2026-0620",
 ]
 
 [bans]
