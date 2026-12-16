@@ -436,7 +436,7 @@ pub fn audit_accept(ip: IpAddr, port: u16) {
         tracing::info!(
             target: "macrdp::audit",
             schema_version = AUDIT_SCHEMA_VERSION,
-            macrdp_version = env!("CARGO_PKG_VERSION"),
+            macrdp_version = env!("MACRDP_APP_VERSION"),
             host = host(),
             event = "accept",
             src_ip = %ip,
@@ -455,7 +455,7 @@ pub fn audit_reject(ip: IpAddr, decision: Decision) {
             tracing::warn!(
                 target: "macrdp::audit",
                 schema_version = AUDIT_SCHEMA_VERSION,
-                macrdp_version = env!("CARGO_PKG_VERSION"),
+                macrdp_version = env!("MACRDP_APP_VERSION"),
                 host = host(),
                 event = "reject",
                 reason = "rate_limit",
@@ -467,7 +467,7 @@ pub fn audit_reject(ip: IpAddr, decision: Decision) {
             tracing::warn!(
                 target: "macrdp::audit",
                 schema_version = AUDIT_SCHEMA_VERSION,
-                macrdp_version = env!("CARGO_PKG_VERSION"),
+                macrdp_version = env!("MACRDP_APP_VERSION"),
                 host = host(),
                 event = "reject",
                 reason = "lockout",
@@ -479,7 +479,7 @@ pub fn audit_reject(ip: IpAddr, decision: Decision) {
             tracing::warn!(
                 target: "macrdp::audit",
                 schema_version = AUDIT_SCHEMA_VERSION,
-                macrdp_version = env!("CARGO_PKG_VERSION"),
+                macrdp_version = env!("MACRDP_APP_VERSION"),
                 host = host(),
                 event = "reject",
                 reason = "ip_not_allowed",
@@ -498,7 +498,7 @@ pub fn audit_disconnect(ip: IpAddr, port: u16, duration: Duration, outcome: Outc
         tracing::info!(
             target: "macrdp::audit",
             schema_version = AUDIT_SCHEMA_VERSION,
-            macrdp_version = env!("CARGO_PKG_VERSION"),
+            macrdp_version = env!("MACRDP_APP_VERSION"),
             host = host(),
             event = "disconnect",
             src_ip = %ip,
@@ -566,7 +566,7 @@ pub fn audit_auth(ip: IpAddr, port: u16, success: bool, reason: Option<&str>) {
         tracing::info!(
             target: "macrdp::audit",
             schema_version = AUDIT_SCHEMA_VERSION,
-            macrdp_version = env!("CARGO_PKG_VERSION"),
+            macrdp_version = env!("MACRDP_APP_VERSION"),
             host = host(),
             event = "auth",
             src_ip = %ip,
@@ -580,7 +580,7 @@ pub fn audit_auth(ip: IpAddr, port: u16, success: bool, reason: Option<&str>) {
         tracing::warn!(
             target: "macrdp::audit",
             schema_version = AUDIT_SCHEMA_VERSION,
-            macrdp_version = env!("CARGO_PKG_VERSION"),
+            macrdp_version = env!("MACRDP_APP_VERSION"),
             host = host(),
             event = "auth",
             src_ip = %ip,
@@ -615,7 +615,7 @@ pub fn audit_fingerprint(
     tracing::info!(
         target: "macrdp::audit",
         schema_version = AUDIT_SCHEMA_VERSION,
-        macrdp_version = env!("CARGO_PKG_VERSION"),
+        macrdp_version = env!("MACRDP_APP_VERSION"),
         host = host(),
         event = "fingerprint",
         src_ip = %ip,

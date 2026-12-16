@@ -7,9 +7,81 @@
 //
 // Symptom if you drop this: `dyld: Library not loaded: @rpath/libswift_Concurrency.dylib`.
 
+use std::path::Path;
 use std::process::Command;
 
+fn emit_app_version() {
+    println!("cargo:rerun-if-changed=VERSION");
+    println!("cargo:rerun-if-env-changed=MACRDP_VERSION");
+
+    if Path::new(".git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
+        if let Ok(head) = std::fs::read_to_string(".git/HEAD") {
+            if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
+                let full_ref = Path::new(".git").join(ref_path);
+                if full_ref.exists() {
+                    println!("cargo:rerun-if-changed={}", full_ref.display());
+                }
+            }
+        }
+        if Path::new(".git/packed-refs").exists() {
+            println!("cargo:rerun-if-changed=.git/packed-refs");
+        }
+    }
+
+    let base = std::fs::read_to_string("VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("CARGO_PKG_VERSION").ok())
+        .unwrap_or_else(|| "0.0.0".to_string());
+
+    let from_env = std::env::var("MACRDP_VERSION")
+        .ok()
+        .map(|v| v.trim().strip_prefix('v').unwrap_or(v.trim()).to_string())
+        .filter(|raw| {
+            !raw.is_empty()
+                && raw.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && raw.contains('.')
+                && raw
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        });
+
+    let display_version = if let Some(v) = from_env {
+        v
+    } else {
+        let exact_tag = Command::new("git")
+            .args(["describe", "--tags", "--exact-match", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+        if exact_tag.as_deref() == Some(base.as_str())
+            || exact_tag.as_deref() == Some(format!("v{base}").as_str())
+        {
+            base
+        } else {
+            let sha = Command::new("git")
+                .args(["rev-parse", "--short=7", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            match sha {
+                Some(sha) => format!("{base}+{sha}"),
+                None => base,
+            }
+        }
+    };
+
+    println!("cargo:rustc-env=MACRDP_APP_VERSION={display_version}");
+}
+
 fn main() {
+    emit_app_version();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }

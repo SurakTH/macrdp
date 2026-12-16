@@ -25,6 +25,7 @@ ensure_macrdp_release() {
     for manifest in \
       "$project_dir/Cargo.toml" \
       "$project_dir/Cargo.lock" \
+      "$project_dir/VERSION" \
       "$project_dir/build.rs" \
       "$project_dir/rust-toolchain.toml"; do
       if [[ -e "$manifest" && "$manifest" -nt "$binary" ]]; then

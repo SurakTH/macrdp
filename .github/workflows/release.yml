@@ -143,6 +143,8 @@ jobs:
 
       - name: Build release binary
         shell: bash
+        env:
+          MACRDP_VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           set -euo pipefail
           cargo build --release --locked --target "${{ matrix.target }}"
@@ -216,6 +218,8 @@ jobs:
         # "install" copy lands somewhere writable; the canonical staged bundle is
         # target/macrdp.app, which is what we package.
         shell: bash
+        env:
+          MACRDP_VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           set -euo pipefail
           mkdir -p target/release
@@ -227,10 +231,14 @@ jobs:
             || { echo "app-switcher HUD helper not embedded in the app"; exit 1; }
           test -f "target/macrdp.app/Contents/Resources/macrdpshield" \
             || { echo "shield-window helper not embedded in the app"; exit 1; }
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' target/macrdp.app/Contents/Info.plist)" \
+            || { echo "MacRDPDisplayVersion missing from macrdp.app Info.plist"; exit 1; }
           codesign --verify --deep --strict target/macrdp.app
 
       - name: Assemble macrdp Controller.app (ad-hoc signed)
         shell: bash
+        env:
+          MACRDP_VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           set -euo pipefail
           APP_DIR="$RUNNER_TEMP/controllerout" CODESIGN_IDENTITY="-" gui/make-tray-app.sh
@@ -238,6 +246,12 @@ jobs:
             || { echo "Controller executable not embedded in the app"; exit 1; }
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' \
             "target/macrdp Controller.app/Contents/Info.plist")" = "macrdp Controller"
+          CTRL_VER="$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' \
+            "target/macrdp Controller.app/Contents/Info.plist")"
+          APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' \
+            target/macrdp.app/Contents/Info.plist)"
+          test -n "$CTRL_VER" && test "$CTRL_VER" = "$APP_VER" \
+            || { echo "Controller ($CTRL_VER) and server ($APP_VER) versions disagree"; exit 1; }
           codesign --verify --strict "target/macrdp Controller.app"
 
       - name: Stage app artifact

@@ -36,10 +36,12 @@ fi
 BUNDLE_PREFIX="${BUNDLE_PREFIX:-io.github.surakth}"
 BUNDLE_ID="$BUNDLE_PREFIX.macrdp"
 
-VERSION="$(grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)"
-[ -n "$VERSION" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+VERSION="$("$REPO_ROOT/scripts/app-version.sh" --short)"
+DISPLAY_VERSION="$("$REPO_ROOT/scripts/app-version.sh" --display)"
+GIT_COMMIT="$("$REPO_ROOT/scripts/app-version.sh" --commit)"
+[ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
 
-echo "==> macrdp.app v$VERSION  (id: $BUNDLE_ID, identity: $IDENTITY, install: $APP_DIR)"
+echo "==> macrdp.app v$DISPLAY_VERSION  (bundle: $VERSION, id: $BUNDLE_ID, identity: $IDENTITY, install: $APP_DIR)"
 
 # 1. Build the release binary (native target).
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
@@ -56,7 +58,10 @@ echo "==> staging bundle at $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 
-sed -e "s/__VERSION__/$VERSION/g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" \
+sed -e "s#__VERSION__#$VERSION#g" \
+    -e "s#__DISPLAY_VERSION__#$DISPLAY_VERSION#g" \
+    -e "s#__GIT_COMMIT__#$GIT_COMMIT#g" \
+    -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" \
     "$PKG_DIR/Info.plist" > "$STAGE/Contents/Info.plist"
 cp "$BIN" "$STAGE/Contents/MacOS/macrdp"
 chmod +x "$STAGE/Contents/MacOS/macrdp"

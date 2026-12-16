@@ -19,10 +19,12 @@ APP_NAME="macrdp Controller.app"
 BUNDLE_PREFIX="${BUNDLE_PREFIX:-io.github.surakth}"
 CONTROLLER_ID="$BUNDLE_PREFIX.macrdp.controller"
 
-VERSION="$(grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)"
-[ -n "$VERSION" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+VERSION="$("$REPO_ROOT/scripts/app-version.sh" --short)"
+DISPLAY_VERSION="$("$REPO_ROOT/scripts/app-version.sh" --display)"
+GIT_COMMIT="$("$REPO_ROOT/scripts/app-version.sh" --commit)"
+[ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
 
-echo "==> macrdp Controller v$VERSION  (id: $CONTROLLER_ID, identity: $IDENTITY, install: $APP_DIR)"
+echo "==> macrdp Controller v$DISPLAY_VERSION  (bundle: $VERSION, id: $CONTROLLER_ID, identity: $IDENTITY, install: $APP_DIR)"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> swift build -c release --product macrdptray"
@@ -50,6 +52,8 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>$VERSION</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>MacRDPDisplayVersion</key><string>$DISPLAY_VERSION</string>
+    <key>MacRDPGitCommit</key><string>$GIT_COMMIT</string>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>

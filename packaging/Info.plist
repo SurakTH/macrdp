@@ -3,7 +3,8 @@
 <!--
   macrdp.app Info.plist (template).
 
-  __VERSION__ is substituted by make-app.sh from Cargo.toml.
+  __VERSION__, __DISPLAY_VERSION__, and __GIT_COMMIT__ are substituted by
+  make-app.sh via scripts/app-version.sh.
 
   Notes on permissions:
     * Screen Recording and Accessibility are NOT requested via Info.plist
@@ -34,6 +35,10 @@
     <string>__VERSION__</string>
     <key>CFBundleShortVersionString</key>
     <string>__VERSION__</string>
+    <key>MacRDPDisplayVersion</key>
+    <string>__DISPLAY_VERSION__</string>
+    <key>MacRDPGitCommit</key>
+    <string>__GIT_COMMIT__</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

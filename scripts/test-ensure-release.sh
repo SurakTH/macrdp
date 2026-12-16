@@ -30,9 +30,9 @@ chmod +x "$TEMP_DIR/bin/cargo" "$TEMP_DIR/bin/codesign"
 
 reset_fixture() {
   rm -f "$FIXTURE/vendor/example/Cargo.toml" "$FIXTURE/vendor/example/Cargo.lock"
-  touch "$FIXTURE/src/main.rs" "$FIXTURE/Cargo.toml" "$FIXTURE/target/release/macrdp"
+  touch "$FIXTURE/src/main.rs" "$FIXTURE/Cargo.toml" "$FIXTURE/VERSION" "$FIXTURE/target/release/macrdp"
   chmod +x "$FIXTURE/target/release/macrdp"
-  touch -t 202001010000 "$FIXTURE/src/main.rs" "$FIXTURE/Cargo.toml"
+  touch -t 202001010000 "$FIXTURE/src/main.rs" "$FIXTURE/Cargo.toml" "$FIXTURE/VERSION"
   touch -t 202101010000 "$FIXTURE/target/release/macrdp"
   : > "$CALL_LOG"
   BUILD_FAIL=0 SIGN_FAIL=0 MACRDP_SKIP_AUTO_BUILD=0
@@ -56,7 +56,7 @@ rm "$FIXTURE/target/release/macrdp"
 ensure_macrdp_release "$FIXTURE"
 assert_calls $'build\nsign'
 
-for changed in src/main.rs Cargo.toml vendor/example/Cargo.toml vendor/example/Cargo.lock; do
+for changed in src/main.rs Cargo.toml VERSION vendor/example/Cargo.toml vendor/example/Cargo.lock; do
   reset_fixture
   touch -t 202201010000 "$FIXTURE/$changed"
   ensure_macrdp_release "$FIXTURE"

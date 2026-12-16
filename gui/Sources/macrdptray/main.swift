@@ -231,20 +231,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) { rebuildMenu() }
 
+    func controllerVersionInfo() -> AppVersionInfo {
+        AppVersionInfo.fromInfoDictionary(Bundle.main.infoDictionary) ?? .unknown
+    }
+
+    func serverVersionInfo() -> AppVersionInfo? {
+        locateServerApp().flatMap(AppVersionInfo.fromBundle(at:))
+    }
+
+    func versionComparison() -> VersionComparison {
+        VersionComparison(controller: controllerVersionInfo(), server: serverVersionInfo())
+    }
+
     func rebuildMenu() {
         guard let menu = statusItem.menu else { return }
         menu.removeAllItems()
 
         let st = cachedAgentState
+        let version = versionComparison()
+        let verSuffix = version.controller.displayVersion == "?" ? "" : " \(version.controller.formatted)"
         let header: String
-        if let action = activeServerAction { header = "macrdp Controller — \(action.progressTitle)" }
-        else if !st.loaded { header = "macrdp Controller — not installed" }
+        if let action = activeServerAction { header = "macrdp Controller\(verSuffix) — \(action.progressTitle)" }
+        else if !st.loaded { header = "macrdp Controller\(verSuffix) — not installed" }
         else if let pid = st.pid {
             header = CredentialStatus.latest(for: pid, in: logTail()) == .waiting
-                ? "macrdp Controller — waiting for account password"
-                : "macrdp Controller — running (pid \(pid))"
+                ? "macrdp Controller\(verSuffix) — waiting for account password"
+                : "macrdp Controller\(verSuffix) — running (pid \(pid))"
         }
-        else { header = "macrdp Controller — stopped" }
+        else { header = "macrdp Controller\(verSuffix) — stopped" }
         let h = NSMenuItem(title: header, action: nil, keyEquivalent: "")
         h.isEnabled = false
         menu.addItem(h)
@@ -254,6 +268,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let e = NSMenuItem(title: "⚠️ \(err)", action: nil, keyEquivalent: "")
             e.isEnabled = false
             menu.addItem(e)
+        }
+        if let mismatch = version.menuMismatchItem {
+            let m = NSMenuItem(title: mismatch, action: nil, keyEquivalent: "")
+            m.isEnabled = false
+            menu.addItem(m)
         }
         menu.addItem(.separator())
 
@@ -381,6 +400,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let plistTarget = readLaunchAgentPlist().flatMap(LaunchAgentSpec.programPath(in:))
             let loadedTarget = registeredAgentProgramPath()
             print("label:      \(label)")
+            print("controller: \(controllerVersionInfo().formatted)")
+            print("server ver: \(serverVersionInfo()?.formatted ?? "unknown")")
             print("bind:       \(readConfig()["BIND"] ?? "127.0.0.1:3390")")
             print("server app: \(serverApp?.path ?? "NOT FOUND")")
             print("plist target: \(plistTarget ?? "NOT INSTALLED")")

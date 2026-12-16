@@ -177,12 +177,29 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 // All categories visible at once (System-Settings-style sidebar).
-                List(SettingsSection.allCases, selection: Binding(
-                    get: { model.section },
-                    set: { if let s = $0 { model.section = s } })) { section in
-                    Label(section.title, systemImage: section.icon).tag(section)
+                VStack(spacing: 0) {
+                    List(SettingsSection.allCases, selection: Binding(
+                        get: { model.section },
+                        set: { if let s = $0 { model.section = s } })) { section in
+                        Label(section.title, systemImage: section.icon).tag(section)
+                    }
+                    .listStyle(.sidebar)
+
+                    Divider()
+
+                    Button {
+                        model.controller.showAbout()
+                    } label: {
+                        Text(model.controller.controllerVersionInfo().formatted)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 12)
+                    .help("About macrdp Controller")
                 }
-                .listStyle(.sidebar)
                 .frame(width: 176)
 
                 Divider()
@@ -945,6 +962,7 @@ private struct StatusView: View {
     @State private var inputPermission: Bool?
     @State private var conn: ConnectionInfo = .none
     @State private var live: LiveStats?
+    @State private var versionInfo = VersionComparison(controller: .unknown, server: nil)
     private var externalServer: Bool { !stats.running && (live?.processId ?? 0) > 0 }
     @State private var connectTarget = "—"
     @State private var copiedAddress = false
@@ -959,6 +977,13 @@ private struct StatusView: View {
                         ? (credentialStatus == .waiting ? "Waiting for account password"
                             : stats.running ? "Running (pid \(stats.pid))" : "Running")
                         : "Stopped"))
+                row("Version", versionInfo.statusSummary)
+                if let warning = versionInfo.mismatchWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 row("Profile", model.appliedProfile?.title ?? "Custom")
                 row("Saved capture", model.savedCaptureSummary)
                 row("Saved flush", model.savedFlushSummary)
@@ -1101,8 +1126,10 @@ private struct StatusView: View {
             let target = controller.connectionTarget()
             let credential = s.running ? CredentialStatus.latest(for: s.pid, in: controller.logTail()) : nil
             let permissions = s.running ? controller.permissionStatus() : (screen: nil, accessibility: nil)
+            let ver = controller.versionComparison()
             DispatchQueue.main.async {
                 refreshing = false
+                versionInfo = ver
                 credentialStatus = credential
                 screenPermission = permissions.screen
                 inputPermission = permissions.accessibility
@@ -1245,23 +1272,31 @@ extension AppController {
     @objc func showAbout() {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let comparison = versionComparison()
         let st = cachedAgentStateSnapshot
         let statusLine: String
         if let pid = st.pid { statusLine = "Server: running (pid \(pid))" }
         else if st.loaded { statusLine = "Server: installed, stopped" }
         else { statusLine = "Server: not installed" }
+        var versionLines = [
+            "Controller: \(comparison.controller.formatted)",
+            "Server: \(comparison.server?.formatted ?? "not found")",
+        ]
+        if let commit = comparison.controller.gitCommit, !commit.isEmpty {
+            versionLines.append("Commit: \(commit)")
+        }
         let body = "Native RDP server for macOS.\n\n"
             + "RDP clients connect over TLS to your Mac and get the desktop with keyboard, "
             + "mouse, clipboard and audio — plus optional H.264 video, headless virtual "
             + "displays, and drive / smart-card / camera / USB redirection.\n\n"
+            + versionLines.joined(separator: "\n") + "\n"
             + statusLine + "\n\n"
             + "Maintained by SurakTH. Based on macrdp by Clint Canada and its contributors. "
             + "Fork-specific improvements were developed with assistance from OpenAI Codex "
             + "using GPT-5.6 Sol. Licensed under MIT OR Apache-2.0."
         let opts: [NSApplication.AboutPanelOptionKey: Any] = [
             .applicationName: "macrdp Controller",
-            .applicationVersion: version,
+            .applicationVersion: comparison.controller.displayVersion,
             .credits: NSAttributedString(
                 string: body,
                 attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor]),
