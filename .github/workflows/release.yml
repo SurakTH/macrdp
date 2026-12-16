@@ -348,15 +348,64 @@ jobs:
           (cd out && cat *.sha256 > SHA256SUMS && rm *.sha256)
           cat out/SHA256SUMS
 
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          BODY_PATH=""
+          if [ -f "docs/releases/${TAG}.md" ]; then
+            BODY_PATH="docs/releases/${TAG}.md"
+          fi
+
+          DRAFT="true"
+          NAME="$TAG"
+          if [ "$REPO" = "SurakTH/macrdp" ]; then
+            DRAFT="false"
+            case "$TAG" in
+              v0.96.1|v0.9.6.2|v0.10.9.1)
+                NAME="macrdp Surak ${TAG}"
+                ;;
+              *)
+                NAME="S' MacRDP ${TAG}"
+                ;;
+            esac
+          else
+            case "$TAG" in
+              v0.96.1|v0.9.6.2)
+                DRAFT="false"
+                NAME="macrdp Surak ${TAG}"
+                ;;
+            esac
+          fi
+
+          PRERELEASE="false"
+          case "$TAG" in
+            v0.96.1|v0.9.6.2|*-*)
+              PRERELEASE="true"
+              ;;
+          esac
+
+          {
+            echo "tag=$TAG"
+            echo "name=$NAME"
+            echo "draft=$DRAFT"
+            echo "prerelease=$PRERELEASE"
+            echo "body_path=$BODY_PATH"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          # Explicitly requested Surak fork releases publish after all builds pass.
-          draft: ${{ !contains(fromJSON('["v0.96.1","v0.9.6.2"]'), inputs.tag || github.ref_name) && !(github.repository == 'SurakTH/macrdp' && contains(fromJSON('["v0.10.9.1","v0.10.9.2","v0.10.9.3"]'), inputs.tag || github.ref_name)) }}
-          prerelease: ${{ contains(fromJSON('["v0.96.1","v0.9.6.2"]'), inputs.tag || github.ref_name) || contains(inputs.tag || github.ref_name, '-') }}
-          name: ${{ (github.repository == 'SurakTH/macrdp' && contains(fromJSON('["v0.10.9.2","v0.10.9.3"]'), inputs.tag || github.ref_name)) && format('S'' MacRDP {0}', inputs.tag || github.ref_name) || contains(fromJSON('["v0.96.1","v0.9.6.2","v0.10.9.1"]'), inputs.tag || github.ref_name) && format('macrdp Surak {0}', inputs.tag || github.ref_name) || (inputs.tag || github.ref_name) }}
-          body_path: ${{ contains(fromJSON('["v0.96.1","v0.9.6.2","v0.10.9.1","v0.10.9.2","v0.10.9.3"]'), inputs.tag || github.ref_name) && format('docs/releases/{0}.md', inputs.tag || github.ref_name) || '' }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          # SurakTH/macrdp releases publish automatically after all builds and tests pass.
+          draft: ${{ steps.meta.outputs.draft == 'true' }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          name: ${{ steps.meta.outputs.name }}
+          body_path: ${{ steps.meta.outputs.body_path }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

@@ -27,6 +27,12 @@ v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-laten
 
 ## Fork releases
 
+### v0.10.9.4
+
+Adds unified `0.10.9.4` versioning across `macrdp --version`, startup/audit logs, `.app` bundles, and the Controller UI (Status tab, sidebar, menu bar, About panel, and Controller/Server mismatch warning), along with dependency security updates (`serde_json 1.0.157`, `pin-project-lite 0.2.19`).
+
+[Download v0.10.9.4](https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.4) or read the [full release notes](docs/releases/v0.10.9.4.md).
+
 ### v0.10.9.3
 
 Adds fixed 4K Virtual Display sizing, restores the local desktop on disconnect when using the window-shielding mode, and improves virtual-display keyboard shortcuts. The PCM queue resumes with newer audio after a stalled write, and the Controller can display audio diagnostics.
