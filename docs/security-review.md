@@ -1,48 +1,58 @@
-# รายงานการตรวจสอบและแก้ไขความปลอดภัย
+# รายงานการตรวจสอบและแก้ไขความปลอดภัย (S' MacRDP)
 
-โครงการ: macrdp 0.9.6 working tree · อัปเดต: 2026-10-07
+โครงการ: S' MacRDP `0.10.9.4` (branch `feat/s-macrdp-isolation-and-brew`) · อัปเดต: 2026-12-19
 
-รายงานเดิมวันที่ 2026-08-25 เป็น static review เท่านั้น การอัปเดตนี้ตรวจโค้ด
-และเพิ่ม regression tests โดยไม่ติดตั้ง driver, เปลี่ยน login Keychain หรือ
-อ้างว่าทดสอบ client/session จริงแล้ว
+รายงานเดิมวันที่ 2026-08-25 และ 2026-10-07 ตรวจสอบโค้ดรุ่น `0.9.6` และเพิ่ม regression tests การอัปเดตนี้สรุปสถานะการแยกตัวตนจาก upstream, การคัด backport security fixes จาก `clintcan/macrdp` (`v0.12.0` – `v0.19.2`), และสถานะ dependency advisories ใน `deny.toml`
 
-## ข้อค้นพบและการแก้ไข
+## 1. การแก้ไขเดิมที่มีอยู่ใน S' MacRDP (ตั้งแต่ `v0.96.1`)
 
-| ประเด็น | การแก้ไขใน working tree |
+| ประเด็น | สถานะ |
 |---|---|
-| Drive label `.` / `..` หลุดจาก mount root | sanitize ชื่อจุดล้วน, ตรวจ single normal path component, สร้าง fallback mountpoint ใหม่, ปฏิเสธ parent symlink/owner หรือ permissions ที่ไม่ปลอดภัย |
-| Disconnect ระหว่าง mount | สถานะ cancellation และ lock ร่วมกัน ทำให้ cleanup รอ mount ที่กำลังทำอยู่ และ mount ที่สำเร็จหลัง cancellation ถูก unmount ก่อน publish; mount subprocess มี deadline |
-| VideoToolbox failure ทำให้ slot ค้าง | ทุก picture ที่รับเข้า encoder มี success/drop outcome; คืน slot และขอ IDR โดย AVC444 คืนหนึ่ง slot ต่อคู่ และ deduplicate synchronous-drop/callback |
-| Password อยู่ใน argv ของ GUI | เขียนผ่าน Security.framework และกำหนด ACL ให้ `/usr/bin/security` ที่ server ใช้อ่านแบบ headless; legacy installer รับ password ทาง stdin |
-| Smart-card TCP IPC ไม่มี authentication | เปลี่ยนทั้ง server/IFD เป็น Unix socket, ตรวจ kernel peer UID, จำกัด 8 sessions, กำหนด idle/command/connect timeouts; installer pin server UID ในไฟล์ root-owned |
+| Drive label `.` / `..` หลุดจาก mount root | sanitize ชื่อจุดล้วน, ตรวจ single normal path component, ปฏิเสธ parent symlink/owner หรือ permissions ที่ไม่ปลอดภัย |
+| Disconnect ระหว่าง mount | cancellation และ lock ร่วมกัน; unmount ก่อน publish หากถูกยกเลิก; mount subprocess มี deadline |
+| VideoToolbox failure ทำให้ slot ค้าง | คืน slot และขอ IDR ทุก picture ที่รับเข้า encoder |
+| Password อยู่ใน argv ของ GUI | เขียนผ่าน Security.framework พร้อม ACL ให้ `/usr/bin/security` |
+| Smart-card TCP IPC ไม่มี authentication | เปลี่ยนเป็น Unix socket + kernel peer UID check (อนุญาตเฉพาะ root / `_ctkd`), จำกัด 8 sessions, timeout ครบ |
 | Legacy log อยู่ใน `/tmp` ชื่อคงที่ | ย้ายไป `~/Library/Logs` และสร้าง plist ด้วย XML-aware serialization |
 
-Smart-card server รับคำสั่งเฉพาะ root หรือบัญชีระบบ `_ctkd`; ordinary local
-user processes ไม่สามารถเรียก APDU ผ่าน bridge ได้ Driver ตรวจ owner ของ
-socket directory และ peer กับ UID ที่ installer บันทึกไว้ ต้องอัปเดต server
-และ reinstall IFD driver พร้อมกัน ไม่มี fallback ไป TCP แบบเก่า
+## 2. การแยกตัวตนจาก upstream (`clintcan/macrdp`)
 
-## ขอบเขตและข้อจำกัดที่ยังมีอยู่
+เพื่อให้ติดตั้ง **S' MacRDP** คู่กับ **macrdp** ของ upstream บนเครื่องเดียวกันได้อย่างปลอดภัย (Clean start):
 
-- PAM ตรวจรหัสผ่านตอน startup; CredSSP ใช้ credential ที่ server เก็บไว้ภายหลัง
-  การเปลี่ยนรหัสผ่าน macOS ต้องอัปเดต credential และ restart server
-- `Zeroizing<String>` ล้างเฉพาะ allocation ที่มันเป็นเจ้าของ สำเนา credential
-  แบบ `String` ใน IronRDP ยังไม่ได้รับประกันการล้าง ห้ามอ้างว่าล้างทุกสำเนาแล้ว
-- TLS/CredSSP, IP allowlist, auth guard และ payload caps มีอยู่ แต่ unit tests
-  ไม่ใช่หลักฐานว่าไม่มีช่องโหว่หรือ dependency advisory ใหม่
-- Root และบัญชีเจ้าของ server ที่ถูกยึดควบคุมอยู่นอก local isolation guarantee
-  Loopback IPC ของ NFS/HUD/shield ยังมี trust model เดิม ดู `macos-gotchas.md`
-- Health watchdog ตรวจ runtime responsiveness ไม่ได้ยืนยันว่า client แสดงภาพ
-  Video diagnostics ก็ไม่ใช่ presentation acknowledgement
-- Native Keychain add/update และการอ่านผ่าน `/usr/bin/security` ผ่านการทดสอบ
-  ด้วย disposable Keychain แล้ว (`scripts/test-keychain.sh`); onboarding กับ signed app
-  และ smart-card migration ต้องทดสอบจริงกับ slotd/client ก่อน release
-- ยังต้องทำ soak 48–72 ชั่วโมงบน build ที่รวมการแก้ไขเหล่านี้
+- App bundles: `S MacRDP.app` และ `S MacRDP Controller.app` (Display name: `S' MacRDP`, `S' MacRDP Controller`)
+- Bundle ID / LaunchAgent: `io.github.surakth.macrdp` และ `io.github.surakth.macrdp.controller`
+- Config / TLS / Presets: `~/Library/Application Support/s-macrdp/`
+- Logs: `~/Library/Logs/s-macrdp.log`, `~/Library/Logs/s-macrdp.err.log`, `~/Library/Logs/s-macrdp-audit.log`
+- Keychain service: `"s-macrdp"` (แยก ACL และ credential ออกจาก `"macrdp"`)
+- Optional system-wide drivers (`macrdp-mic.driver`, `ifd-macrdp.bundle`, `/macrdp_mic_ring`, camera extension) ยังใช้ path เดิม
 
-## การตรวจสอบ
+## 3. Upstream Security Triage (`clintcan/macrdp` `v0.12.0` – `v0.19.2`)
 
-Regression coverage ครอบคลุม mount traversal/symlink/cancellation, encoder
-callback failures, AVC420/AVC444 retirement และ Keychain add/update failure
-โดยใช้ fake backend และ disposable Keychain ที่ไม่ใช้รหัสผ่านจริง รวมถึง kernel peer identity
-และ Unix-socket path permissions การรันทดสอบต้องอยู่นอก sandbox สำหรับ
-hardware encoding และ networking ของ macOS
+ตรวจแบบ read-only (`git fetch upstream --tags`, ไม่มีการ merge) เพื่อคัด backport เฉพาะรายการที่กระทบ S' MacRDP และทำได้สะอาดโดยไม่ชนกับ IronRDP pin หรือ H.265/HEVC420:
+
+| รุ่น / อ้างอิง | รายละเอียด | สถานะ | ไฟล์ / เหตุผล |
+|---|---|---|---|
+| `v0.12.0` #311 (`6767e53`) | Authenticated connections ไม่กิน quota rate-limit 10 ครั้ง/นาที | **Backported** | `src/auth_guard.rs` (`Outcome::Authenticated` + regression test) |
+| `v0.16.0` GHSA-hj29-c88f-pgxc (`cfaf804`) | RDPEUDP: เปิดการเชื่อมต่อเมื่อ peer ACK ISN เท่านั้น, จำกัด reorder buffer ตาม receive window, และ exponential backoff | **Backported** | `vendor/macrdp-rdpeudp/src/state.rs` (+ 5 regression tests) |
+| `v0.19.2` #395 (`4eae972`) | อัปเกรด `picky-asn1-der` เป็น `0.5.9` แก้ SPNEGO NTLM decoder bounds/size-limit/wipe | **Backported** | `Cargo.lock` (`0.5.6 -> 0.5.9`) |
+| `v0.16.0` GHSA-cq74-q9j5-33c7 | Drive label `..` mountpoint escape | **Already mitigated** | แก้ไปแล้วใน S' MacRDP ตั้งแต่ `v0.96.1` |
+| `v0.16.0` GHSA-cq74-q9j5-33c7 | Smart-card bridge peer authentication | **Already mitigated** | เปลี่ยนเป็น Unix socket + peer UID check แล้วใน `src/scard_ipc.rs` |
+| `v0.19.1` #400 (`9d14cf5`) | Relay socket loopback exemption | **N/A** | S' MacRDP ไม่มี `--relay-socket` (เพิ่มใน upstream `v0.17.0`) |
+| `v0.12.0` #307, #308 (`9f85168`) | Takeover negotiation slot cap (8 newcomers) และ UDP SYN+ACK size cap ใน `ironrdp-server` | **Deferred** | อยู่ใน `clintcan/IronRDP` fork (`ironrdp-server/src/mt/listener.rs`); ต้อง bump IronRDP pin และ port `vendor/ironrdp-egfx` |
+| `v0.16.0` GHSA-hj29-c88f-pgxc | Login lockout Driven by `on_authenticated_from` hook | **Deferred** | ต้องใช้ `clintcan/IronRDP` fork divergence 38 (ต้อง bump IronRDP pin) |
+| `v0.16.0` GHSA-cq74-q9j5-33c7 | Local channels isolation อื่นๆ (NFS secret export/handle key, HUD/shield private socketpair, stats Unix socket, mic logged-in user check, Gatekeeper quarantine xattr) | **Deferred** | แตะสถาปัตยกรรมหลายส่วน + helpers; ควรวางแผนแยกเป็นรอบ hardening ถัดไปและทดสอบสดกับ Windows App |
+
+## 4. สถานะ Dependency Advisories (`deny.toml`)
+
+- อัปเดตแล้วใน `v0.10.9.4`: `serde_json 1.0.157` (`RUSTSEC-2026-0649`, `0650`, `0659`), `pin-project-lite 0.2.19` (yanked `0.2.17`), `url 2.5.9` (`RUSTSEC-2026-0592`)
+- อัปเดตเพิ่มเติมในรอบนี้: `picky-asn1-der 0.5.9` (SPNEGO NTLM decoder bounds/size-limit/wipe)
+- รายการที่ยัง ignore พร้อมเหตุผลใน `deny.toml`:
+  - `RUSTSEC-2023-0071` (`rsa` Marvin Attack — ไม่มี upstream fix; ต้องใช้งานผ่าน VPN/trusted LAN เท่านั้น)
+  - `RUSTSEC-2026-0620` (`curve25519-dalek 5.0.0-rc.1` — กระทบเฉพาะ nightly x86_64 กับ `--cfg curve25519_dalek_backend="unstable_avx512"`; S' MacRDP build บน stable Rust สำหรับ Apple Silicon จึงไม่ compile backend ที่เปราะบาง)
+
+## 5. ขอบเขตและข้อจำกัดที่ยังมีอยู่
+
+- PAM ตรวจรหัสผ่านตอน startup; CredSSP ใช้ credential จาก Keychain (`s-macrdp`) — หากเปลี่ยนรหัสผ่าน macOS ต้องอัปเดตใน Controller และ restart server
+- `Zeroizing<String>` ล้างเฉพาะ allocation ที่มันเป็นเจ้าของ สำเนาใน IronRDP ยังไม่รับประกันการล้างทั้งหมด
+- CI ของ S' MacRDP เพิ่มการรัน unit tests ของ `vendor/ironrdp-egfx` (57 เคส รวม HEVC420), `ifd-handler` (4 เคส), และ `scripts/test-homebrew-cask.sh` เพื่อให้ครอบคลุมโค้ดของ fork ทุก push/PR
+- แนะนำให้เชื่อมต่อผ่าน trusted LAN หรือ VPN เท่านั้น และไม่เปิดพอร์ต 3390 ออก public internet

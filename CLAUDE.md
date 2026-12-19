@@ -22,16 +22,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Functional v0 — daily-driver usable on a trusted LAN and over the internet
-(VPN/ZeroTier). **Latest release: v0.10.9** (v0.10.8 was tagged but never released; Windows App on Windows no longer loops
-through blank recovery, #273/#269; opt-in `--network-autodetect` with a connect-time
-bandwidth burst, #274/#235; every `ironrdp-*` crate from clintcan/IronRDP's `macrdp`
-branch, #271; the IronRDP pin guard, #272).
-**Per-release detail — what shipped, what was verified live, the war stories — lives in
-`docs/release-history.md`; read it before reasoning about when/why something changed.**
-Release cuts update that file, the README Status (replace the **Latest** line and push the
-previous release down as a one-line bullet in **Recent releases** — keep it a list, never a
-paragraph), and this Status line.
+**S' MacRDP** (`SurakTH/macrdp`) — independent fork track maintained from
+upstream `clintcan/macrdp` `v0.10.9` (current base: **`v0.10.9.4`**). Key fork
+features preserved on this track: experimental H.265/HEVC420 via vendored
+`vendor/ironrdp-egfx`, VideoToolbox buffer reuse and 2 frames-in-flight tuning,
+Core Audio Tap 10 ms PCM capture, fixed 4K Virtual Display sizing and shortcut
+routing, Personal Presets, unified `VERSION` stamping, and side-by-side macOS
+isolation (`S MacRDP.app`, `S MacRDP Controller.app`,
+`~/Library/Application Support/s-macrdp`, `~/Library/Logs/s-macrdp*.log`,
+Keychain service `"s-macrdp"`).
+Upstream security fixes from `v0.12.0` – `v0.19.2` are triaged and selectively
+backported without merging; see `docs/security-review.md` for the full table.
+Per-release upstream history remains in `docs/release-history.md`.
 
 ## Before you call a change "live"
 

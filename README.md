@@ -106,14 +106,40 @@ handler together with the server; see [smart-card setup](docs/smart-card-redirec
 
 ## Quick start
 
+### Install S' MacRDP with Homebrew (recommended)
+
+```bash
+brew install --cask --no-quarantine surakth/tap/s-macrdp
+```
+
+To upgrade later:
+
+```bash
+brew upgrade --cask --no-quarantine s-macrdp
+```
+
+`--no-quarantine` is needed because CI builds are ad-hoc signed rather than Apple-notarized.
+
 ### Install S' MacRDP from GitHub
 
-1. On an Apple Silicon Mac running macOS 14 or later, download the DMG for a published release from [SurakTH/macrdp Releases](https://github.com/SurakTH/macrdp/releases). Drag both `macrdp.app` and `macrdp Controller.app` to Applications.
-2. Open **macrdp Controller** from Applications. Select its display icon in the menu bar and choose **Start (first run sets up)**. Enter your Mac account password when prompted.
-3. In **System Settings → Privacy & Security**, grant **Screen & System Audio Recording** and **Accessibility** to the installed `macrdp.app`. Restart the server from the Controller after granting permissions.
+1. On an Apple Silicon Mac running macOS 14 or later, download the DMG for a published release from [SurakTH/macrdp Releases](https://github.com/SurakTH/macrdp/releases). Drag both `S MacRDP.app` and `S MacRDP Controller.app` to Applications.
+2. Open **S' MacRDP Controller** from Applications. Select its display icon in the menu bar and choose **Start (first run sets up)**. Enter your Mac account password when prompted.
+3. In **System Settings → Privacy & Security**, grant **Screen & System Audio Recording** and **Accessibility** to the installed `S MacRDP.app`. Restart the server from the Controller after granting permissions.
 4. To connect from another computer on a trusted network, enable **Allow connections from the network** in the Controller and click **Apply**. In your RDP client, connect to `<your-mac-ip>:3390` using your Mac account.
 
 If the server stops starting after an update or move, open the Controller's **Status** tab and choose **Repair Installation**.
+
+### Side-by-side with upstream macrdp
+
+S' MacRDP installs cleanly alongside upstream `clintcan/macrdp` without overwriting its app bundles, config, logs, or Keychain entry:
+
+| Item | Upstream `macrdp` | S' MacRDP |
+|---|---|---|
+| App bundles | `macrdp.app`, `macrdp Controller.app` | `S MacRDP.app`, `S MacRDP Controller.app` |
+| Config / TLS / Presets | `~/Library/Application Support/macrdp` | `~/Library/Application Support/s-macrdp` |
+| Logs | `~/Library/Logs/macrdp*.log` | `~/Library/Logs/s-macrdp*.log` |
+| Keychain service | `macrdp` | `s-macrdp` |
+| Default port | `3390` | `3390` *(change in Controller if running both simultaneously)* |
 
 ### Homebrew for upstream macrdp
 
@@ -236,9 +262,10 @@ The fork's [release workflow](.github/workflows/release.yml) builds these downlo
 
 | File | What's included |
 |------|-----------------|
-| `macrdp-<ver>-aarch64-apple-darwin.dmg` | `macrdp.app` and `macrdp Controller.app`, with an Applications shortcut |
+| `s-macrdp-<ver>-aarch64-apple-darwin.dmg` | `S MacRDP.app` and `S MacRDP Controller.app`, with `LICENSE-MIT`, `LICENSE-APACHE`, `CREDITS.md`, `Read Me.txt`, and an Applications shortcut |
 | `macrdp-<ver>-aarch64-apple-darwin.tar.gz` | Standalone CLI binary and project documentation |
-| `macrdp-<ver>-aarch64-apple-darwin-app.zip` | Server app bundle, including the smart-card IFD handler and installer |
+| `s-macrdp-<ver>-aarch64-apple-darwin-app.zip` | Server app bundle, including the smart-card IFD handler and installer |
+| `s-macrdp.rb` | Rendered Homebrew Cask definition for `SurakTH/homebrew-tap` |
 | `SHA256SUMS` | SHA-256 checksums for the downloadable files |
 
 The fork's CI builds are ad-hoc signed and ship without Apple notarization. If macOS blocks a trusted download, follow [Apple's app-opening instructions](https://support.apple.com/en-us/102445). For Developer ID signing, notarization or an entitled USB build, see the [packaging guide](packaging/README.md).
