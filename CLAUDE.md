@@ -23,7 +23,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Status
 
 **S' MacRDP** (`SurakTH/macrdp`) — independent fork track maintained from
-upstream `clintcan/macrdp` `v0.10.9` (current release: **`v0.10.9.5`**). Key fork
+upstream `clintcan/macrdp` `v0.10.9` (current release: **`v0.10.9.6`**). Key fork
 features preserved on this track: experimental H.265/HEVC420 via vendored
 `vendor/ironrdp-egfx`, VideoToolbox buffer reuse and 2 frames-in-flight tuning,
 Core Audio Tap 10 ms PCM capture, fixed 4K Virtual Display sizing and shortcut

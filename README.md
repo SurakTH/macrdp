@@ -27,6 +27,12 @@ v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-laten
 
 ## Fork releases
 
+### v0.10.9.6
+
+Shows the active version in the Controller window title bar (`S' MacRDP Controller — v0.10.9.6`) and sidebar pill badge, and adds a manual **Check for Updates…** action (Status tab, menu bar, and app menu) against GitHub Releases with **Open Release Page** and **Copy brew upgrade** actions. Disables Camera controls with a clear notice on ad-hoc builds without a bundled `.systemextension`, fixes the `release.yml` Homebrew self-tap artifact checkout order, declutters the DMG layout (licenses moved into `Licenses/`), removes unused direct dependencies, and refactors server/GUI modules.
+
+[Download v0.10.9.6](https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.6) or read the [full release notes](docs/releases/v0.10.9.6.md).
+
 ### v0.10.9.5
 
 Renames the app bundles to `S MacRDP.app` and `S MacRDP Controller.app` with isolated config (`~/Library/Application Support/s-macrdp`), logs (`~/Library/Logs/s-macrdp*.log`), and Keychain service (`"s-macrdp"`) for clean side-by-side coexistence with upstream `macrdp`. Adds Homebrew self-tap distribution (`Casks/s-macrdp.rb`), embeds license files in the DMG, backports key upstream security fixes (`auth_guard` #311, RDPEUDP `GHSA-hj29-c88f-pgxc`, `picky-asn1-der 0.5.9`), and moves CI/release macOS runners to `macos-latest`.
