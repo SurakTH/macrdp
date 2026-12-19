@@ -8,7 +8,6 @@ description = "Graphics pipeline dynamic channel extension implementation"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/Devolutions/IronRDP"
 repository = "https://github.com/Devolutions/IronRDP"
 authors = ["Devolutions Inc. <infos@devolutions.net>"]
 keywords = ["rdp", "remote-desktop", "network", "client", "protocol"]

@@ -49,6 +49,7 @@ jobs:
           bash scripts/check-repo-hygiene.sh
           bash scripts/test-launchers.sh
           bash scripts/test-ensure-release.sh
+          bash scripts/test-homebrew-cask.sh
 
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
@@ -83,6 +84,11 @@ jobs:
         run: |
           cargo fmt --manifest-path vendor/macrdp-rdpeudp/Cargo.toml -- --check
           cargo test --manifest-path vendor/macrdp-rdpeudp/Cargo.toml
+
+      - name: Test vendored ironrdp-egfx (HEVC420 & graphics pipeline unit tests)
+        env:
+          RUSTFLAGS: ''
+        run: cargo test --locked -p ironrdp-egfx --lib
 
       # ironrdp-server comes from clintcan/IronRDP (branch `macrdp`) and its
       # manifest sets `[lib] test = false`, so the root `cargo test` never runs
@@ -144,6 +150,11 @@ jobs:
       # Exercise LaunchAgent upgrade/move logic without touching a real agent.
       - name: Test macrdp Controller core
         run: ( cd gui && swift test )
+
+      - name: Test smart-card IFD handler
+        run: |
+          cargo fmt --manifest-path ifd-handler/Cargo.toml -- --check
+          cargo test --locked --manifest-path ifd-handler/Cargo.toml
 
       # Keep the native controller buildable on every main/PR change instead of
       # discovering Swift or AppKit regressions only after a release tag exists.
