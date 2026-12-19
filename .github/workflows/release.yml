@@ -2,8 +2,6 @@ name: release
 
 on:
   push:
-    branches:
-      - 'codex/sync-upstream-*'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -138,6 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --target "${{ matrix.target }}"
+          cargo test --locked -p ironrdp-egfx --lib
           cargo test --locked --manifest-path ifd-handler/Cargo.toml
           ( cd gui && swift test )
 
@@ -210,13 +209,13 @@ jobs:
           set -euo pipefail
           ( cd gui && swift test )
 
-      - name: Assemble macrdp.app (ad-hoc signed)
+      - name: Assemble S MacRDP.app (ad-hoc signed)
         # SKIP_BUILD reuses the binary already built + signed above (so the app
         # ships the identical Mach-O) and the IFD dylib from the step above.
         # make-app.sh embeds the IFD bundle + installer and ad-hoc signs
         # (CODESIGN_IDENTITY unset). APP_DIR is a throwaway dir so its final
         # "install" copy lands somewhere writable; the canonical staged bundle is
-        # target/macrdp.app, which is what we package.
+        # target/S MacRDP.app, which is what we package.
         shell: bash
         env:
           MACRDP_VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
@@ -225,34 +224,34 @@ jobs:
           mkdir -p target/release
           cp "target/${{ matrix.target }}/release/macrdp" target/release/macrdp
           SKIP_BUILD=1 APP_DIR="$RUNNER_TEMP/appout" packaging/make-app.sh
-          test -f "target/macrdp.app/Contents/Resources/ifd-macrdp.bundle/Contents/MacOS/libifd_macrdp.dylib" \
+          test -f "target/S MacRDP.app/Contents/Resources/ifd-macrdp.bundle/Contents/MacOS/libifd_macrdp.dylib" \
             || { echo "IFD handler not embedded in the app"; exit 1; }
-          test -f "target/macrdp.app/Contents/Resources/macrdphud" \
+          test -f "target/S MacRDP.app/Contents/Resources/macrdphud" \
             || { echo "app-switcher HUD helper not embedded in the app"; exit 1; }
-          test -f "target/macrdp.app/Contents/Resources/macrdpshield" \
+          test -f "target/S MacRDP.app/Contents/Resources/macrdpshield" \
             || { echo "shield-window helper not embedded in the app"; exit 1; }
-          test -n "$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' target/macrdp.app/Contents/Info.plist)" \
-            || { echo "MacRDPDisplayVersion missing from macrdp.app Info.plist"; exit 1; }
-          codesign --verify --deep --strict target/macrdp.app
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' "target/S MacRDP.app/Contents/Info.plist")" \
+            || { echo "MacRDPDisplayVersion missing from S MacRDP.app Info.plist"; exit 1; }
+          codesign --verify --deep --strict "target/S MacRDP.app"
 
-      - name: Assemble macrdp Controller.app (ad-hoc signed)
+      - name: Assemble S MacRDP Controller.app (ad-hoc signed)
         shell: bash
         env:
           MACRDP_VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           set -euo pipefail
           APP_DIR="$RUNNER_TEMP/controllerout" CODESIGN_IDENTITY="-" gui/make-tray-app.sh
-          test -x "target/macrdp Controller.app/Contents/MacOS/macrdptray" \
+          test -x "target/S MacRDP Controller.app/Contents/MacOS/macrdptray" \
             || { echo "Controller executable not embedded in the app"; exit 1; }
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' \
-            "target/macrdp Controller.app/Contents/Info.plist")" = "macrdp Controller"
+            "target/S MacRDP Controller.app/Contents/Info.plist")" = "S' MacRDP Controller"
           CTRL_VER="$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' \
-            "target/macrdp Controller.app/Contents/Info.plist")"
+            "target/S MacRDP Controller.app/Contents/Info.plist")"
           APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' \
-            target/macrdp.app/Contents/Info.plist)"
+            "target/S MacRDP.app/Contents/Info.plist")"
           test -n "$CTRL_VER" && test "$CTRL_VER" = "$APP_VER" \
             || { echo "Controller ($CTRL_VER) and server ($APP_VER) versions disagree"; exit 1; }
-          codesign --verify --strict "target/macrdp Controller.app"
+          codesign --verify --strict "target/S MacRDP Controller.app"
 
       - name: Stage app artifact
         id: stageapp
@@ -262,10 +261,10 @@ jobs:
           VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || format('preview-{0}', github.run_id) }}
         run: |
           set -euo pipefail
-          NAME="macrdp-${VERSION}-${{ matrix.target }}-app"
+          NAME="s-macrdp-${VERSION}-${{ matrix.target }}-app"
           mkdir -p dist
           # ditto -k preserves the bundle's signature + symlinks (plain zip won't).
-          ditto -c -k --keepParent target/macrdp.app "dist/${NAME}.zip"
+          ditto -c -k --keepParent "target/S MacRDP.app" "dist/${NAME}.zip"
           (cd dist && shasum -a 256 "${NAME}.zip" > "${NAME}.zip.sha256")
           echo "archive=dist/${NAME}.zip" >> "$GITHUB_OUTPUT"
           echo "checksum=dist/${NAME}.zip.sha256" >> "$GITHUB_OUTPUT"
@@ -280,9 +279,9 @@ jobs:
           VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || format('preview-{0}', github.run_id) }}
         run: |
           set -euo pipefail
-          NAME="macrdp-${VERSION}-${{ matrix.target }}"
+          NAME="s-macrdp-${VERSION}-${{ matrix.target }}"
           OUT_DIR=dist DMG_NAME="${NAME}.dmg" CODESIGN_IDENTITY="-" \
-            packaging/make-dmg.sh "target/macrdp.app" "target/macrdp Controller.app"
+            packaging/make-dmg.sh "target/S MacRDP.app" "target/S MacRDP Controller.app"
           hdiutil verify "dist/${NAME}.dmg"
           (cd dist && shasum -a 256 "${NAME}.dmg" > "${NAME}.dmg.sha256")
           echo "archive=dist/${NAME}.dmg" >> "$GITHUB_OUTPUT"
@@ -397,6 +396,32 @@ jobs:
             echo "body_path=$BODY_PATH"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Render Homebrew Cask
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          DMG_LINE="$(grep -E '\.dmg$' out/SHA256SUMS | head -n1)"
+          DMG_SHA="$(printf '%s\n' "$DMG_LINE" | awk '{print $1}')"
+          DMG_FILE="$(printf '%s\n' "$DMG_LINE" | awk '{print $2}')"
+          [ -n "$DMG_SHA" ] && [ -n "$DMG_FILE" ] || { echo "DMG checksum missing from SHA256SUMS" >&2; exit 1; }
+          bash packaging/render-homebrew-cask.sh \
+            --version "$TAG" \
+            --tag "$TAG" \
+            --sha256 "$DMG_SHA" \
+            --dmg-name "$DMG_FILE" \
+            --output out/s-macrdp.rb
+          ruby -c out/s-macrdp.rb
+
+      - name: Upload Homebrew Cask artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: homebrew-cask
+          path: out/s-macrdp.rb
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
         with:
@@ -412,4 +437,66 @@ jobs:
             out/*.tar.gz
             out/*.zip
             out/*.dmg
+            out/s-macrdp.rb
             out/SHA256SUMS
+
+  update-homebrew-tap:
+    name: update SurakTH/homebrew-tap
+    needs: release
+    if: ${{ github.repository == 'SurakTH/macrdp' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - name: Check tap token
+        id: check
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping automatic SurakTH/homebrew-tap update — s-macrdp.rb is attached to the GitHub Release"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Homebrew Cask artifact
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: homebrew-cask
+          path: cask
+
+      - name: Checkout SurakTH/homebrew-tap
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: SurakTH/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Commit and push updated Cask
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p tap/Casks
+          cp cask/s-macrdp.rb tap/Casks/s-macrdp.rb
+          cd tap
+          if git diff --quiet -- Casks/s-macrdp.rb && [ -n "$(git ls-files Casks/s-macrdp.rb)" ]; then
+            echo "Casks/s-macrdp.rb already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/s-macrdp.rb
+          git commit -m "s-macrdp ${TAG}"
+          git push

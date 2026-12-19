@@ -24,21 +24,21 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG_DIR="$REPO_ROOT/packaging"
 IDENTITY="${CODESIGN_IDENTITY:--}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/target}"
-VERSION="$(grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)"
-[ -n "$VERSION" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+VERSION="$("$REPO_ROOT/scripts/app-version.sh" --display)"
+[ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
 
 # Collect app bundles: explicit args, else the staged builds under target/.
 apps=("$@")
 if [ ${#apps[@]} -eq 0 ]; then
-    for a in "$REPO_ROOT/target/macrdp.app" "$REPO_ROOT/target/macrdp Controller.app"; do
+    for a in "$REPO_ROOT/target/S MacRDP.app" "$REPO_ROOT/target/S MacRDP Controller.app"; do
         [ -d "$a" ] && apps+=("$a")
     done
 fi
 [ ${#apps[@]} -gt 0 ] || { echo "no .app bundles given or found in target/ — build them first" >&2; exit 1; }
 for a in "${apps[@]}"; do [ -d "$a" ] || { echo "not a bundle: $a" >&2; exit 1; }; done
 
-DMG_NAME="${DMG_NAME:-macrdp-$VERSION.dmg}"
-VOL_NAME="${VOL_NAME:-macrdp $VERSION}"
+DMG_NAME="${DMG_NAME:-s-macrdp-v$VERSION.dmg}"
+VOL_NAME="${VOL_NAME:-S MacRDP $VERSION}"
 DMG="$OUT_DIR/$DMG_NAME"
 mkdir -p "$OUT_DIR"
 
@@ -51,6 +51,9 @@ STAGE="$WORK/dmg"
 mkdir -p "$STAGE"
 for a in "${apps[@]}"; do cp -R "$a" "$STAGE/"; done
 cp "$PKG_DIR/INSTALL.txt" "$STAGE/Read Me.txt"
+cp "$REPO_ROOT/LICENSE-MIT" "$STAGE/LICENSE-MIT"
+cp "$REPO_ROOT/LICENSE-APACHE" "$STAGE/LICENSE-APACHE"
+cp "$REPO_ROOT/CREDITS.md" "$STAGE/CREDITS.md"
 ln -s /Applications "$STAGE/Applications"   # drag-to-install target
 
 rm -f "$DMG"
@@ -84,15 +87,24 @@ tell application "Finder"
     set icon size of theViewOptions to 96
     $bg_clause
     try
-      set position of item "macrdp.app" of container window to {150, 150}
+      set position of item "S MacRDP.app" of container window to {150, 150}
     end try
     try
-      set position of item "macrdp Controller.app" of container window to {150, 320}
+      set position of item "S MacRDP Controller.app" of container window to {150, 320}
     end try
     try
-      set position of item "Read Me.txt" of container window to {450, 360}
+      set position of item "Read Me.txt" of container window to {450, 340}
     end try
-    set position of item "Applications" of container window to {450, 230}
+    try
+      set position of item "LICENSE-MIT" of container window to {330, 340}
+    end try
+    try
+      set position of item "LICENSE-APACHE" of container window to {330, 260}
+    end try
+    try
+      set position of item "CREDITS.md" of container window to {450, 260}
+    end try
+    set position of item "Applications" of container window to {450, 150}
     update without registering applications
     delay 1
     close
