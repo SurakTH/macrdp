@@ -782,10 +782,14 @@ private struct RedirectionTab: View {
                     .font(.caption).foregroundColor(.secondary)
             }
             Section("Camera") {
+                let cameraBundled = CameraExtensionManager.shared.isBundled
                 Toggle("Camera redirection", isOn: model.boolBinding("ENABLE_CAMERA_REDIRECTION"))
+                    .disabled(!cameraBundled && !model.bool("ENABLE_CAMERA_REDIRECTION"))
                 Button("Enable macrdp Camera…") { model.controller.enableCameraRedirection() }
-                Text("Presents the client's webcam as a “macrdp Camera” in Photo Booth / Zoom / "
-                    + "FaceTime. The system extension must be enabled once.")
+                    .disabled(!cameraBundled)
+                Text(cameraBundled
+                    ? "Presents the client's webcam as a “macrdp Camera” in Photo Booth / Zoom / FaceTime. The system extension must be enabled once."
+                    : "Not available in ad-hoc CI builds — macOS requires a Developer ID signed & notarized build with the camera system extension (see docs/camera-extension-setup.md).")
                     .font(.caption).foregroundColor(.secondary)
             }
             Section("Microphone") {

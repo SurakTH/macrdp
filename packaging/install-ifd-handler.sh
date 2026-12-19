@@ -68,6 +68,8 @@ fi
 #    then the installed app, then a staged build, else build one from the repo.
 SRC=""
 for c in "$SELF_DIR/ifd-macrdp.bundle" \
+         "$APP_DIR/S MacRDP.app/Contents/Resources/ifd-macrdp.bundle" \
+         "$REPO_ROOT/target/S MacRDP.app/Contents/Resources/ifd-macrdp.bundle" \
          "$APP_DIR/macrdp.app/Contents/Resources/ifd-macrdp.bundle" \
          "$REPO_ROOT/target/macrdp.app/Contents/Resources/ifd-macrdp.bundle"; do
     [ -d "$c" ] && { SRC="$c"; break; }
@@ -135,6 +137,7 @@ fi
 STAGE_DIR="$(mktemp -d)"
 STAGED="$STAGE_DIR/ifd-macrdp.bundle"
 cp -R "$SRC" "$STAGED"
+xattr -cr "$STAGED" 2>/dev/null || true
 # Root-owned server identity is independent of /dev/console (which changes on
 # lock/logout). Keep it outside the signed bundle so its signature stays intact.
 SERVER_UID="${SUDO_UID:-$(id -u)}"

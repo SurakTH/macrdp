@@ -39,6 +39,17 @@ final class CameraExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
         return "io.github.surakth.macrdp.controller.camera"
     }
 
+    static func extensionBundleURL(in appBundleURL: URL, identifier: String) -> URL {
+        appBundleURL
+            .appendingPathComponent("Contents/Library/SystemExtensions", isDirectory: true)
+            .appendingPathComponent("\(identifier).systemextension", isDirectory: true)
+    }
+
+    var isBundled: Bool {
+        let url = Self.extensionBundleURL(in: Bundle.main.bundleURL, identifier: extensionIdentifier)
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
     private var onResult: ((Result<String, Error>) -> Void)?
 
     func activate(_ completion: @escaping (Result<String, Error>) -> Void) {
@@ -99,6 +110,21 @@ final class CameraExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
 // files in the same module) so main.swift only needs the one menu-item line.
 extension AppController {
     @objc func enableCameraRedirection() {
+        guard CameraExtensionManager.shared.isBundled else {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Camera extension isn’t included in this build"
+            alert.informativeText =
+                "macOS requires a Developer ID signed and notarized build with the "
+                + "com.apple.developer.system-extension.install entitlement to activate the "
+                + "CoreMediaIO camera extension. Community CI builds are ad-hoc signed and do not "
+                + "bundle it. See docs/camera-extension-setup.md to build with your own Apple "
+                + "Developer ID."
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            _ = alert.runModal()
+            return
+        }
         CameraExtensionManager.shared.activate { [weak self] result in
             DispatchQueue.main.async { self?.presentCameraResult(result) }
         }

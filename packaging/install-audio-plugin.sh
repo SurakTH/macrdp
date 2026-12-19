@@ -49,6 +49,8 @@ fi
 SRC=""
 for cand in \
     "$SCRIPT_DIR/macrdp-mic.driver" \
+    "$APP_DIR/S MacRDP.app/Contents/Resources/macrdp-mic.driver" \
+    "$REPO_ROOT/target/S MacRDP.app/Contents/Resources/macrdp-mic.driver" \
     "$APP_DIR/macrdp.app/Contents/Resources/macrdp-mic.driver" \
     "$REPO_ROOT/target/macrdp.app/Contents/Resources/macrdp-mic.driver" \
     "$REPO_ROOT/target/macrdp-mic.driver"; do
