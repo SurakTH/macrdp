@@ -18,7 +18,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 anyhow = "1"
-thiserror = "1"
 clap = { version = "4", features = ["derive"] }
 async-trait = "0.1"
 bytes = "1"
@@ -37,7 +36,6 @@ x509-cert = { version = "0.2", default-features = false, features = ["std"] }  #
 der = "0.7"
 
 # RDP protocol — ironrdp is split into many sub-crates; add only what you use.
-ironrdp = "0.17"
 ironrdp-server = { version = "0.13", features = ["egfx", "multitransport", "nscodec"] }  # from clintcan/IronRDP — see [patch.crates-io] below
 ironrdp-acceptor = "0.10"
 ironrdp-pdu = "0.9"
@@ -108,7 +106,6 @@ ironrdp-dvc            = { git = "https://github.com/clintcan/IronRDP.git", rev 
 ironrdp-rdpeusb        = { git = "https://github.com/clintcan/IronRDP.git", rev = "fd3798d35fbdd2e20f9bce23fa51ba7123b49be7" }
 ironrdp-str            = { git = "https://github.com/clintcan/IronRDP.git", rev = "fd3798d35fbdd2e20f9bce23fa51ba7123b49be7" }
 ironrdp-error          = { git = "https://github.com/clintcan/IronRDP.git", rev = "fd3798d35fbdd2e20f9bce23fa51ba7123b49be7" }
-ironrdp                = { git = "https://github.com/clintcan/IronRDP.git", rev = "fd3798d35fbdd2e20f9bce23fa51ba7123b49be7" }
 ironrdp-ainput         = { git = "https://github.com/clintcan/IronRDP.git", rev = "fd3798d35fbdd2e20f9bce23fa51ba7123b49be7" }
 ironrdp-async          = { git = "https://github.com/clintcan/IronRDP.git", rev = "fd3798d35fbdd2e20f9bce23fa51ba7123b49be7" }
 ironrdp-cliprdr        = { git = "https://github.com/clintcan/IronRDP.git", rev = "fd3798d35fbdd2e20f9bce23fa51ba7123b49be7" }
