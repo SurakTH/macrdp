@@ -46,11 +46,11 @@ time, fresh ACK timing and a bounded in-memory history. See
 See [v0.9.6.2 release notes](releases/v0.9.6.2.md) for video recovery,
 upgrade details and Windows validation.
 
-## v0.96.1 — Surak fork: video latency, Controller controls, and hardening
+## v0.9.6.1 — Surak fork: video latency, Controller controls, and hardening
 
 Based on upstream v0.9.6, with an independent fork version sequence. This
 pre-release updates both server and Controller. See the
-[release notes](releases/v0.96.1.md) for new Stable and capture/flush controls,
+[release notes](releases/v0.9.6.1.md) for new Stable and capture/flush controls,
 encoder recovery, drive/Keychain/smart-card hardening, upgrade requirements,
 and validation limits.
 

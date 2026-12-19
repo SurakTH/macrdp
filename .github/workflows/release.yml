@@ -365,7 +365,7 @@ jobs:
           if [ "$REPO" = "SurakTH/macrdp" ]; then
             DRAFT="false"
             case "$TAG" in
-              v0.96.1|v0.9.6.2|v0.10.9.1)
+              v0.9.6.1|v0.9.6.2|v0.10.9.1)
                 NAME="macrdp Surak ${TAG}"
                 ;;
               *)
@@ -374,7 +374,7 @@ jobs:
             esac
           else
             case "$TAG" in
-              v0.96.1|v0.9.6.2)
+              v0.9.6.1|v0.9.6.2)
                 DRAFT="false"
                 NAME="macrdp Surak ${TAG}"
                 ;;
@@ -383,7 +383,7 @@ jobs:
 
           PRERELEASE="false"
           case "$TAG" in
-            v0.96.1|v0.9.6.2|*-*)
+            v0.9.6.1|v0.9.6.2|*-*)
               PRERELEASE="true"
               ;;
           esac

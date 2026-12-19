@@ -4,7 +4,7 @@
 
 รายงานเดิมวันที่ 2026-08-25 และ 2026-10-07 ตรวจสอบโค้ดรุ่น `0.9.6` และเพิ่ม regression tests การอัปเดตนี้สรุปสถานะการแยกตัวตนจาก upstream, การคัด backport security fixes จาก `clintcan/macrdp` (`v0.12.0` – `v0.19.2`), และสถานะ dependency advisories ใน `deny.toml`
 
-## 1. การแก้ไขเดิมที่มีอยู่ใน S' MacRDP (ตั้งแต่ `v0.96.1`)
+## 1. การแก้ไขเดิมที่มีอยู่ใน S' MacRDP (ตั้งแต่ `v0.9.6.1`)
 
 | ประเด็น | สถานะ |
 |---|---|
@@ -35,7 +35,7 @@
 | `v0.12.0` #311 (`6767e53`) | Authenticated connections ไม่กิน quota rate-limit 10 ครั้ง/นาที | **Backported** | `src/auth_guard.rs` (`Outcome::Authenticated` + regression test) |
 | `v0.16.0` GHSA-hj29-c88f-pgxc (`cfaf804`) | RDPEUDP: เปิดการเชื่อมต่อเมื่อ peer ACK ISN เท่านั้น, จำกัด reorder buffer ตาม receive window, และ exponential backoff | **Backported** | `vendor/macrdp-rdpeudp/src/state.rs` (+ 5 regression tests) |
 | `v0.19.2` #395 (`4eae972`) | อัปเกรด `picky-asn1-der` เป็น `0.5.9` แก้ SPNEGO NTLM decoder bounds/size-limit/wipe | **Backported** | `Cargo.lock` (`0.5.6 -> 0.5.9`) |
-| `v0.16.0` GHSA-cq74-q9j5-33c7 | Drive label `..` mountpoint escape | **Already mitigated** | แก้ไปแล้วใน S' MacRDP ตั้งแต่ `v0.96.1` |
+| `v0.16.0` GHSA-cq74-q9j5-33c7 | Drive label `..` mountpoint escape | **Already mitigated** | แก้ไปแล้วใน S' MacRDP ตั้งแต่ `v0.9.6.1` |
 | `v0.16.0` GHSA-cq74-q9j5-33c7 | Smart-card bridge peer authentication | **Already mitigated** | เปลี่ยนเป็น Unix socket + peer UID check แล้วใน `src/scard_ipc.rs` |
 | `v0.19.1` #400 (`9d14cf5`) | Relay socket loopback exemption | **N/A** | S' MacRDP ไม่มี `--relay-socket` (เพิ่มใน upstream `v0.17.0`) |
 | `v0.12.0` #307, #308 (`9f85168`) | Takeover negotiation slot cap (8 newcomers) และ UDP SYN+ACK size cap ใน `ironrdp-server` | **Deferred** | อยู่ใน `clintcan/IronRDP` fork (`ironrdp-server/src/mt/listener.rs`); ต้อง bump IronRDP pin และ port `vendor/ironrdp-egfx` |
