@@ -1,6 +1,6 @@
 # รายงานการตรวจสอบและแก้ไขความปลอดภัย (S' MacRDP)
 
-โครงการ: S' MacRDP `0.10.9.4` (branch `feat/s-macrdp-isolation-and-brew`) · อัปเดต: 2026-12-19
+โครงการ: S' MacRDP `0.10.9.5` · อัปเดต: 2026-12-19
 
 รายงานเดิมวันที่ 2026-08-25 และ 2026-10-07 ตรวจสอบโค้ดรุ่น `0.9.6` และเพิ่ม regression tests การอัปเดตนี้สรุปสถานะการแยกตัวตนจาก upstream, การคัด backport security fixes จาก `clintcan/macrdp` (`v0.12.0` – `v0.19.2`), และสถานะ dependency advisories ใน `deny.toml`
 

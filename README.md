@@ -27,6 +27,12 @@ v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-laten
 
 ## Fork releases
 
+### v0.10.9.5
+
+Renames the app bundles to `S MacRDP.app` and `S MacRDP Controller.app` with isolated config (`~/Library/Application Support/s-macrdp`), logs (`~/Library/Logs/s-macrdp*.log`), and Keychain service (`"s-macrdp"`) for clean side-by-side coexistence with upstream `macrdp`. Adds Homebrew self-tap distribution (`Casks/s-macrdp.rb`), embeds license files in the DMG, backports key upstream security fixes (`auth_guard` #311, RDPEUDP `GHSA-hj29-c88f-pgxc`, `picky-asn1-der 0.5.9`), and moves CI/release macOS runners to `macos-latest`.
+
+[Download v0.10.9.5](https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.5) or read the [full release notes](docs/releases/v0.10.9.5.md).
+
 ### v0.10.9.4
 
 Adds unified `0.10.9.4` versioning across `macrdp --version`, startup/audit logs, `.app` bundles, and the Controller UI (Status tab, sidebar, menu bar, About panel, and Controller/Server mismatch warning), along with dependency security updates (`serde_json 1.0.157`, `pin-project-lite 0.2.19`).

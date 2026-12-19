@@ -482,4 +482,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/s-macrdp.rb
           git commit -m "chore(homebrew): update s-macrdp cask for ${TAG}"
-          git push origin main
+          if ! git push origin main; then
+            BRANCH="homebrew/s-macrdp-${TAG}"
+            echo "Direct push to protected main was rejected; pushing branch ${BRANCH} for PR merge instead"
+            git push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+          fi
