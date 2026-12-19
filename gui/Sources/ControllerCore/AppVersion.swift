@@ -214,21 +214,60 @@ public enum ReleaseUpdateStatus: Equatable, Sendable {
     case upToDate(current: String, latest: LatestReleaseInfo)
     case updateAvailable(current: String, latest: LatestReleaseInfo)
     case aheadOfLatest(current: String, latest: LatestReleaseInfo)
+    case serverMissing(current: String, latest: LatestReleaseInfo)
     case unknownCurrent(latest: LatestReleaseInfo)
 
-    public static func evaluate(current: AppVersionInfo, latest: LatestReleaseInfo) -> ReleaseUpdateStatus {
-        guard current.displayVersion != "?",
-              let currentVersion = ReleaseVersion(parsing: current.displayVersion),
+    public static func evaluate(comparison: VersionComparison, latest: LatestReleaseInfo) -> ReleaseUpdateStatus {
+        guard comparison.controller.displayVersion != "?",
+              let controllerVersion = ReleaseVersion(parsing: comparison.controller.displayVersion),
               let latestVersion = ReleaseVersion(parsing: latest.tagName) else {
             return .unknownCurrent(latest: latest)
         }
 
-        if currentVersion < latestVersion {
-            return .updateAvailable(current: current.formatted, latest: latest)
+        guard let server = comparison.server else {
+            if controllerVersion < latestVersion {
+                return .updateAvailable(
+                    current: "\(comparison.controller.formatted) (S MacRDP.app not found)",
+                    latest: latest
+                )
+            }
+            return .serverMissing(current: comparison.controller.formatted, latest: latest)
         }
-        if currentVersion > latestVersion {
-            return .aheadOfLatest(current: current.formatted, latest: latest)
+
+        guard let serverVersion = ReleaseVersion(parsing: server.displayVersion) else {
+            if controllerVersion < latestVersion {
+                return .updateAvailable(current: comparison.controller.formatted, latest: latest)
+            }
+            return .unknownCurrent(latest: latest)
         }
-        return .upToDate(current: current.formatted, latest: latest)
+
+        let controllerOlder = controllerVersion < latestVersion
+        let serverOlder = serverVersion < latestVersion
+
+        if controllerOlder && serverOlder {
+            let label = comparison.controller.formatted == server.formatted
+                ? comparison.controller.formatted
+                : "Controller \(comparison.controller.formatted), S MacRDP.app \(server.formatted)"
+            return .updateAvailable(current: label, latest: latest)
+        }
+        if serverOlder {
+            return .updateAvailable(
+                current: "S MacRDP.app \(server.formatted) (Controller \(comparison.controller.formatted))",
+                latest: latest
+            )
+        }
+        if controllerOlder {
+            return .updateAvailable(
+                current: "Controller \(comparison.controller.formatted) (S MacRDP.app \(server.formatted))",
+                latest: latest
+            )
+        }
+        if controllerVersion > latestVersion || serverVersion > latestVersion {
+            let label = controllerVersion == serverVersion
+                ? comparison.controller.formatted
+                : "Controller \(comparison.controller.formatted), S MacRDP.app \(server.formatted)"
+            return .aheadOfLatest(current: label, latest: latest)
+        }
+        return .upToDate(current: comparison.controller.formatted, latest: latest)
     }
 }

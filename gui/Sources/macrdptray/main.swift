@@ -323,7 +323,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func checkForUpdatesMenuAction() {
         guard !updateCheckInFlight else { return }
         updateCheckInFlight = true
-        UpdateChecker.checkLatestRelease(current: controllerVersionInfo()) { [weak self] result in
+        let comparison = versionComparison()
+        UpdateChecker.checkLatestRelease(comparison: comparison) { [weak self] result in
             guard let self else { return }
             self.updateCheckInFlight = false
             NSApp.setActivationPolicy(.regular)
@@ -339,7 +340,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .success(.updateAvailable(let current, let latest)):
                 alert.alertStyle = .informational
                 alert.messageText = "Update Available: \(latest.version)"
-                alert.informativeText = "You are running \(current). Download the latest DMG from GitHub or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
+                alert.informativeText = "Installed: \(current). Install both S MacRDP.app and S MacRDP Controller.app from \(latest.version), or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
+                alert.addButton(withTitle: "Open Release Page")
+                alert.addButton(withTitle: "Copy brew upgrade")
+                alert.addButton(withTitle: "Later")
+                let response = alert.runModal()
+                if response == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(latest.releaseURL)
+                } else if response == .alertSecondButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
+                }
+            case .success(.serverMissing(let current, let latest)):
+                alert.alertStyle = .warning
+                alert.messageText = "S MacRDP.app Not Found"
+                alert.informativeText = "S' MacRDP Controller is \(current) (latest release: \(latest.version)), but S MacRDP.app could not be found. Install both apps from the same release or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
                 alert.addButton(withTitle: "Open Release Page")
                 alert.addButton(withTitle: "Copy brew upgrade")
                 alert.addButton(withTitle: "Later")
@@ -353,7 +368,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .success(.upToDate(let current, _)):
                 alert.alertStyle = .informational
                 alert.messageText = "You're Up to Date"
-                alert.informativeText = "S' MacRDP Controller \(current) is the latest release."
+                alert.informativeText = "S' MacRDP Controller and S MacRDP.app (\(current)) are both on the latest release."
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
             case .success(.aheadOfLatest(let current, let latest)):

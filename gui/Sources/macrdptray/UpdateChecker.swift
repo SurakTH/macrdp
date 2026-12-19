@@ -26,7 +26,7 @@ enum UpdateCheckError: LocalizedError, Equatable {
 
 struct UpdateChecker {
     static func checkLatestRelease(
-        current: AppVersionInfo,
+        comparison: VersionComparison,
         completion: @escaping (Result<ReleaseUpdateStatus, UpdateCheckError>) -> Void
     ) {
         var request = URLRequest(url: LatestReleaseInfo.latestReleaseAPIURL)
@@ -35,7 +35,7 @@ struct UpdateChecker {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
-        request.setValue("S-MacRDP-Controller/\(current.displayVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("S-MacRDP-Controller/\(comparison.controller.displayVersion)", forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<ReleaseUpdateStatus, UpdateCheckError>
@@ -45,7 +45,7 @@ struct UpdateChecker {
                 switch http.statusCode {
                 case 200:
                     if let data, let release = LatestReleaseInfo.parseGitHubReleaseJSON(data) {
-                        result = .success(ReleaseUpdateStatus.evaluate(current: current, latest: release))
+                        result = .success(ReleaseUpdateStatus.evaluate(comparison: comparison, latest: release))
                     } else {
                         result = .failure(.invalidResponse)
                     }

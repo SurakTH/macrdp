@@ -239,10 +239,16 @@ struct StatusView: View {
         guard !checkingUpdates else { return }
         checkingUpdates = true
         copiedBrewUpgrade = false
-        let current = model.controller.controllerVersionInfo()
-        UpdateChecker.checkLatestRelease(current: current) { result in
-            checkingUpdates = false
-            updateResult = result
+        let controller = model.controller
+        DispatchQueue.global(qos: .utility).async {
+            let comparison = controller.versionComparison()
+            DispatchQueue.main.async {
+                versionInfo = comparison
+                UpdateChecker.checkLatestRelease(comparison: comparison) { result in
+                    checkingUpdates = false
+                    updateResult = result
+                }
+            }
         }
     }
 
@@ -253,11 +259,12 @@ struct StatusView: View {
             Label("Up to date (\(latest.version))", systemImage: "checkmark.circle.fill")
                 .font(.caption)
                 .foregroundColor(.secondary)
-        case .success(.updateAvailable(_, let latest)):
+        case .success(.updateAvailable(let current, let latest)):
             VStack(alignment: .leading, spacing: 6) {
-                Label("Update available: \(latest.version)", systemImage: "arrow.down.circle.fill")
+                Label("Update available: \(latest.version) (installed: \(current))", systemImage: "arrow.down.circle.fill")
                     .font(.caption)
                     .foregroundColor(.accentColor)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Open Release Page") {
                         NSWorkspace.shared.open(latest.releaseURL)
@@ -271,10 +278,31 @@ struct StatusView: View {
                     .controlSize(.small)
                 }
             }
-        case .success(.aheadOfLatest(_, let latest)):
-            Label("Ahead of latest release (latest: \(latest.version))", systemImage: "sparkles")
+        case .success(.serverMissing(let current, let latest)):
+            VStack(alignment: .leading, spacing: 6) {
+                Label("S MacRDP.app not found (Controller \(current), latest \(latest.version))", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Open Release Page") {
+                        NSWorkspace.shared.open(latest.releaseURL)
+                    }
+                    .controlSize(.small)
+                    Button(copiedBrewUpgrade ? "Copied" : "Copy brew upgrade") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
+                        copiedBrewUpgrade = true
+                    }
+                    .controlSize(.small)
+                }
+            }
+        case .success(.aheadOfLatest(let current, let latest)):
+            let detail = current.contains(",") ? "\(current); latest: \(latest.version)" : "latest: \(latest.version)"
+            Label("Ahead of latest release (\(detail))", systemImage: "sparkles")
                 .font(.caption)
                 .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         case .success(.unknownCurrent(let latest)):
             VStack(alignment: .leading, spacing: 6) {
                 Label("Latest release: \(latest.version)", systemImage: "info.circle")

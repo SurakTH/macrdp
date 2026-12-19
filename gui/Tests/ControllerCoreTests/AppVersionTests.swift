@@ -151,26 +151,56 @@ final class AppVersionTests: XCTestCase {
             releaseURL: LatestReleaseInfo.defaultReleasePageURL
         )
 
-        let older = AppVersionInfo(shortVersion: "0.10.9.5", displayVersion: "0.10.9.5")
+        let vOlder = AppVersionInfo(shortVersion: "0.10.9.5", displayVersion: "0.10.9.5")
+        let vSame = AppVersionInfo(shortVersion: "0.10.9.6", displayVersion: "0.10.9.6+abc1234", gitCommit: "abc1234")
+        let vCurrent = AppVersionInfo(shortVersion: "0.10.9.6", displayVersion: "0.10.9.6")
+        let vNewer = AppVersionInfo(shortVersion: "0.10.9.10", displayVersion: "0.10.9.10")
+
+        // Both matching and older
         XCTAssertEqual(
-            ReleaseUpdateStatus.evaluate(current: older, latest: latest),
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: vOlder, server: vOlder), latest: latest),
             .updateAvailable(current: "v0.10.9.5", latest: latest)
         )
 
-        let same = AppVersionInfo(shortVersion: "0.10.9.6", displayVersion: "0.10.9.6+abc1234", gitCommit: "abc1234")
+        // Controller up-to-date, Server older
         XCTAssertEqual(
-            ReleaseUpdateStatus.evaluate(current: same, latest: latest),
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: vCurrent, server: vOlder), latest: latest),
+            .updateAvailable(current: "S MacRDP.app v0.10.9.5 (Controller v0.10.9.6)", latest: latest)
+        )
+
+        // Controller older, Server up-to-date
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: vOlder, server: vCurrent), latest: latest),
+            .updateAvailable(current: "Controller v0.10.9.5 (S MacRDP.app v0.10.9.6)", latest: latest)
+        )
+
+        // Both up-to-date (dev build metadata ignored)
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: vSame, server: vCurrent), latest: latest),
             .upToDate(current: "v0.10.9.6+abc1234", latest: latest)
         )
 
-        let newer = AppVersionInfo(shortVersion: "0.10.9.10", displayVersion: "0.10.9.10")
+        // Both ahead
         XCTAssertEqual(
-            ReleaseUpdateStatus.evaluate(current: newer, latest: latest),
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: vNewer, server: vNewer), latest: latest),
             .aheadOfLatest(current: "v0.10.9.10", latest: latest)
         )
 
+        // Controller up-to-date, Server missing
         XCTAssertEqual(
-            ReleaseUpdateStatus.evaluate(current: .unknown, latest: latest),
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: vCurrent, server: nil), latest: latest),
+            .serverMissing(current: "v0.10.9.6", latest: latest)
+        )
+
+        // Controller older, Server missing
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: vOlder, server: nil), latest: latest),
+            .updateAvailable(current: "v0.10.9.5 (S MacRDP.app not found)", latest: latest)
+        )
+
+        // Unknown controller
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(comparison: VersionComparison(controller: .unknown, server: vCurrent), latest: latest),
             .unknownCurrent(latest: latest)
         )
     }
