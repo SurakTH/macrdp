@@ -1,0 +1,251 @@
+import AppKit
+import ControllerCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ServerStats {
+    let running: Bool
+    let pid: Int
+    let uptime: String
+    let rssMB: Double
+    let cpu: Double
+    let memPct: Double
+    static let stopped = ServerStats(running: false, pid: 0, uptime: "", rssMB: 0, cpu: 0, memPct: 0)
+}
+
+/// The currently-connected RDP client, from `lsof` (established TCP on the RDP
+/// port) + the server log's fingerprint line.
+struct ConnectionInfo {
+    let connected: Bool
+    let ip: String?
+    let name: String?
+    let build: String?
+    static let none = ConnectionInfo(connected: false, ip: nil, name: nil, build: nil)
+}
+
+/// Live H.264 telemetry from the server's opt-in loopback stats endpoint.
+
+struct StatusView: View {
+    @ObservedObject var model: SettingsModel
+    @State private var stats: ServerStats = .stopped
+    @State private var credentialStatus: CredentialStatus?
+    @State private var refreshing = false
+    @State private var screenPermission: Bool?
+    @State private var inputPermission: Bool?
+    @State private var conn: ConnectionInfo = .none
+    @State private var live: LiveStats?
+    @State private var versionInfo = VersionComparison(controller: .unknown, server: nil)
+    private var externalServer: Bool { !stats.running && (live?.processId ?? 0) > 0 }
+    @State private var connectTarget = "—"
+    @State private var copiedAddress = false
+    // Only ticks while this pane is on screen (subscription cancels on disappear).
+    private let tick = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Form {
+            Section("Server") {
+                row("Status", model.serverAction?.progressTitle
+                    ?? (!model.serverStatusKnown ? "Checking…" : model.serverRunning
+                        ? (credentialStatus == .waiting ? "Waiting for account password"
+                            : stats.running ? "Running (pid \(stats.pid))" : "Running")
+                        : "Stopped"))
+                row("Version", versionInfo.statusSummary)
+                if let warning = versionInfo.mismatchWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                row("Profile", model.appliedProfile?.title ?? "Custom")
+                row("Saved capture", model.savedCaptureSummary)
+                row("Saved flush", model.savedFlushSummary)
+                row("Saved TCP pacing", model.savedTCPPacingSummary)
+                if externalServer, let pid = live?.processId {
+                    Label("Terminal server detected (pid \(pid))", systemImage: "terminal")
+                    Text("These controls manage the installed server. Stop the terminal test before starting it here. Live video statistics below belong to the terminal server.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                HStack {
+                    Text("Connect to")
+                    Spacer()
+                    Text(connectTarget).foregroundColor(.secondary).textSelection(.enabled)
+                    Button(copiedAddress ? "Copied" : "Copy address") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(connectTarget, forType: .string)
+                        copiedAddress = true
+                    }
+                    .controlSize(.small)
+                    .disabled(connectTarget == "—" || connectTarget.contains("<"))
+                    .help("Copy the address to enter in your RDP client")
+                    Button("Export .rdp…") {
+                        exportConnectionFile()
+                    }
+                    .controlSize(.small)
+                    .disabled(RDPConnectionFile.data(for: connectTarget) == nil)
+                    .help("Save a shortcut for Windows Remote Desktop. Requires a reachable Mac address.")
+                }
+                row("Allowed clients", model.appliedAllowedIPDisplay)
+                if stats.running {
+                    row("Uptime", stats.uptime.isEmpty ? "—" : stats.uptime)
+                    row("Memory", String(format: "%.0f MB  (%.1f%% of RAM)", stats.rssMB, stats.memPct))
+                    row("CPU", String(format: "%.1f%%", stats.cpu))
+                }
+                HStack {
+                    Button(model.serverRunning ? "Restart Server" : "Start Server") {
+                        model.beginServerAction(model.serverRunning ? .restart : .start)
+                    }
+                    .disabled(model.serverBusy || !model.serverStatusKnown || externalServer)
+                    if model.serverRunning {
+                        Button("Stop Server") {
+                            model.beginServerAction(.stop)
+                        }
+                        .disabled(model.serverBusy || !model.serverStatusKnown)
+                    }
+                    Spacer()
+                    Button("Repair Installation") { model.beginServerAction(.repair) }
+                        .disabled(model.serverBusy || !model.serverStatusKnown || externalServer)
+                        .help("Rebuild the LaunchAgent with the current S MacRDP.app path, then start it")
+                }
+                if model.serverBusy {
+                    ProgressView().controlSize(.small)
+                } else if let result = model.serverActionResult, !result.cancelled,
+                          !result.waitingForPassword {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(result.message,
+                              systemImage: result.success
+                                ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .font(.caption)
+                            .foregroundColor(result.success ? .secondary : .red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if result.needsPermissionAttention && !result.running {
+                            Button("Open Screen Recording…") { model.controller.openScreenRecording() }
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            if stats.running && credentialStatus != .waiting,
+               screenPermission == false || inputPermission == false {
+                Section("Privacy permissions") {
+                    if screenPermission == false {
+                        Text("Screen Recording is off for S MacRDP.app.")
+                        Button("Open Screen Recording…") { model.controller.openScreenRecording() }
+                    }
+                    if inputPermission == false {
+                        Text("Accessibility is off. Windows can see the Mac but cannot control it.")
+                        Button("Open Accessibility…") { model.controller.openAccessibility() }
+                    }
+                    Button("Show Server App for Permissions") { model.section = .permissions }
+                }
+            }
+            Section("Connection") {
+                if credentialStatus == .waiting {
+                    Text("Update your saved Mac password. The server will check for the change within 30 seconds.")
+                        .font(.caption).foregroundColor(.secondary)
+                    Button("Update Account Password…") { model.controller.setPassword() }
+                        .disabled(model.serverBusy)
+                } else if conn.connected {
+                    row("Client", conn.name ?? "connected")
+                    if let ip = conn.ip { row("Address", ip) }
+                    if let b = conn.build { row("Windows build", b) }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(!model.serverStatusKnown ? "Checking server status…" : model.serverRunning ? "Waiting for an RDP client" : "Start the server to connect")
+                        Text("In your RDP client, enter the address above and sign in with your Mac account.")
+                            .font(.caption).foregroundColor(.secondary)
+                        if !(model.saved["ALLOW_IP"] ?? "").isEmpty {
+                            Text("Your client's IP must match Allowed clients above. You can edit the list in Connection settings.")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                        Button("Connection Settings") { model.section = .connection }
+                            .controlSize(.small)
+                    }
+                }
+            }
+            if conn.connected || externalServer {
+                Section("Video telemetry") {
+                    if let l = live {
+                        if l.width > 0 && l.height > 0 { row("Session size", "\(l.width) × \(l.height)") }
+                        row("Bitrate", bitrateText(l))
+                        row("Capture FPS limit", "\(l.fps) fps")
+                        if l.rttMs > 0 { row("Link RTT", "\(l.rttMs) ms") }
+                        if l.adaptive { row("Standing queue", "\(l.queueMs) ms") }
+                        row("Frames sent", "\(l.frames)")
+                    } else {
+                        Text("Turn on “Live statistics endpoint” in Advanced (then Apply) to see "
+                            + "bitrate, link RTT and frame-rate here. Shown only over H.264.")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear(perform: refresh)
+        .onReceive(tick) { _ in refresh() }
+    }
+
+    private func refresh() {
+        // Gather off the main thread — serverStats/currentConnection/liveStats each
+        // shell out (launchctl/ps/lsof/nc); doing that on the main thread every 2 s
+        // would jank the UI. Publish the results back on main.
+        guard !refreshing else { return }
+        refreshing = true
+        let controller = model.controller
+        DispatchQueue.global(qos: .utility).async {
+            let s = controller.serverStats()
+            let c = controller.currentConnection()
+            let l = (c.connected || !s.running) ? controller.liveStats() : nil
+            let target = controller.connectionTarget()
+            let credential = s.running ? CredentialStatus.latest(for: s.pid, in: controller.logTail()) : nil
+            let permissions = s.running ? controller.permissionStatus() : (screen: nil, accessibility: nil)
+            let ver = controller.versionComparison()
+            DispatchQueue.main.async {
+                refreshing = false
+                versionInfo = ver
+                credentialStatus = credential
+                screenPermission = permissions.screen
+                inputPermission = permissions.accessibility
+                stats = s
+                conn = c
+                live = l
+                if connectTarget != target { copiedAddress = false }
+                connectTarget = target
+                model.updateServerRunning(s.running)
+            }
+        }
+    }
+
+    private func exportConnectionFile() {
+        guard let data = RDPConnectionFile.data(for: connectTarget) else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "macrdp.rdp"
+        panel.allowedContentTypes = [UTType(filenameExtension: "rdp") ?? .data]
+        panel.message = "Open this file in Windows Remote Desktop. It contains only the Mac address and port."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            model.controller.alert(style: .warning, "Couldn't save the RDP shortcut", error.localizedDescription)
+        }
+    }
+
+    private func bitrateText(_ l: LiveStats) -> String {
+        let mbps = Double(l.bitrateBps) / 1_000_000
+        if l.adaptive, l.ceilingBps > 0 {
+            return String(format: "%.1f Mbps  (ceiling %.0f)", mbps, Double(l.ceilingBps) / 1_000_000)
+        }
+        return String(format: "%.1f Mbps", mbps)
+    }
+
+    private func row(_ key: String, _ value: String) -> some View {
+        HStack {
+            Text(key)
+            Spacer()
+            Text(value).foregroundColor(.secondary).textSelection(.enabled)
+        }
+    }
+}
+
+// MARK: - Stats gathering + About (controller-side, no server change)
+
+/// Pull `client_name=…` / `client_build=…` style values out of a log line.

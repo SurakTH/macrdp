@@ -1,0 +1,248 @@
+import AppKit
+import ControllerCore
+import SwiftUI
+
+struct InputTab: View {
+    @ObservedObject var model: SettingsModel
+    var body: some View {
+        Form {
+            Section("Keyboard") {
+                Picker("Layout", selection: model.stringBinding("KEYBOARD_LAYOUT", default: "")) {
+                    ForEach(AppController.keyboardLayouts, id: \.0) { spec, label in
+                        Text(label).tag(spec)
+                    }
+                }
+                Text("Auto-detected from the client by default. Pick one to force it; the Mac's own "
+                    + "input source is never changed.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Windows shortcuts") {
+                Toggle("Remap Ctrl → Cmd (copy/paste etc.)", isOn: model.boolBinding("MAP_CTRL_TO_CMD"))
+                if model.bool("MAP_CTRL_TO_CMD") {
+                    ExcludeAppsView(model: model)
+                }
+                Toggle("Option+Space opens Spotlight", isOn: model.boolBinding("ALT_SPACE_SPOTLIGHT"))
+            }
+            Section("Mouse") {
+                Toggle("Reverse scroll direction", isOn: model.boolBinding("REVERSE_SCROLL"))
+                Text("For a Mac with natural scrolling on, if remote scrolling comes out backwards.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("App switching") {
+                Toggle("Option+Tab switches apps", isOn: model.boolBinding("ALT_TAB_SWITCH"))
+                Toggle("Option+Backtick cycles the app's windows", isOn: model.boolBinding("ALT_BACKTICK_SWITCH"))
+                Toggle("Option+Q quits apps", isOn: model.boolBinding("ALT_Q_QUIT"))
+                Toggle("App-switcher HUD overlay", isOn: model.boolBinding("APP_SWITCHER_HUD"))
+                Toggle("Un-minimize on Cmd+Tab", isOn: model.boolBinding("UNMINIMIZE"))
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct ExcludeAppsView: View {
+    @ObservedObject var model: SettingsModel
+    var body: some View {
+        let custom = model.excludeList().filter { bundle in
+            !AppController.remapExcludeApps.contains { $0.0 == bundle }
+        }
+        Text("Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C "
+            + "stays SIGINT). Standalone terminals are auto-excluded.")
+            .font(.caption).foregroundColor(.secondary)
+        ForEach(AppController.remapExcludeApps, id: \.0) { bundle, label in
+            Toggle(label, isOn: Binding(
+                get: { model.isExcluded(bundle) },
+                set: { model.toggleExclude(bundle, $0) }))
+        }
+        ForEach(custom, id: \.self) { bundle in
+            Toggle(bundle, isOn: Binding(
+                get: { model.isExcluded(bundle) },
+                set: { model.toggleExclude(bundle, $0) }))
+        }
+        HStack {
+            Button("Add app…") { model.addExcludeApp() }
+            if !model.excludeList().isEmpty {
+                Button("Clear list") { model.setExcludeList([]) }
+            }
+        }
+    }
+}
+
+struct RedirectionTab: View {
+    @ObservedObject var model: SettingsModel
+    /// Bumped after an install/remove so the driver status is re-read.
+    @State private var micRefresh = 0
+    var body: some View {
+        Form {
+            Text("The connecting client must also opt in to each redirection.")
+                .font(.caption).foregroundColor(.secondary)
+            Section("Clipboard") {
+                Toggle("Keep text formatting (HTML and RTF)", isOn: model.boolBinding("RICH_CLIPBOARD", default: true))
+                Text("Plain text is still available when formatting is turned off.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Drive") {
+                Toggle("Drive redirection", isOn: model.boolBinding("ENABLE_DRIVE_REDIRECTION"))
+                Text("The client's drive mounts on the Mac as a real volume (read-write).")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Smart card") {
+                Toggle("Smart-card redirection", isOn: model.boolBinding("ENABLE_SMARTCARD_REDIRECTION"))
+                Button("Install smart-card handler…") { model.controller.installSmartcardHandler() }
+                Text("The handler must be installed once (needs admin + a USB trigger device).")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Camera") {
+                let cameraBundled = CameraExtensionManager.shared.isBundled
+                Toggle("Camera redirection", isOn: model.boolBinding("ENABLE_CAMERA_REDIRECTION"))
+                    .disabled(!cameraBundled && !model.bool("ENABLE_CAMERA_REDIRECTION"))
+                Button("Enable macrdp Camera…") { model.controller.enableCameraRedirection() }
+                    .disabled(!cameraBundled)
+                Text(cameraBundled
+                    ? "Presents the client's webcam as a “macrdp Camera” in Photo Booth / Zoom / FaceTime. The system extension must be enabled once."
+                    : "Not available in ad-hoc CI builds — macOS requires a Developer ID signed & notarized build with the camera system extension (see docs/camera-extension-setup.md).")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Microphone") {
+                let status: AppController.MicDriverStatus = {
+                    _ = micRefresh
+                    return model.controller.micDriverStatus()
+                }()
+                let installerAvailable = model.controller.hasBundledMicInstaller
+                Toggle("Microphone redirection", isOn: model.boolBinding("ENABLE_MICROPHONE_REDIRECTION"))
+                    .disabled(status == .notInstalled && !model.bool("ENABLE_MICROPHONE_REDIRECTION"))
+                HStack {
+                    Button(status == .updateAvailable ? "Update macrdp Microphone…"
+                               : "Install macrdp Microphone…") {
+                        model.controller.installMicDriver()
+                        micRefresh += 1
+                    }
+                    .disabled(status == .installed || !installerAvailable)
+                    if status != .notInstalled {
+                        Button("Remove…") {
+                            model.controller.removeMicDriver()
+                            micRefresh += 1
+                        }
+                        .disabled(!installerAvailable)
+                    }
+                }
+                Text(status == .notInstalled ? "Driver: not installed"
+                        : status == .updateAvailable ? "Driver: installed — this macrdp bundles a newer one"
+                        : "Driver: installed")
+                    .font(.caption)
+                if !installerAvailable {
+                    Text("The selected macrdp app does not include the microphone installer.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Text("Presents the client's microphone as “macrdp Microphone” in Zoom / FaceTime / "
+                    + "QuickTime. The driver must be installed once (admin; Core Audio restarts, "
+                    + "briefly interrupting sound). Other accounts on this Mac can listen to a live "
+                    + "stream.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct AdvancedTab: View {
+    @ObservedObject var model: SettingsModel
+    var body: some View {
+        Form {
+            Section("UDP multitransport") {
+                Toggle("Offer UDP multitransport", isOn: model.boolBinding("ENABLE_UDP_MULTITRANSPORT"))
+                Toggle("Move video onto UDP (experimental, clean link only)", isOn: model.boolBinding("UDP_MIGRATE_EGFX"))
+                    .disabled(!model.bool("ENABLE_UDP_MULTITRANSPORT")
+                        || (!model.bool("UDP_MIGRATE_EGFX") && model.bool("ENABLE_LOSSY_AUDIO")))
+                Text("Moving video onto the reliable UDP tunnel helps on a clean, low-latency link. "
+                    + "Under packet loss the picture can stall for a few seconds until it moves back "
+                    + "to TCP. Auto-enables H.264. Turn off loss-resilient UDP audio to use this mode.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Connection quality") {
+                Toggle("Report latency and bandwidth to the client", isOn: model.boolBinding("NETWORK_AUTODETECT"))
+                Text("Sends a short bandwidth test at sign-in and reports latency during the session. Supported clients show the results in their connection information.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Diagnostics") {
+                Toggle("Live statistics endpoint", isOn: model.boolBinding("STATS_ENDPOINT"))
+                TextField("Statistics port", text: model.stringBinding("STATS_PORT"), prompt: Text("40245"))
+                    .disabled(!model.bool("STATS_ENDPOINT"))
+                Text("Lets the Status tab show live video bitrate, link RTT and frame-rate. "
+                    + "Loopback-only (127.0.0.1), read-only, no disk writes. Takes effect after Apply.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Extra flags") {
+                TextField("Extra flags", text: model.stringBinding("EXTRA_FLAGS"), prompt: Text("e.g. --stretch"))
+                Text("For options not covered by these controls. Use the Video tab to adjust frame rate and bitrate.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section {
+                Button("Edit config.env directly…") { model.controller.editConfig() }
+                Button("Open Logs") { model.controller.openLogs() }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+struct PermissionsTab: View {
+    @ObservedObject var model: SettingsModel
+    @State private var screen: Bool?
+    @State private var accessibility: Bool?
+
+    var body: some View {
+        Form {
+            Text("macrdp needs these grants (owned by the server binary, not this controller). "
+                + "Status reflects the server’s last permission check.")
+                .font(.caption).foregroundColor(.secondary)
+            if let server = model.controller.locateServerApp() {
+                Section("Server to authorize") {
+                    Text(server.path).textSelection(.enabled)
+                        .font(.caption).foregroundColor(.secondary)
+                    Button("Show S MacRDP.app in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([server])
+                    }
+                    Text("If more than one macrdp app is installed, add this exact app in System Settings. Restart the server after granting permissions.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+            Section("Screen Recording") {
+                permRow(granted: screen) { model.controller.openScreenRecording() }
+            }
+            Section("Accessibility") {
+                permRow(granted: accessibility) { model.controller.openAccessibility() }
+                Text("If Windows can see the Mac but cannot control it, grant Accessibility to the server app above.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Button("Refresh status") { refresh() }
+        }
+        .formStyle(.grouped)
+        .onAppear(perform: refresh)
+    }
+
+    private func refresh() {
+        let ps = model.controller.permissionStatus()
+        screen = ps.screen
+        accessibility = ps.accessibility
+    }
+
+    @ViewBuilder private func permRow(granted: Bool?, open: @escaping () -> Void) -> some View {
+        HStack {
+            switch granted {
+            case .some(true):
+                Label("Granted", systemImage: "checkmark.circle.fill").foregroundColor(.green)
+            case .some(false):
+                Label("Not granted", systemImage: "xmark.circle.fill").foregroundColor(.red)
+            case .none:
+                Label("Unknown — open to grant", systemImage: "questionmark.circle").foregroundColor(.secondary)
+            }
+            Spacer()
+            Button("Open System Settings…", action: open)
+        }
+    }
+}
+
+// MARK: - Status (live, read-only)
+
+/// Process-level stats sampled from `ps` (no server change needed).
