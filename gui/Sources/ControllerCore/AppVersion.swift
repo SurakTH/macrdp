@@ -16,6 +16,10 @@ public struct AppVersionInfo: Equatable, Sendable {
         return displayVersion.hasPrefix("v") ? displayVersion : "v\(displayVersion)"
     }
 
+    public var windowTitle: String {
+        displayVersion == "?" ? "S' MacRDP Controller" : "S' MacRDP Controller — \(formatted)"
+    }
+
     public static let unknown = AppVersionInfo(shortVersion: "?", displayVersion: "?", gitCommit: nil)
 
     public static func fromInfoDictionary(_ info: [String: Any]?) -> AppVersionInfo? {
@@ -77,5 +81,154 @@ public struct VersionComparison: Equatable, Sendable {
     public var menuMismatchItem: String? {
         guard isMismatch, let server else { return nil }
         return "⚠️ Version mismatch: Server \(server.formatted)"
+    }
+}
+
+public struct ReleaseVersion: Equatable, Comparable, Sendable {
+    public let segments: [Int]
+    public let prerelease: String?
+
+    public init?(parsing raw: String) {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        guard !trimmed.isEmpty else { return nil }
+
+        if let plusIndex = trimmed.firstIndex(of: "+") {
+            trimmed = String(trimmed[..<plusIndex])
+        }
+        guard !trimmed.isEmpty else { return nil }
+
+        let coreString: String
+        let prerelease: String?
+        if let dashIndex = trimmed.firstIndex(of: "-") {
+            coreString = String(trimmed[..<dashIndex])
+            let suffix = String(trimmed[trimmed.index(after: dashIndex)...])
+            prerelease = suffix.isEmpty ? nil : suffix
+            if suffix.isEmpty { return nil }
+        } else {
+            coreString = trimmed
+            prerelease = nil
+        }
+
+        let parts = coreString.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+
+        var parsedSegments: [Int] = []
+        parsedSegments.reserveCapacity(parts.count)
+        for part in parts {
+            guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Int(part) else {
+                return nil
+            }
+            parsedSegments.append(value)
+        }
+
+        self.segments = parsedSegments
+        self.prerelease = prerelease
+    }
+
+    public static func == (lhs: ReleaseVersion, rhs: ReleaseVersion) -> Bool {
+        compare(lhs, rhs) == .orderedSame
+    }
+
+    public static func < (lhs: ReleaseVersion, rhs: ReleaseVersion) -> Bool {
+        compare(lhs, rhs) == .orderedAscending
+    }
+
+    private static func compare(_ lhs: ReleaseVersion, _ rhs: ReleaseVersion) -> ComparisonResult {
+        let count = max(lhs.segments.count, rhs.segments.count)
+        for index in 0..<count {
+            let left = index < lhs.segments.count ? lhs.segments[index] : 0
+            let right = index < rhs.segments.count ? rhs.segments[index] : 0
+            if left < right { return .orderedAscending }
+            if left > right { return .orderedDescending }
+        }
+
+        switch (lhs.prerelease, rhs.prerelease) {
+        case (nil, nil):
+            return .orderedSame
+        case (nil, .some):
+            return .orderedDescending
+        case (.some, nil):
+            return .orderedAscending
+        case let (.some(left), .some(right)):
+            return left.compare(right, options: [.caseInsensitive, .numeric])
+        }
+    }
+}
+
+public struct LatestReleaseInfo: Equatable, Sendable {
+    public let tagName: String
+    public let version: String
+    public let releaseURL: URL
+
+    public static let defaultReleasePageURL = URL(string: "https://github.com/SurakTH/macrdp/releases/latest")!
+    public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/SurakTH/macrdp/releases/latest")!
+    public static let homebrewUpgradeCommand = "brew upgrade --cask s-macrdp"
+
+    public init(tagName: String, version: String, releaseURL: URL) {
+        self.tagName = tagName
+        self.version = version
+        self.releaseURL = releaseURL
+    }
+
+    public static func parseGitHubReleaseJSON(_ data: Data) -> LatestReleaseInfo? {
+        struct Payload: Decodable {
+            let tag_name: String
+            let html_url: String?
+            let draft: Bool?
+            let prerelease: Bool?
+        }
+
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
+            return nil
+        }
+        guard payload.draft != true, payload.prerelease != true else {
+            return nil
+        }
+
+        let tag = payload.tag_name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tag.isEmpty else { return nil }
+
+        let version = tag.hasPrefix("v") || tag.hasPrefix("V") ? "v\(tag.dropFirst())" : "v\(tag)"
+        let resolvedURL = validatedReleaseURL(payload.html_url) ?? defaultReleasePageURL
+        return LatestReleaseInfo(tagName: tag, version: version, releaseURL: resolvedURL)
+    }
+
+    private static func validatedReleaseURL(_ raw: String?) -> URL? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com",
+              url.path.lowercased().hasPrefix("/surakth/macrdp/releases/") else {
+            return nil
+        }
+        return url
+    }
+}
+
+public enum ReleaseUpdateStatus: Equatable, Sendable {
+    case upToDate(current: String, latest: LatestReleaseInfo)
+    case updateAvailable(current: String, latest: LatestReleaseInfo)
+    case aheadOfLatest(current: String, latest: LatestReleaseInfo)
+    case unknownCurrent(latest: LatestReleaseInfo)
+
+    public static func evaluate(current: AppVersionInfo, latest: LatestReleaseInfo) -> ReleaseUpdateStatus {
+        guard current.displayVersion != "?",
+              let currentVersion = ReleaseVersion(parsing: current.displayVersion),
+              let latestVersion = ReleaseVersion(parsing: latest.tagName) else {
+            return .unknownCurrent(latest: latest)
+        }
+
+        if currentVersion < latestVersion {
+            return .updateAvailable(current: current.formatted, latest: latest)
+        }
+        if currentVersion > latestVersion {
+            return .aheadOfLatest(current: current.formatted, latest: latest)
+        }
+        return .upToDate(current: current.formatted, latest: latest)
     }
 }

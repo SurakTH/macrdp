@@ -35,6 +35,9 @@ struct StatusView: View {
     @State private var conn: ConnectionInfo = .none
     @State private var live: LiveStats?
     @State private var versionInfo = VersionComparison(controller: .unknown, server: nil)
+    @State private var checkingUpdates = false
+    @State private var updateResult: Result<ReleaseUpdateStatus, UpdateCheckError>?
+    @State private var copiedBrewUpgrade = false
     private var externalServer: Bool { !stats.running && (live?.processId ?? 0) > 0 }
     @State private var connectTarget = "—"
     @State private var copiedAddress = false
@@ -49,7 +52,24 @@ struct StatusView: View {
                         ? (credentialStatus == .waiting ? "Waiting for account password"
                             : stats.running ? "Running (pid \(stats.pid))" : "Running")
                         : "Stopped"))
-                row("Version", versionInfo.statusSummary)
+                HStack {
+                    Text("Version")
+                    Spacer()
+                    Text(versionInfo.statusSummary)
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                    if checkingUpdates {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("Check for Updates") {
+                            checkForUpdates()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                if let updateResult {
+                    updateStatusView(updateResult)
+                }
                 if let warning = versionInfo.mismatchWarning {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -212,6 +232,64 @@ struct StatusView: View {
                 connectTarget = target
                 model.updateServerRunning(s.running)
             }
+        }
+    }
+
+    private func checkForUpdates() {
+        guard !checkingUpdates else { return }
+        checkingUpdates = true
+        copiedBrewUpgrade = false
+        let current = model.controller.controllerVersionInfo()
+        UpdateChecker.checkLatestRelease(current: current) { result in
+            checkingUpdates = false
+            updateResult = result
+        }
+    }
+
+    @ViewBuilder
+    private func updateStatusView(_ result: Result<ReleaseUpdateStatus, UpdateCheckError>) -> some View {
+        switch result {
+        case .success(.upToDate(_, let latest)):
+            Label("Up to date (\(latest.version))", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        case .success(.updateAvailable(_, let latest)):
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Update available: \(latest.version)", systemImage: "arrow.down.circle.fill")
+                    .font(.caption)
+                    .foregroundColor(.accentColor)
+                HStack {
+                    Button("Open Release Page") {
+                        NSWorkspace.shared.open(latest.releaseURL)
+                    }
+                    .controlSize(.small)
+                    Button(copiedBrewUpgrade ? "Copied" : "Copy brew upgrade") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
+                        copiedBrewUpgrade = true
+                    }
+                    .controlSize(.small)
+                }
+            }
+        case .success(.aheadOfLatest(_, let latest)):
+            Label("Ahead of latest release (latest: \(latest.version))", systemImage: "sparkles")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        case .success(.unknownCurrent(let latest)):
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Latest release: \(latest.version)", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Button("Open Release Page") {
+                    NSWorkspace.shared.open(latest.releaseURL)
+                }
+                .controlSize(.small)
+            }
+        case .failure(let error):
+            Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundColor(.orange)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

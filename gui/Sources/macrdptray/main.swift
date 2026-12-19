@@ -111,6 +111,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var activeServerAction: ServerAction?
     private var cachedAgentState: (loaded: Bool, pid: Int?) = (false, nil)
     private var glyphRefreshInFlight = false
+    private var updateCheckInFlight = false
     var cachedServerRunning: Bool { cachedAgentState.pid != nil }
     var cachedAgentStateSnapshot: (loaded: Bool, pid: Int?) { cachedAgentState }
 
@@ -294,6 +295,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item(st.loaded ? "Start" : "Start (first run sets up)", #selector(start)))
         }
         menu.addItem(.separator())
+        menu.addItem(item("Check for Updates…", #selector(checkForUpdatesMenuAction)))
+        menu.addItem(.separator())
         menu.addItem(item("Quit Controller", #selector(quit)))
     }
 
@@ -316,6 +319,70 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func restart() { performMenuAction(.restart) }
 
     @objc func repairInstallation() { performMenuAction(.repair) }
+
+    @objc func checkForUpdatesMenuAction() {
+        guard !updateCheckInFlight else { return }
+        updateCheckInFlight = true
+        UpdateChecker.checkLatestRelease(current: controllerVersionInfo()) { [weak self] result in
+            guard let self else { return }
+            self.updateCheckInFlight = false
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            defer {
+                if self.settingsWindowController == nil {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+
+            let alert = NSAlert()
+            switch result {
+            case .success(.updateAvailable(let current, let latest)):
+                alert.alertStyle = .informational
+                alert.messageText = "Update Available: \(latest.version)"
+                alert.informativeText = "You are running \(current). Download the latest DMG from GitHub or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
+                alert.addButton(withTitle: "Open Release Page")
+                alert.addButton(withTitle: "Copy brew upgrade")
+                alert.addButton(withTitle: "Later")
+                let response = alert.runModal()
+                if response == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(latest.releaseURL)
+                } else if response == .alertSecondButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
+                }
+            case .success(.upToDate(let current, _)):
+                alert.alertStyle = .informational
+                alert.messageText = "You're Up to Date"
+                alert.informativeText = "S' MacRDP Controller \(current) is the latest release."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            case .success(.aheadOfLatest(let current, let latest)):
+                alert.alertStyle = .informational
+                alert.messageText = "Ahead of Latest Release"
+                alert.informativeText = "You are running \(current), which is newer than the latest published release (\(latest.version))."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            case .success(.unknownCurrent(let latest)):
+                alert.alertStyle = .informational
+                alert.messageText = "Latest Release: \(latest.version)"
+                alert.informativeText = "Couldn't determine the current version of S' MacRDP Controller."
+                alert.addButton(withTitle: "Open Release Page")
+                alert.addButton(withTitle: "OK")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(latest.releaseURL)
+                }
+            case .failure(let error):
+                alert.alertStyle = .warning
+                alert.messageText = "Couldn't Check for Updates"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "Open Releases Page")
+                alert.addButton(withTitle: "OK")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(LatestReleaseInfo.defaultReleasePageURL)
+                }
+            }
+        }
+    }
 
     private func performMenuAction(_ action: ServerAction) {
         performServerAction(action) { [weak self] result in

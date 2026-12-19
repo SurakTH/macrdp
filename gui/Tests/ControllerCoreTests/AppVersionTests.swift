@@ -70,4 +70,108 @@ final class AppVersionTests: XCTestCase {
         XCTAssertNil(cmp.mismatchWarning)
         XCTAssertNil(cmp.menuMismatchItem)
     }
+
+    func testWindowTitle() {
+        let release = AppVersionInfo(shortVersion: "0.10.9.5", displayVersion: "0.10.9.5")
+        XCTAssertEqual(release.windowTitle, "S' MacRDP Controller — v0.10.9.5")
+
+        let dev = AppVersionInfo(shortVersion: "0.10.9.5", displayVersion: "0.10.9.5+9f8aae3", gitCommit: "9f8aae3")
+        XCTAssertEqual(dev.windowTitle, "S' MacRDP Controller — v0.10.9.5+9f8aae3")
+
+        XCTAssertEqual(AppVersionInfo.unknown.windowTitle, "S' MacRDP Controller")
+    }
+
+    func testReleaseVersionComparisons() throws {
+        let v01095 = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9.5"))
+        let v01096 = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9.6"))
+        let v010910 = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9.10"))
+        let v0109 = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9"))
+        let v01090 = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9.0"))
+        let vDev = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9.5+abc1234"))
+        let vPrefixed = try XCTUnwrap(ReleaseVersion(parsing: "v0.10.9.5"))
+        let vRC1 = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9.6-rc.1"))
+        let vRC2 = try XCTUnwrap(ReleaseVersion(parsing: "0.10.9.6-rc.2"))
+
+        XCTAssertLessThan(v01095, v01096)
+        XCTAssertLessThan(v01096, v010910)
+        XCTAssertEqual(v0109, v01090)
+        XCTAssertEqual(vDev, v01095)
+        XCTAssertEqual(vPrefixed, v01095)
+        XCTAssertLessThan(vRC1, v01096)
+        XCTAssertLessThan(vRC1, vRC2)
+
+        XCTAssertNil(ReleaseVersion(parsing: ""))
+        XCTAssertNil(ReleaseVersion(parsing: "v"))
+        XCTAssertNil(ReleaseVersion(parsing: "0.10.alpha"))
+        XCTAssertNil(ReleaseVersion(parsing: "0.10..9"))
+        XCTAssertNil(ReleaseVersion(parsing: "0.10.9-"))
+    }
+
+    func testParseGitHubReleaseJSON() throws {
+        let validJSON = """
+        {
+          "tag_name": "v0.10.9.6",
+          "html_url": "https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.6",
+          "draft": false,
+          "prerelease": false
+        }
+        """.data(using: .utf8)!
+        let parsed = try XCTUnwrap(LatestReleaseInfo.parseGitHubReleaseJSON(validJSON))
+        XCTAssertEqual(parsed.tagName, "v0.10.9.6")
+        XCTAssertEqual(parsed.version, "v0.10.9.6")
+        XCTAssertEqual(parsed.releaseURL.absoluteString, "https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.6")
+
+        let draftJSON = """
+        { "tag_name": "v0.10.9.7", "draft": true, "prerelease": false }
+        """.data(using: .utf8)!
+        XCTAssertNil(LatestReleaseInfo.parseGitHubReleaseJSON(draftJSON))
+
+        let prereleaseJSON = """
+        { "tag_name": "v0.10.9.7-rc.1", "draft": false, "prerelease": true }
+        """.data(using: .utf8)!
+        XCTAssertNil(LatestReleaseInfo.parseGitHubReleaseJSON(prereleaseJSON))
+
+        let untrustedURLJSON = """
+        {
+          "tag_name": "0.10.9.6",
+          "html_url": "https://evil.example/phish",
+          "draft": false,
+          "prerelease": false
+        }
+        """.data(using: .utf8)!
+        let fallback = try XCTUnwrap(LatestReleaseInfo.parseGitHubReleaseJSON(untrustedURLJSON))
+        XCTAssertEqual(fallback.version, "v0.10.9.6")
+        XCTAssertEqual(fallback.releaseURL, LatestReleaseInfo.defaultReleasePageURL)
+    }
+
+    func testEvaluateReleaseUpdateStatus() {
+        let latest = LatestReleaseInfo(
+            tagName: "v0.10.9.6",
+            version: "v0.10.9.6",
+            releaseURL: LatestReleaseInfo.defaultReleasePageURL
+        )
+
+        let older = AppVersionInfo(shortVersion: "0.10.9.5", displayVersion: "0.10.9.5")
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(current: older, latest: latest),
+            .updateAvailable(current: "v0.10.9.5", latest: latest)
+        )
+
+        let same = AppVersionInfo(shortVersion: "0.10.9.6", displayVersion: "0.10.9.6+abc1234", gitCommit: "abc1234")
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(current: same, latest: latest),
+            .upToDate(current: "v0.10.9.6+abc1234", latest: latest)
+        )
+
+        let newer = AppVersionInfo(shortVersion: "0.10.9.10", displayVersion: "0.10.9.10")
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(current: newer, latest: latest),
+            .aheadOfLatest(current: "v0.10.9.10", latest: latest)
+        )
+
+        XCTAssertEqual(
+            ReleaseUpdateStatus.evaluate(current: .unknown, latest: latest),
+            .unknownCurrent(latest: latest)
+        )
+    }
 }

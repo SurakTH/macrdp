@@ -22,7 +22,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.minSize = NSSize(width: 740, height: 650)
-        window.title = "S' MacRDP Controller Settings"
+        window.title = controller.controllerVersionInfo().windowTitle
         window.contentViewController = NSHostingController(rootView: SettingsView(model: model))
         window.isReleasedWhenClosed = false
         window.center()
@@ -87,6 +87,13 @@ extension AppController {
         main.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About S' MacRDP Controller", action: #selector(showAbout), keyEquivalent: "")
+        let checkUpdatesItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdatesMenuAction),
+            keyEquivalent: ""
+        )
+        checkUpdatesItem.target = self
+        appMenu.addItem(checkUpdatesItem)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide S' MacRDP Controller", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
@@ -190,14 +197,23 @@ struct SettingsView: View {
                     Button {
                         model.controller.showAbout()
                     } label: {
-                        Text(model.controller.controllerVersionInfo().formatted)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle")
+                                .font(.caption2)
+                            Text(model.controller.controllerVersionInfo().formatted)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(.primary.opacity(0.8))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.07))
+                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .padding(.vertical, 8)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                     .help("About S' MacRDP Controller")
                 }
                 .frame(width: 176)
