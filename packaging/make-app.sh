@@ -41,7 +41,7 @@ DISPLAY_VERSION="$("$REPO_ROOT/scripts/app-version.sh" --display)"
 GIT_COMMIT="$("$REPO_ROOT/scripts/app-version.sh" --commit)"
 [ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
 
-echo "==> macrdp.app v$DISPLAY_VERSION  (bundle: $VERSION, id: $BUNDLE_ID, identity: $IDENTITY, install: $APP_DIR)"
+echo "==> S MacRDP.app v$DISPLAY_VERSION  (bundle: $VERSION, id: $BUNDLE_ID, identity: $IDENTITY, install: $APP_DIR)"
 
 # 1. Build the release binary (native target).
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
@@ -53,7 +53,7 @@ BIN="$REPO_ROOT/target/release/macrdp"
 
 # 2. Assemble the bundle in a staging dir under target/ (already gitignored;
 #    dist/ holds the tracked install scripts, not build output).
-STAGE="$REPO_ROOT/target/macrdp.app"
+STAGE="$REPO_ROOT/target/S MacRDP.app"
 echo "==> staging bundle at $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
@@ -211,23 +211,23 @@ if [ "${NOTARIZE:-0}" = "1" ]; then
 fi
 
 # 4. Install to the stable path. cp -R preserves the signature.
-echo "==> installing to $APP_DIR/macrdp.app"
+echo "==> installing to $APP_DIR/S MacRDP.app"
 if ! mkdir -p "$APP_DIR" 2>/dev/null || [ ! -w "$APP_DIR" ]; then
     echo "    $APP_DIR is not writable — re-run with sudo, or set APP_DIR=\$HOME/Applications" >&2
     exit 1
 fi
-rm -rf "$APP_DIR/macrdp.app"
-cp -R "$STAGE" "$APP_DIR/macrdp.app"
-codesign --verify --strict "$APP_DIR/macrdp.app"
+rm -rf "$APP_DIR/S MacRDP.app"
+cp -R "$STAGE" "$APP_DIR/S MacRDP.app"
+codesign --verify --strict "$APP_DIR/S MacRDP.app"
 
 echo
-echo "Done. Installed: $APP_DIR/macrdp.app"
-codesign -dv "$APP_DIR/macrdp.app" 2>&1 | sed 's/^/    /'
+echo "Done. Installed: $APP_DIR/S MacRDP.app"
+codesign -dv "$APP_DIR/S MacRDP.app" 2>&1 | sed 's/^/    /'
 echo
 echo "Next:"
 echo "  1. Store the password once:"
-echo "       Open macrdp Controller and use Set Password (password stays off command-line arguments)."
+echo "       Open S' MacRDP Controller and use Set Password (password stays off command-line arguments)."
 echo "  2. Install + load the LaunchAgent:"
 echo "       APP_DIR=\"$APP_DIR\" packaging/install-launchagent.sh"
-echo "  3. Grant Screen Recording + Accessibility to macrdp.app when prompted"
+echo "  3. Grant Screen Recording + Accessibility to S MacRDP.app when prompted"
 echo "     (System Settings -> Privacy & Security)."

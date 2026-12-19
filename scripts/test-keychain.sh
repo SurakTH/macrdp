@@ -34,7 +34,7 @@ for password in ["initial-test-value", "updated-test-value"] {
     guard status == errSecSuccess else { fputs("native keychain store failed: \(status)\n", stderr); SecKeychainDelete(keychain); exit(1) }
     let reader = Process()
     reader.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-    reader.arguments = ["find-generic-password", "-s", "macrdp", "-a", "macrdp-isolated-test", "-w", path]
+    reader.arguments = ["find-generic-password", "-s", "s-macrdp", "-a", "macrdp-isolated-test", "-w", path]
     let output = Pipe()
     reader.standardOutput = output
     try reader.run()

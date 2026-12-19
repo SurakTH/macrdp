@@ -2,14 +2,14 @@ import XCTest
 @testable import ControllerCore
 
 final class LaunchAgentSpecTests: XCTestCase {
-    private let expectedBinary = "/Applications/macrdp.app/Contents/MacOS/macrdp"
+    private let expectedBinary = "/Applications/S MacRDP.app/Contents/MacOS/macrdp"
 
     private var spec: LaunchAgentSpec {
         LaunchAgentSpec(
             label: "io.github.surakth.macrdp",
             serverBinaryPath: expectedBinary,
-            configPath: "/Users/test/Library/Application Support/macrdp/config.env",
-            stderrPath: "/Users/test/Library/Logs/macrdp.err.log"
+            configPath: "/Users/test/Library/Application Support/s-macrdp/config.env",
+            stderrPath: "/Users/test/Library/Logs/s-macrdp.err.log"
         )
     }
 
@@ -28,9 +28,9 @@ final class LaunchAgentSpecTests: XCTestCase {
     func testMovedServerRequiresRepairEvenWhenOldBinaryStillExists() {
         var plist = spec.propertyList
         plist["ProgramArguments"] = [
-            "/Users/test/Applications/macrdp.app/Contents/MacOS/macrdp",
+            "/Users/test/Applications/S MacRDP.app/Contents/MacOS/macrdp",
             "--config",
-            "/Users/test/Library/Application Support/macrdp/config.env",
+            "/Users/test/Library/Application Support/s-macrdp/config.env",
         ]
 
         XCTAssertFalse(spec.matches(plist) { _ in true })
@@ -48,7 +48,7 @@ final class LaunchAgentSpecTests: XCTestCase {
     }
 
     func testProgramPathExtractsLegacyTargetForDiagnostics() {
-        let old = "/Users/test/Applications/macrdp.app/Contents/MacOS/macrdp"
+        let old = "/Users/test/Applications/S MacRDP.app/Contents/MacOS/macrdp"
         var plist = spec.propertyList
         plist["ProgramArguments"] = [old, "--config", "/tmp/config.env"]
 
@@ -56,7 +56,7 @@ final class LaunchAgentSpecTests: XCTestCase {
     }
 
     func testLoadedJobWithStaleCachedPathRequiresRepair() {
-        let old = "/Users/test/Applications/macrdp.app/Contents/MacOS/macrdp"
+        let old = "/Users/test/Applications/S MacRDP.app/Contents/MacOS/macrdp"
 
         XCTAssertTrue(spec.requiresRepair(
             plist: spec.propertyList,

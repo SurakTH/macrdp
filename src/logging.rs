@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
-/// The stable live-log filename. Archives are `macrdp.log.1`, `.2`, …
-const BASE: &str = "macrdp.log";
+/// The stable live-log filename. Archives are `s-macrdp.log.1`, `.2`, …
+const BASE: &str = "s-macrdp.log";
 
 const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 const DEFAULT_MAX_FILES: usize = 5;
@@ -176,9 +176,9 @@ fn make_file_writer(dir: &Path) -> Option<RotatingWriter> {
 
 /// Split an audit-file path into `(parent_dir, filename)`, defaulting a bare
 /// filename to the current dir and a **directory** target (an existing dir, or a
-/// path written with a trailing separator) to `<dir>/macrdp-audit.log`.
+/// path written with a trailing separator) to `<dir>/s-macrdp-audit.log`.
 fn split_audit_path(path: &Path) -> (PathBuf, String) {
-    const DEFAULT: &str = "macrdp-audit.log";
+    const DEFAULT: &str = "s-macrdp-audit.log";
     // Treat the whole path as a directory when it's an existing dir or was written
     // with a trailing separator (e.g. `/var/log/`) — otherwise `file_name()` would
     // pick the last component (`log`) and write `/var/log/log`.
@@ -415,12 +415,12 @@ mod tests {
         let mut r = Rotator::open(dir.clone(), BASE.to_string(), 100, 5).unwrap();
         // Two ~80-byte writes: the first fits, the second crosses 100 → rotates.
         r.write_all(&[b'a'; 80]).unwrap();
-        assert!(!dir.join("macrdp.log.1").exists());
+        assert!(!dir.join("s-macrdp.log.1").exists());
         r.write_all(&[b'b'; 80]).unwrap();
         r.flush().unwrap();
-        assert!(dir.join("macrdp.log.1").exists(), "archive should exist");
+        assert!(dir.join("s-macrdp.log.1").exists(), "archive should exist");
         // The live file now holds only the second write.
-        let live = std::fs::read(dir.join("macrdp.log")).unwrap();
+        let live = std::fs::read(dir.join("s-macrdp.log")).unwrap();
         assert_eq!(live.len(), 80);
         assert_eq!(live[0], b'b');
         let _ = std::fs::remove_dir_all(&dir);
@@ -436,11 +436,11 @@ mod tests {
             r.write_all(&[b'x'; 60]).unwrap();
         }
         r.flush().unwrap();
-        assert!(dir.join("macrdp.log").exists());
-        assert!(dir.join("macrdp.log.1").exists());
-        assert!(dir.join("macrdp.log.2").exists());
+        assert!(dir.join("s-macrdp.log").exists());
+        assert!(dir.join("s-macrdp.log.1").exists());
+        assert!(dir.join("s-macrdp.log.2").exists());
         assert!(
-            !dir.join(format!("macrdp.log.{}", max_files + 1)).exists(),
+            !dir.join(format!("s-macrdp.log.{}", max_files + 1)).exists(),
             "must not keep more than max_files archives"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn appends_and_seeds_counter_on_open() {
         let dir = unique_dir("seed");
-        std::fs::write(dir.join("macrdp.log"), b"preexisting-content").unwrap();
+        std::fs::write(dir.join("s-macrdp.log"), b"preexisting-content").unwrap();
         let r = Rotator::open(dir.clone(), BASE.to_string(), 1024, 5).unwrap();
         assert_eq!(r.written, "preexisting-content".len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
@@ -471,16 +471,16 @@ mod tests {
     #[test]
     fn custom_base_rotates_under_its_own_name() {
         let dir = unique_dir("audit-base");
-        let mut r = Rotator::open(dir.clone(), "macrdp-audit.log".to_string(), 100, 5).unwrap();
+        let mut r = Rotator::open(dir.clone(), "s-macrdp-audit.log".to_string(), 100, 5).unwrap();
         r.write_all(&[b'a'; 80]).unwrap();
         r.write_all(&[b'b'; 80]).unwrap(); // crosses 100 → rotates
         r.flush().unwrap();
         assert!(
-            dir.join("macrdp-audit.log.1").exists(),
+            dir.join("s-macrdp-audit.log.1").exists(),
             "archives under base"
         );
         assert!(
-            !dir.join("macrdp.log").exists(),
+            !dir.join("s-macrdp.log").exists(),
             "must not touch the main-log name"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -488,9 +488,9 @@ mod tests {
 
     #[test]
     fn split_audit_path_variants() {
-        let (d, b) = split_audit_path(Path::new("/var/log/macrdp-audit.log"));
+        let (d, b) = split_audit_path(Path::new("/var/log/s-macrdp-audit.log"));
         assert_eq!(d, PathBuf::from("/var/log"));
-        assert_eq!(b, "macrdp-audit.log");
+        assert_eq!(b, "s-macrdp-audit.log");
         // Bare filename → current dir.
         let (d, b) = split_audit_path(Path::new("audit.log"));
         assert_eq!(d, PathBuf::from("."));
@@ -498,7 +498,7 @@ mod tests {
         // Trailing-separator directory → default filename inside it (not `/var/log/log`).
         let (d, b) = split_audit_path(Path::new("/var/log/"));
         assert_eq!(d, PathBuf::from("/var/log/"));
-        assert_eq!(b, "macrdp-audit.log");
+        assert_eq!(b, "s-macrdp-audit.log");
     }
 
     /// The load-bearing guarantee: the audit JSON sink receives `macrdp::audit`

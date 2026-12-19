@@ -12,7 +12,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GUI_DIR="$REPO_ROOT/gui"
 APP_DIR="${APP_DIR:-/Applications}"
 IDENTITY="${CODESIGN_IDENTITY:--}"
-APP_NAME="macrdp Controller.app"
+APP_NAME="S MacRDP Controller.app"
 # MUST match the BUNDLE_PREFIX used by packaging/{make-app,install-launchagent}.sh.
 # The controller derives the server's LaunchAgent label by stripping ".controller"
 # from its own bundle id at runtime, so this prefix decides which agent it drives.
@@ -24,7 +24,7 @@ DISPLAY_VERSION="$("$REPO_ROOT/scripts/app-version.sh" --display)"
 GIT_COMMIT="$("$REPO_ROOT/scripts/app-version.sh" --commit)"
 [ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
 
-echo "==> macrdp Controller v$DISPLAY_VERSION  (bundle: $VERSION, id: $CONTROLLER_ID, identity: $IDENTITY, install: $APP_DIR)"
+echo "==> S' MacRDP Controller v$DISPLAY_VERSION  (bundle: $VERSION, id: $CONTROLLER_ID, identity: $IDENTITY, install: $APP_DIR)"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> swift build -c release --product macrdptray"
@@ -45,8 +45,8 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>macrdp Controller</string>
-    <key>CFBundleDisplayName</key><string>macrdp Controller</string>
+    <key>CFBundleName</key><string>S' MacRDP Controller</string>
+    <key>CFBundleDisplayName</key><string>S' MacRDP Controller</string>
     <key>CFBundleIdentifier</key><string>$CONTROLLER_ID</string>
     <key>CFBundleExecutable</key><string>macrdptray</string>
     <key>CFBundlePackageType</key><string>APPL</string>
@@ -145,4 +145,4 @@ codesign --verify --strict "$APP_DIR/$APP_NAME"
 echo
 echo "Done. Installed: $APP_DIR/$APP_NAME"
 echo "Launch it:  open \"$APP_DIR/$APP_NAME\"   (a display icon appears in the menu bar)"
-echo "Note: install macrdp.app beside it; Start self-installs or repairs the LaunchAgent."
+echo "Note: install S MacRDP.app beside it; Start self-installs or repairs the LaunchAgent."

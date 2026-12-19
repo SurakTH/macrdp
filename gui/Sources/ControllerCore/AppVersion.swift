@@ -60,7 +60,7 @@ public struct VersionComparison: Equatable, Sendable {
 
     public var statusSummary: String {
         guard let server else {
-            return "\(controller.formatted) (macrdp.app not found)"
+            return "\(controller.formatted) (S MacRDP.app not found)"
         }
         if isMismatch {
             return "Controller \(controller.formatted) · Server \(server.formatted)"
@@ -70,8 +70,8 @@ public struct VersionComparison: Equatable, Sendable {
 
     public var mismatchWarning: String? {
         guard isMismatch, let server else { return nil }
-        return "Version mismatch: Controller is \(controller.formatted) while macrdp.app is \(server.formatted). "
-            + "Copy both macrdp.app and macrdp Controller.app from the same release into Applications."
+        return "Version mismatch: Controller is \(controller.formatted) while S MacRDP.app is \(server.formatted). "
+            + "Copy both S MacRDP.app and S MacRDP Controller.app from the same release into Applications."
     }
 
     public var menuMismatchItem: String? {

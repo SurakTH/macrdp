@@ -66,7 +66,7 @@ final class AppVersionTests: XCTestCase {
         let ctrl = AppVersionInfo(shortVersion: "0.10.9.4", displayVersion: "0.10.9.4+9f8aae3", gitCommit: "9f8aae3")
         let cmp = VersionComparison(controller: ctrl, server: nil)
         XCTAssertFalse(cmp.isMismatch)
-        XCTAssertEqual(cmp.statusSummary, "v0.10.9.4+9f8aae3 (macrdp.app not found)")
+        XCTAssertEqual(cmp.statusSummary, "v0.10.9.4+9f8aae3 (S MacRDP.app not found)")
         XCTAssertNil(cmp.mismatchWarning)
         XCTAssertNil(cmp.menuMismatchItem)
     }

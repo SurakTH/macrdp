@@ -184,7 +184,7 @@ async fn ensure_screen_recording_access() -> Result<()> {
             }
 
             warn!(
-                "Screen Recording permission NOT granted. Enable it for macrdp.app in \
+                "Screen Recording permission NOT granted. Enable it for S MacRDP.app in \
                  System Settings → Privacy & Security, then restart macrdp."
             );
             if !std::io::stdout().is_terminal() {
@@ -270,7 +270,7 @@ struct Args {
     skip_auth: bool,
 
     /// Read the password from the macOS Keychain instead of prompting.
-    /// Expects a generic-password entry: service `macrdp`, account = the
+    /// Expects a generic-password entry: service `s-macrdp`, account = the
     /// resolved username. Create it once with:
     ///   security add-generic-password -s macrdp -a $USER -w
     /// Lets launchd start macrdp without an interactive terminal.
@@ -287,7 +287,7 @@ struct Args {
 
     /// Directory holding cert.pem / key.pem. Generated on first run and
     /// reused thereafter so clients see a stable fingerprint across restarts.
-    /// Defaults to ~/Library/Application Support/macrdp.
+    /// Defaults to ~/Library/Application Support/s-macrdp.
     #[arg(long)]
     cert_dir: Option<PathBuf>,
 
@@ -305,7 +305,7 @@ struct Args {
     #[arg(long)]
     key: Option<PathBuf>,
 
-    /// Directory for the rotating log file (`macrdp.log`, size-bounded via
+    /// Directory for the rotating log file (`s-macrdp.log`, size-bounded via
     /// MACRDP_LOG_MAX_BYTES / MACRDP_LOG_MAX_FILES). If unset, logs go to a
     /// rotating file in ~/Library/Logs when running headless (stdout is not a
     /// TTY, e.g. under the LaunchAgent) and to stdout when interactive.
@@ -318,7 +318,7 @@ struct Args {
     /// and forward. Off by default; the human-readable audit lines still appear in
     /// the main log. The file self-rotates (MACRDP_AUDIT_LOG_MAX_BYTES /
     /// MACRDP_AUDIT_LOG_MAX_FILES). Setting MACRDP_AUDIT_JSON=1 enables it at the
-    /// default path `<log-dir>/macrdp-audit.log` without naming a file here. See
+    /// default path `<log-dir>/s-macrdp-audit.log` without naming a file here. See
     /// docs/siem-forwarding.md. Config key: AUDIT_FILE.
     #[arg(long)]
     audit_file: Option<PathBuf>,
@@ -728,7 +728,7 @@ struct Args {
     /// opt in too (mstsc: Remote audio -> Settings -> "Record from this computer";
     /// FreeRDP: /microphone). REQUIRES the "macrdp Microphone" plug-in to be
     /// installed once — the menu-bar controller's Settings -> Redirection ->
-    /// Microphone, or macrdp.app/Contents/Resources/install-audio-plugin.sh (a
+    /// Microphone, or S MacRDP.app/Contents/Resources/install-audio-plugin.sh (a
     /// file copy into the system HAL plug-ins dir + a coreaudiod restart, one admin
     /// prompt, no entitlement); without it macrdp still negotiates and receives the
     /// audio, it just has no device to feed. Only 16-bit PCM at 44.1 kHz is
@@ -1224,7 +1224,7 @@ fn check_password_file_access(mode: u32, owner: u32, euid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Shell out to `security find-generic-password -s macrdp -a <user> -w`,
+/// Shell out to `security find-generic-password -s s-macrdp -a <user> -w`,
 /// which prints the password on stdout. The Keychain entry has to be
 /// created out-of-band; this never prompts the user interactively.
 fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
@@ -1232,7 +1232,7 @@ fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
         .args([
             "find-generic-password",
             "-s",
-            "macrdp",
+            "s-macrdp",
             "-a",
             username,
             "-w",
@@ -1241,7 +1241,7 @@ fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
         .context("invoke security(1)")?;
     if !out.status.success() {
         return Err(anyhow!(
-            "keychain entry not found (run: security add-generic-password -s macrdp -a {username} -w)"
+            "keychain entry not found (run: security add-generic-password -s s-macrdp -a {username} -w)"
         ));
     }
     // Wrap as soon as we touch the bytes so the underlying allocation is
@@ -1253,14 +1253,14 @@ fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
         s.pop();
     }
     if s.is_empty() {
-        return Err(anyhow!("keychain entry for macrdp is empty"));
+        return Err(anyhow!("keychain entry for s-macrdp is empty"));
     }
     Ok(s)
 }
 
 fn default_cert_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/macrdp"))
+    Ok(PathBuf::from(home).join("Library/Application Support/s-macrdp"))
 }
 
 fn load_pem_cert_and_key(
@@ -3038,7 +3038,7 @@ async fn async_main() -> Result<()> {
                 .clone()
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs")))
                 .unwrap_or_else(|| PathBuf::from("."));
-            Some(dir.join("macrdp-audit.log"))
+            Some(dir.join("s-macrdp-audit.log"))
         } else {
             None
         }

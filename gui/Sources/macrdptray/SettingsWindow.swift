@@ -22,7 +22,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.minSize = NSSize(width: 740, height: 650)
-        window.title = "macrdp Controller Settings"
+        window.title = "S' MacRDP Controller Settings"
         window.contentViewController = NSHostingController(rootView: SettingsView(model: model))
         window.isReleasedWhenClosed = false
         window.center()
@@ -86,11 +86,11 @@ extension AppController {
         let appItem = NSMenuItem()
         main.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About macrdp Controller", action: #selector(showAbout), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About S' MacRDP Controller", action: #selector(showAbout), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide macrdp Controller", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Hide S' MacRDP Controller", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit macrdp Controller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit S' MacRDP Controller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -198,7 +198,7 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                     .padding(.vertical, 8)
                     .padding(.horizontal, 12)
-                    .help("About macrdp Controller")
+                    .help("About S' MacRDP Controller")
                 }
                 .frame(width: 176)
 
@@ -885,7 +885,7 @@ private struct PermissionsTab: View {
                 Section("Server to authorize") {
                     Text(server.path).textSelection(.enabled)
                         .font(.caption).foregroundColor(.secondary)
-                    Button("Show macrdp.app in Finder") {
+                    Button("Show S MacRDP.app in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([server])
                     }
                     Text("If more than one macrdp app is installed, add this exact app in System Settings. Restart the server after granting permissions.")
@@ -1032,7 +1032,7 @@ private struct StatusView: View {
                     Spacer()
                     Button("Repair Installation") { model.beginServerAction(.repair) }
                         .disabled(model.serverBusy || !model.serverStatusKnown || externalServer)
-                        .help("Rebuild the LaunchAgent with the current macrdp.app path, then start it")
+                        .help("Rebuild the LaunchAgent with the current S MacRDP.app path, then start it")
                 }
                 if model.serverBusy {
                     ProgressView().controlSize(.small)
@@ -1056,7 +1056,7 @@ private struct StatusView: View {
                screenPermission == false || inputPermission == false {
                 Section("Privacy permissions") {
                     if screenPermission == false {
-                        Text("Screen Recording is off for macrdp.app.")
+                        Text("Screen Recording is off for S MacRDP.app.")
                         Button("Open Screen Recording…") { model.controller.openScreenRecording() }
                     }
                     if inputPermission == false {
@@ -1295,7 +1295,7 @@ extension AppController {
             + "Fork-specific improvements were developed with assistance from OpenAI Codex "
             + "using GPT-5.6 Sol. Licensed under MIT OR Apache-2.0."
         let opts: [NSApplication.AboutPanelOptionKey: Any] = [
-            .applicationName: "macrdp Controller",
+            .applicationName: "S' MacRDP Controller",
             .applicationVersion: comparison.controller.displayVersion,
             .credits: NSAttributedString(
                 string: body,

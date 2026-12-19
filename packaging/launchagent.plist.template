@@ -22,9 +22,9 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>__APP_DIR__/macrdp.app/Contents/MacOS/macrdp</string>
+        <string>__APP_DIR__/S MacRDP.app/Contents/MacOS/macrdp</string>
         <string>--config</string>
-        <string>__HOME__/Library/Application Support/macrdp/config.env</string>
+        <string>__HOME__/Library/Application Support/s-macrdp/config.env</string>
     </array>
 
     <key>RunAtLoad</key>
@@ -35,10 +35,10 @@
     <key>KeepAlive</key>
     <true/>
 
-    <!-- No StandardOutPath: the binary writes (and rotates) macrdp.log itself.
+    <!-- No StandardOutPath: the binary writes (and rotates) s-macrdp.log itself.
          StandardErrorPath keeps panics + pre-logging-init stderr in a small file. -->
     <key>StandardErrorPath</key>
-    <string>__HOME__/Library/Logs/macrdp.err.log</string>
+    <string>__HOME__/Library/Logs/s-macrdp.err.log</string>
 
     <key>EnvironmentVariables</key>
     <dict>

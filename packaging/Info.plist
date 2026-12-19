@@ -22,9 +22,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>macrdp</string>
+    <string>S' MacRDP</string>
     <key>CFBundleDisplayName</key>
-    <string>macrdp</string>
+    <string>S' MacRDP</string>
     <key>CFBundleIdentifier</key>
     <string>__BUNDLE_ID__</string>
     <key>CFBundleExecutable</key>
@@ -44,10 +44,10 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>macrdp uses AppleScript to forward macOS hotkeys (Spotlight, clipboard paste) on behalf of connected RDP clients.</string>
+    <string>S' MacRDP uses AppleScript to forward macOS hotkeys (Spotlight, clipboard paste) on behalf of connected RDP clients.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>macrdp captures system audio to play it on connected Remote Desktop clients.</string>
+    <string>S' MacRDP captures system audio to play it on connected Remote Desktop clients.</string>
     <key>NSHumanReadableCopyright</key>
-    <string>macrdp — native RDP server for macOS.</string>
+    <string>S' MacRDP — native RDP server for macOS (fork of clintcan/macrdp; MIT OR Apache-2.0).</string>
 </dict>
 </plist>

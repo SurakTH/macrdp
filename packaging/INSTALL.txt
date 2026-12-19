@@ -1,12 +1,17 @@
-macrdp — Quick Start
-====================
+S' MacRDP — Quick Start
+=======================
 
-1. Drag BOTH macrdp.app and macrdp Controller.app to Applications.
-2. Open macrdp Controller and choose Start Server.
+1. Drag BOTH S MacRDP.app and S MacRDP Controller.app to Applications.
+2. Open S' MacRDP Controller and choose Start Server.
 3. Enter your Mac account password when asked. It is stored in your login
-   Keychain and is used only to authenticate RDP clients.
-4. Grant macrdp.app Screen Recording and Accessibility access when macOS asks,
+   Keychain (service "s-macrdp") and is used only to authenticate RDP clients.
+4. Grant S MacRDP.app Screen Recording and Accessibility access when macOS asks,
    then choose Start Server again.
+
+Side-by-side coexistence: S' MacRDP uses separate app bundles, configuration
+(~/Library/Application Support/s-macrdp), logs (~/Library/Logs/s-macrdp*.log),
+and Keychain service ("s-macrdp") from upstream macrdp. Both default to port
+3390; change the port in the Controller if you want to run both at once.
 
 If the apps were moved or replaced, open the Controller's Status page and use
 Repair Installation. Your settings, TLS certificate, and Keychain password are
@@ -15,5 +20,6 @@ preserved.
 These community release builds are ad-hoc signed, not Apple-notarized. On first
 launch you may need to right-click each app and choose Open.
 
+License: MIT OR Apache-2.0 (see LICENSE-MIT, LICENSE-APACHE, and CREDITS.md).
 Project: https://github.com/SurakTH/macrdp
 Based on macrdp by Clint Canada and contributors.

@@ -27,7 +27,7 @@ pub fn should_check(rejected: Option<&str>, current: &str) -> bool {
 }
 
 /// File name of the status file, in the config directory
-/// (`~/Library/Application Support/macrdp`). Its first line is the
+/// (`~/Library/Application Support/s-macrdp`). Its first line is the
 /// [`Failure::code`]; the controller keys its menu on it.
 pub const STATUS_FILE: &str = "auth-status";
 

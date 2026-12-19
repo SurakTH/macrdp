@@ -36,7 +36,7 @@ extension AppController {
 
         let a = NSAlert()
         a.alertStyle = .informational
-        a.messageText = "macrdp Controller runs in the menu bar"
+        a.messageText = "S' MacRDP Controller runs in the menu bar"
         a.informativeText = """
             Look for the display icon (a small monitor) near the clock. Click it and \
             choose “Start (first run sets up)” to install and start the RDP server.

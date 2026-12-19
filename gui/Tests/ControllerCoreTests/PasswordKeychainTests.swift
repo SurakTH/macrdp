@@ -28,7 +28,7 @@ final class PasswordKeychainTests: XCTestCase {
             let query = query as NSDictionary
             let changes = changes as NSDictionary
             XCTAssertNil(query[kSecValueData])
-            XCTAssertEqual(query[kSecAttrService] as? String, "macrdp")
+            XCTAssertEqual(query[kSecAttrService] as? String, "s-macrdp")
             XCTAssertEqual(changes[kSecValueData] as? Data, Data("replacement".utf8))
             XCTAssertNil(changes[kSecAttrAccess], "Password update must preserve the existing reader ACL")
             updated = true

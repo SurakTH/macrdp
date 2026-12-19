@@ -17,11 +17,11 @@ public enum PasswordKeychain {
         status = SecTrustedApplicationCreateFromPath(nil, &writer)
         guard status == errSecSuccess, let writer else { return status }
         var access: SecAccess?
-        status = SecAccessCreate("macrdp account password" as CFString, [writer, trusted] as CFArray, &access)
+        status = SecAccessCreate("S' MacRDP account password" as CFString, [writer, trusted] as CFArray, &access)
         guard status == errSecSuccess, let access else { return status }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "macrdp",
+            kSecAttrService as String: "s-macrdp",
             kSecAttrAccount as String: account
         ]
         var bytes = Data(password.utf8)

@@ -17,11 +17,11 @@ BUNDLE_PREFIX="${BUNDLE_PREFIX:-io.github.surakth}"
 LABEL="$BUNDLE_PREFIX.macrdp"
 UID_NUM="$(id -u)"
 
-APP="$APP_DIR/macrdp.app"
-[ -d "$APP" ] || { echo "macrdp.app not found at $APP — run packaging/make-app.sh first" >&2; exit 1; }
+APP="$APP_DIR/S MacRDP.app"
+[ -d "$APP" ] || { echo "S MacRDP.app not found at $APP — run packaging/make-app.sh first" >&2; exit 1; }
 
 # 1. Seed config.env if absent.
-SUPPORT="$HOME/Library/Application Support/macrdp"
+SUPPORT="$HOME/Library/Application Support/s-macrdp"
 mkdir -p "$SUPPORT" "$HOME/Library/Logs" "$HOME/Library/LaunchAgents"
 CONFIG="$SUPPORT/config.env"
 if [ ! -f "$CONFIG" ]; then
@@ -58,6 +58,6 @@ launchctl kickstart -k "gui/$UID_NUM/$LABEL"
 echo
 echo "Loaded $LABEL."
 echo "  status:  launchctl print gui/$UID_NUM/$LABEL | grep -E 'state|pid'"
-echo "  logs:    tail -f ~/Library/Logs/macrdp.log"
+echo "  logs:    tail -f ~/Library/Logs/s-macrdp.log"
 echo "  apply config change:  launchctl kickstart -k gui/$UID_NUM/$LABEL"
 echo "  stop:    launchctl bootout gui/$UID_NUM/$LABEL"

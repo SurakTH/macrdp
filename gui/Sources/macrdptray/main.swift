@@ -98,11 +98,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var service: String { "gui/\(uid)/\(label)" }
 
     var home: URL { FileManager.default.homeDirectoryForCurrentUser }
-    var configURL: URL { home.appendingPathComponent("Library/Application Support/macrdp/config.env") }
-    var logURL: URL { home.appendingPathComponent("Library/Logs/macrdp.log") }
-    // The server owns + rotates macrdp.log itself; stderr (panics, pre-logging
+    var configURL: URL { home.appendingPathComponent("Library/Application Support/s-macrdp/config.env") }
+    var logURL: URL { home.appendingPathComponent("Library/Logs/s-macrdp.log") }
+    // The server owns + rotates s-macrdp.log itself; stderr (panics, pre-logging
     // startup errors) goes to a small separate file.
-    var errLogURL: URL { home.appendingPathComponent("Library/Logs/macrdp.err.log") }
+    var errLogURL: URL { home.appendingPathComponent("Library/Logs/s-macrdp.err.log") }
     var plistURL: URL { home.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
 
     var timer: Timer?
@@ -121,7 +121,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory) // menu-bar only, no Dock icon
         installMainMenu() // so the Settings window's text fields get edit shortcuts
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "macrdp Controller")
+            button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "S' MacRDP Controller")
             button.image?.isTemplate = true
         }
         let menu = NSMenu()
@@ -179,9 +179,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // is glanceable without opening the menu.
                 self.statusItem.button?.alphaValue = running ? 1.0 : 0.4
                 self.statusItem.button?.toolTip = running
-                    ? "macrdp Controller: running (pid \(st.pid!))"
+                    ? "S' MacRDP Controller: running (pid \(st.pid!))"
                     : (st.loaded
-                        ? "macrdp Controller: stopped" : "macrdp Controller: not installed")
+                        ? "S' MacRDP Controller: stopped" : "S' MacRDP Controller: not installed")
             }
         }
     }
@@ -251,14 +251,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let version = versionComparison()
         let verSuffix = version.controller.displayVersion == "?" ? "" : " \(version.controller.formatted)"
         let header: String
-        if let action = activeServerAction { header = "macrdp Controller\(verSuffix) — \(action.progressTitle)" }
-        else if !st.loaded { header = "macrdp Controller\(verSuffix) — not installed" }
+        if let action = activeServerAction { header = "S' MacRDP Controller\(verSuffix) — \(action.progressTitle)" }
+        else if !st.loaded { header = "S' MacRDP Controller\(verSuffix) — not installed" }
         else if let pid = st.pid {
             header = CredentialStatus.latest(for: pid, in: logTail()) == .waiting
-                ? "macrdp Controller\(verSuffix) — waiting for account password"
-                : "macrdp Controller\(verSuffix) — running (pid \(pid))"
+                ? "S' MacRDP Controller\(verSuffix) — waiting for account password"
+                : "S' MacRDP Controller\(verSuffix) — running (pid \(pid))"
         }
-        else { header = "macrdp Controller\(verSuffix) — stopped" }
+        else { header = "S' MacRDP Controller\(verSuffix) — stopped" }
         let h = NSMenuItem(title: header, action: nil, keyEquivalent: "")
         h.isEnabled = false
         menu.addItem(h)
@@ -277,7 +277,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         // Show the tabbed Settings window (where all the config options now live).
-        menu.addItem(item("Show macrdp Controller…", #selector(showSettings)))
+        menu.addItem(item("Show S' MacRDP Controller…", #selector(showSettings)))
         menu.addItem(.separator())
 
         let running = st.pid != nil
@@ -354,7 +354,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let located = locateServerApp() else {
                 completion(ServerActionResult(
                     success: false,
-                    message: "Move both macrdp.app and macrdp Controller.app into Applications, "
+                    message: "Move both S MacRDP.app and S MacRDP Controller.app into Applications, "
                         + "then try again.",
                     running: cachedServerRunning,
                     repaired: false,
@@ -426,7 +426,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard let serverApp = locateServerApp() else {
             FileHandle.standardError.write(Data(
-                "error: macrdp.app not found next to the controller or in /Applications\n".utf8))
+                "error: S MacRDP.app not found next to the controller or in /Applications\n".utf8))
             return 1
         }
         let result = startServerNow(serverApp: serverApp, forceRepair: true)
@@ -437,14 +437,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         print("installed: \(plistURL.path) -> \(serverApp.path)")
         print(result.message)
         if !hasKeychainPassword() {
-            print("note: Keychain password not set — open macrdp Controller and choose Set Password…")
+            print("note: Keychain password not set — open S' MacRDP Controller and choose Set Password…")
         }
         return 0
     }
 
     // MARK: - Self-install
 
-    /// Locate the server bundle (`macrdp.app`): next to this controller first
+    /// Locate the server bundle (`S MacRDP.app`): next to this controller first
     /// (the usual case — both dragged into the same folder), then the standard
     /// install locations.
     // MARK: - macrdp Microphone (Core Audio driver)
@@ -508,13 +508,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = a.runModal()
         }
         guard let app = locateServerApp() else {
-            say("macrdp.app not found", "Install macrdp.app first, then run this again.")
+            say("S MacRDP.app not found", "Install S MacRDP.app first, then run this again.")
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-audio-plugin.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
             say("Installer not found",
-                "This macrdp.app build doesn't bundle the macrdp Microphone driver.")
+                "This S MacRDP.app build doesn't bundle the macrdp Microphone driver.")
             return
         }
         let out = run("/bin/bash", [installer] + args)
@@ -529,9 +529,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func locateServerApp() -> URL? {
         let candidates = [
-            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("macrdp.app"),
-            URL(fileURLWithPath: "/Applications/macrdp.app"),
-            home.appendingPathComponent("Applications/macrdp.app"),
+            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("S MacRDP.app"),
+            URL(fileURLWithPath: "/Applications/S MacRDP.app"),
+            home.appendingPathComponent("Applications/S MacRDP.app"),
         ]
         let fm = FileManager.default
         return candidates.first {
@@ -792,12 +792,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func serverStartupFailure(since marker: StartupLogMarker, port: UInt16, processPresent: Bool) -> String {
         let err = textSince(marker.stderr, in: errLogURL)
         if err.contains("NoShareableContent") || err.contains("declined TCC") {
-            return "Screen Recording permission isn't granted to macrdp.app. Enable it in "
+            return "Screen Recording permission isn't granted to S MacRDP.app. Enable it in "
                 + "System Settings → Privacy & Security, then start the server again."
         }
         let recent = textSince(marker.main, in: logURL)
         if recent.contains("Screen Recording permission NOT granted") {
-            return "Screen Recording permission isn't granted to macrdp.app. Enable it in "
+            return "Screen Recording permission isn't granted to S MacRDP.app. Enable it in "
                 + "System Settings → Privacy & Security, then start the server again."
         }
         if (recent + err).localizedCaseInsensitiveContains("Address already in use") {
@@ -866,7 +866,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let a = NSAlert()
         a.messageText = "Grant macrdp two permissions"
         a.informativeText = "macrdp needs Screen Recording (to share the display) and "
-            + "Accessibility (to forward keyboard/mouse). Enable macrdp.app in System "
+            + "Accessibility (to forward keyboard/mouse). Enable S MacRDP.app in System "
             + "Settings → Privacy & Security, then it'll work."
         a.addButton(withTitle: "Open Privacy Settings")
         a.addButton(withTitle: "Later")
@@ -975,13 +975,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = a.runModal()
         }
         guard let app = locateServerApp() else {
-            say("macrdp.app not found", "Install macrdp.app first, then run this again.")
+            say("S MacRDP.app not found", "Install S MacRDP.app first, then run this again.")
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-ifd-handler.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
             say("Installer not found",
-                "This macrdp.app build doesn't bundle the smart-card handler installer.")
+                "This S MacRDP.app build doesn't bundle the smart-card handler installer.")
             return
         }
         var env: [String: String] = [:]
