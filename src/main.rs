@@ -66,29 +66,29 @@ pub(crate) static RESYNC_AUDIO: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 use std::fs;
-use std::io::{BufReader, IsTerminal};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use der::Decode;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, Codec, CodecProperty, NsCodec, RemoteFxContainer,
 };
 use ironrdp_server::{Credentials, RdpServer};
-use rcgen::{generate_simple_self_signed, CertifiedKey};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::ServerConfig;
-use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
-use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
+mod credentials;
+mod tls;
+
 use crate::capture::{primary_display_size, CaptureDisplay};
+#[cfg(test)]
+use crate::credentials::{check_password_file_access, MAX_PASSWORD_FILE_BYTES};
+use crate::credentials::{read_password_file, read_password_from_keychain};
 use crate::input::{ensure_accessibility_access, MacInputHandler};
+use crate::tls::{default_cert_dir, make_tls_acceptor, TlsMaterial};
 
 const FALLBACK_WIDTH: u16 = 1280;
 const FALLBACK_HEIGHT: u16 = 720;
@@ -1091,270 +1091,6 @@ fn spawn_hud_helper() -> Option<std::process::Child> {
     }
 }
 
-/// Largest password file `--password-file` accepts.
-const MAX_PASSWORD_FILE_BYTES: usize = 4096;
-
-/// Read the password from `--password-file`. The file must belong to the
-/// user that runs macrdp and must give no access to group or others (mode
-/// 0600 or 0400), as ssh requires for private keys, and on macOS must have no
-/// access control list; otherwise it is refused.
-/// One trailing `\n` (or `\r\n`) is stripped; an empty password is an error.
-/// The bytes are read into one buffer of a fixed size that is never
-/// reallocated, so no unzeroized copy of the password is left on the heap.
-fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-
-    // O_NONBLOCK: opening a FIFO without a writer would otherwise block
-    // startup with no log line; it is refused below as not a regular file.
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("opening password file {}", path.display()))?;
-    // Check the opened file, not the path, so a swap between check and read
-    // cannot pass a different file.
-    let meta = file
-        .metadata()
-        .with_context(|| format!("reading metadata of password file {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(anyhow!(
-            "password file {} is not a regular file",
-            path.display()
-        ));
-    }
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    check_password_file_access(meta.mode(), meta.uid(), euid)
-        .with_context(|| format!("password file {}", path.display()))?;
-    // A macOS ACL can grant access that the mode bits do not show, for
-    // example one inherited from the parent folder.
-    #[cfg(target_os = "macos")]
-    if has_extended_acl(&file).with_context(|| format!("password file {}", path.display()))? {
-        return Err(anyhow!(
-            "password file {} has an access control list; remove it with `chmod -N {}`",
-            path.display(),
-            path.display()
-        ));
-    }
-
-    let mut buf = Zeroizing::new(vec![0u8; MAX_PASSWORD_FILE_BYTES + 1]);
-    let mut len = 0;
-    loop {
-        let n = file
-            .read(&mut buf[len..])
-            .with_context(|| format!("reading password file {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        len += n;
-        if len == buf.len() {
-            return Err(anyhow!(
-                "password file {} is larger than {MAX_PASSWORD_FILE_BYTES} bytes",
-                path.display()
-            ));
-        }
-    }
-    buf.truncate(len); // keeps the allocation
-    let bytes = std::mem::take(&mut *buf);
-    let mut s = match String::from_utf8(bytes) {
-        Ok(s) => Zeroizing::new(s),
-        Err(e) => {
-            drop(Zeroizing::new(e.into_bytes()));
-            return Err(anyhow!(
-                "password file {} is not valid UTF-8",
-                path.display()
-            ));
-        }
-    };
-    if s.ends_with('\n') {
-        s.pop();
-        if s.ends_with('\r') {
-            s.pop();
-        }
-    }
-    if s.is_empty() {
-        return Err(anyhow!("password file {} is empty", path.display()));
-    }
-    Ok(s)
-}
-
-/// Whether the open file has an extended access control list (any entry).
-#[cfg(target_os = "macos")]
-fn has_extended_acl(file: &fs::File) -> Result<bool> {
-    use std::os::fd::AsRawFd;
-
-    // <sys/acl.h>; the libc crate does not declare these.
-    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
-    unsafe extern "C" {
-        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
-        fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
-    }
-
-    // SAFETY: the fd stays open while `file` is borrowed; a non-null result is
-    // freed once below.
-    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
-    if acl.is_null() {
-        let err = std::io::Error::last_os_error();
-        // ENOENT: no ACL. ENOTSUP: the file system has no ACLs.
-        return match err.raw_os_error() {
-            Some(libc::ENOENT | libc::ENOTSUP) => Ok(false),
-            _ => Err(err).context("reading its access control list"),
-        };
-    }
-    // SAFETY: `acl` came from acl_get_fd_np and is not used after this.
-    unsafe { acl_free(acl) };
-    Ok(true)
-}
-
-/// The access rule for `--password-file`: owned by `euid` and no permission
-/// bits for group or others.
-fn check_password_file_access(mode: u32, owner: u32, euid: u32) -> Result<()> {
-    if owner != euid {
-        return Err(anyhow!(
-            "is owned by uid {owner}, not by the user running macrdp (uid {euid})"
-        ));
-    }
-    if mode & 0o077 != 0 {
-        return Err(anyhow!(
-            "has mode {:04o}; group and others must have no access (chmod 600)",
-            mode & 0o7777
-        ));
-    }
-    Ok(())
-}
-
-/// Shell out to `security find-generic-password -s s-macrdp -a <user> -w`,
-/// which prints the password on stdout. The Keychain entry has to be
-/// created out-of-band; this never prompts the user interactively.
-fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
-    let out = std::process::Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            "s-macrdp",
-            "-a",
-            username,
-            "-w",
-        ])
-        .output()
-        .context("invoke security(1)")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "keychain entry not found (run: security add-generic-password -s s-macrdp -a {username} -w)"
-        ));
-    }
-    // Wrap as soon as we touch the bytes so the underlying allocation is
-    // zeroed when this scope drops. `security` appends a single \n.
-    let mut s = Zeroizing::new(
-        String::from_utf8(out.stdout).map_err(|_| anyhow!("keychain returned non-UTF8 bytes"))?,
-    );
-    if s.ends_with('\n') {
-        s.pop();
-    }
-    if s.is_empty() {
-        return Err(anyhow!("keychain entry for s-macrdp is empty"));
-    }
-    Ok(s)
-}
-
-fn default_cert_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/s-macrdp"))
-}
-
-fn load_pem_cert_and_key(
-    cert_path: &Path,
-    key_path: &Path,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let cert_file =
-        fs::File::open(cert_path).with_context(|| format!("open cert {}", cert_path.display()))?;
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
-        .collect::<std::io::Result<_>>()
-        .with_context(|| format!("parse cert {}", cert_path.display()))?;
-    if certs.is_empty() {
-        return Err(anyhow!("no certificates in {}", cert_path.display()));
-    }
-
-    let key_meta =
-        fs::metadata(key_path).with_context(|| format!("stat key {}", key_path.display()))?;
-    let mode = key_meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(anyhow!(
-            "private key {} is group/world-accessible (mode {:o}); refusing to use it. \
-             Fix with: chmod 600 {}",
-            key_path.display(),
-            mode,
-            key_path.display(),
-        ));
-    }
-
-    let key_file =
-        fs::File::open(key_path).with_context(|| format!("open key {}", key_path.display()))?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
-        .with_context(|| format!("parse key {}", key_path.display()))?
-        .ok_or_else(|| anyhow!("no private key in {}", key_path.display()))?;
-
-    Ok((certs, key))
-}
-
-fn generate_and_persist(
-    cert_dir: &Path,
-    cert_path: &Path,
-    key_path: &Path,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    fs::create_dir_all(cert_dir)
-        .with_context(|| format!("create cert dir {}", cert_dir.display()))?;
-
-    let CertifiedKey { cert, key_pair } =
-        generate_simple_self_signed(vec!["localhost".to_string()])
-            .context("generate self-signed cert")?;
-
-    let cert_pem = cert.pem();
-    let key_pem = key_pair.serialize_pem();
-
-    fs::write(cert_path, &cert_pem)
-        .with_context(|| format!("write cert {}", cert_path.display()))?;
-
-    // Create key with 0600 from the start — never let it briefly exist 0644.
-    {
-        use std::io::Write as _;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(key_path)
-            .with_context(|| format!("create key {}", key_path.display()))?;
-        f.write_all(key_pem.as_bytes())
-            .with_context(|| format!("write key {}", key_path.display()))?;
-    }
-    // If the file pre-existed with looser perms, OpenOptions::mode is a no-op
-    // on truncate — re-assert 0600 explicitly.
-    fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod key {}", key_path.display()))?;
-
-    let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = PrivateKeyDer::try_from(key_pair.serialize_der())
-        .map_err(|e| anyhow!("convert key DER: {e}"))?;
-    Ok((vec![cert_der], key_der))
-}
-
-/// The TLS material derived from the persisted cert/key, shared across the TCP
-/// connection and the UDP multitransport flows.
-struct TlsMaterial {
-    /// rustls acceptor for the main TCP RDP connection.
-    acceptor: TlsAcceptor,
-    /// Raw `subjectPublicKey` BIT STRING for CredSSP channel binding.
-    spki_der: Vec<u8>,
-    /// rustls config reused to secure the reliable (`UdpFecR`) UDP flow.
-    config: Arc<ServerConfig>,
-    /// Cert DER, for building the lossy (`UdpFecL`) flow's DTLS context (Phase 2).
-    cert_der: Vec<u8>,
-    /// Private-key DER, same purpose as `cert_der`.
-    key_der: Vec<u8>,
-}
-
 /// `--virtual-display-hidpi` values (the bare flag means `on`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum VdHidpiArg {
@@ -1362,140 +1098,6 @@ enum VdHidpiArg {
     On,
     /// HiDPI only for a client that announces a 2× desktop scale factor.
     Auto,
-}
-
-/// Expiry classification for an operator-supplied cert. Pure (testable) split
-/// from the logging in [`warn_if_expiring`].
-#[derive(Debug, PartialEq, Eq)]
-enum CertExpiry {
-    Expired,
-    /// Within the warn window; carries days remaining.
-    Soon(u64),
-    Ok,
-}
-
-fn classify_expiry(
-    not_after: std::time::SystemTime,
-    now: std::time::SystemTime,
-    warn_days: u64,
-) -> CertExpiry {
-    match not_after.duration_since(now) {
-        Err(_) => CertExpiry::Expired,
-        Ok(remaining) => {
-            let days = remaining.as_secs() / 86_400;
-            if days <= warn_days {
-                CertExpiry::Soon(days)
-            } else {
-                CertExpiry::Ok
-            }
-        }
-    }
-}
-
-/// Warn (never refuse) if an operator's leaf cert is expired or near expiry.
-/// Refusing would risk locking an operator out of their own box over a stale
-/// cert; a loud warning is the right call. Best-effort: a parse failure is
-/// silently skipped (the cert already loaded into rustls, so it's structurally
-/// fine; only the validity read is advisory).
-fn warn_if_expiring(certs: &[CertificateDer<'static>]) {
-    let Some(leaf) = certs.first() else { return };
-    let Ok(parsed) = Certificate::from_der(leaf.as_ref()) else {
-        return;
-    };
-    let not_after = parsed.tbs_certificate.validity.not_after.to_system_time();
-    match classify_expiry(not_after, std::time::SystemTime::now(), 14) {
-        CertExpiry::Expired => warn!(
-            "operator TLS certificate has EXPIRED — clients will reject it; renew it and restart macrdp"
-        ),
-        CertExpiry::Soon(days) => warn!(
-            days_left = days,
-            "operator TLS certificate expires soon — renew before it lapses"
-        ),
-        CertExpiry::Ok => {}
-    }
-}
-
-/// Build the TLS material. With `cert`/`key` set (operator-supplied), load
-/// exactly those files — a missing/unreadable/bad-permission file is a hard
-/// error, NEVER a silent self-signed fallback. With neither set, use the
-/// self-signed default in `cert_dir` (load if present, else generate+persist).
-/// Callers must validate the both-or-neither invariant first.
-fn make_tls_acceptor(
-    cert_dir: &Path,
-    cert: Option<&Path>,
-    key: Option<&Path>,
-) -> Result<TlsMaterial> {
-    let (certs, key) = match (cert, key) {
-        (Some(c), Some(k)) => {
-            info!(cert = %c.display(), key = %k.display(), "loading operator-supplied TLS cert");
-            let loaded = load_pem_cert_and_key(c, k)?;
-            warn_if_expiring(&loaded.0);
-            loaded
-        }
-        (None, None) => {
-            let cert_path = cert_dir.join("cert.pem");
-            let key_path = cert_dir.join("key.pem");
-            if cert_path.exists() && key_path.exists() {
-                info!(dir = %cert_dir.display(), "loading persisted TLS cert");
-                load_pem_cert_and_key(&cert_path, &key_path)?
-            } else {
-                info!(dir = %cert_dir.display(), "generating new self-signed TLS cert");
-                generate_and_persist(cert_dir, &cert_path, &key_path)?
-            }
-        }
-        _ => anyhow::bail!("--cert and --key must be supplied together (or neither)"),
-    };
-
-    // CredSSP's public-key channel-binding hashes the raw `subjectPublicKey`
-    // BIT STRING contents from the X.509 cert — i.e. the DER-encoded
-    // RSAPublicKey itself, NOT the full SubjectPublicKeyInfo wrapper. See
-    // sspi's `raw_peer_public_key()`. Re-deriving from a keypair, or
-    // passing the SPKI sequence, both produce different bytes and the
-    // server/client hashes disagree.
-    let cert_der_bytes = certs
-        .first()
-        .ok_or_else(|| anyhow!("empty cert chain"))?
-        .as_ref();
-    let parsed = Certificate::from_der(cert_der_bytes).context("parse cert DER for SPKI")?;
-    let spki_der = parsed
-        .tbs_certificate
-        .subject_public_key_info
-        .subject_public_key
-        .raw_bytes()
-        .to_vec();
-
-    // Capture the cert + key DER before they're moved into the rustls config —
-    // the lossy UDP flow's DTLS server (Phase 2) is built from the same bytes.
-    let cert_der = cert_der_bytes.to_vec();
-    let key_der = key.secret_der().to_vec();
-
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("build rustls ServerConfig")?;
-    // Honor SSLKEYLOGFILE (Wireshark TLS decryption) for protocol debugging.
-    // KeyLogFile is a no-op unless the env var is set. Covers the TCP RDP
-    // connection AND the reliable-UDP multitransport flow (same config); the
-    // lossy flow's DTLS (boring) is not covered.
-    config.key_log = Arc::new(rustls::KeyLogFile::new());
-    if std::env::var_os("SSLKEYLOGFILE").is_some() {
-        warn!(
-            "SSLKEYLOGFILE is set — TLS session keys are being written to that file for \
-             debugging; unset it outside of protocol-capture sessions"
-        );
-    }
-    let config = Arc::new(config);
-    // The same cert/config also secures the auxiliary UDP multitransport (MS-RDPEMT
-    // over TLS for the reliable flow; DTLS for the lossy flow) — the client trusts
-    // it via the main connection's TOFU. Returned so the UDP listener can reuse it
-    // without re-loading the cert.
-    Ok(TlsMaterial {
-        acceptor: TlsAcceptor::from(Arc::clone(&config)),
-        spki_der,
-        config,
-        cert_der,
-        key_der,
-    })
 }
 
 /// Spawn the session-transition watcher used by `--detach-primary`
@@ -4378,6 +3980,7 @@ mod max_client_size_tests {
 #[cfg(test)]
 mod config_tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn write_temp(name: &str, body: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -4868,114 +4471,5 @@ mod config_tests {
         fs::remove_file(&path).ok();
         assert_eq!(args.cert.as_deref(), Some(Path::new("/etc/ssl/macrdp.pem")));
         assert_eq!(args.key.as_deref(), Some(Path::new("/etc/ssl/macrdp.key")));
-    }
-}
-
-#[cfg(test)]
-mod tls_tests {
-    use super::*;
-    use std::time::{Duration, SystemTime};
-
-    fn unique_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "macrdp-tlstest-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Write a fresh self-signed cert+key as operator-style PEM files (key 0600,
-    /// as `load_pem_cert_and_key` requires). Returns (cert_path, key_path).
-    fn write_operator_pem(dir: &Path) -> (PathBuf, PathBuf) {
-        let ck = rcgen::generate_simple_self_signed(vec!["macrdp.example".to_string()])
-            .expect("gen cert");
-        let cert_path = dir.join("operator-cert.pem");
-        let key_path = dir.join("operator-key.pem");
-        fs::write(&cert_path, ck.cert.pem()).unwrap();
-        fs::write(&key_path, ck.key_pair.serialize_pem()).unwrap();
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
-        (cert_path, key_path)
-    }
-
-    #[test]
-    fn classify_expiry_covers_expired_soon_ok() {
-        let now = SystemTime::now();
-        assert_eq!(
-            classify_expiry(now - Duration::from_secs(60), now, 14),
-            CertExpiry::Expired
-        );
-        assert_eq!(
-            classify_expiry(now + Duration::from_secs(3 * 86_400), now, 14),
-            CertExpiry::Soon(3)
-        );
-        assert_eq!(
-            classify_expiry(now + Duration::from_secs(60 * 86_400), now, 14),
-            CertExpiry::Ok
-        );
-    }
-
-    #[test]
-    fn operator_cert_loads_without_self_signing() {
-        let store = unique_dir("op");
-        let (cert, key) = write_operator_pem(&store);
-        // cert_dir is a DIFFERENT, empty dir — proving we don't touch it.
-        let cert_dir = unique_dir("op-certdir");
-
-        let mat = make_tls_acceptor(&cert_dir, Some(&cert), Some(&key)).expect("operator load");
-        assert!(
-            !mat.spki_der.is_empty(),
-            "SPKI must be extracted for CredSSP"
-        );
-        assert!(!mat.cert_der.is_empty() && !mat.key_der.is_empty());
-        // No self-signed material written into cert_dir.
-        assert!(!cert_dir.join("cert.pem").exists());
-        assert!(!cert_dir.join("key.pem").exists());
-
-        fs::remove_dir_all(&store).ok();
-        fs::remove_dir_all(&cert_dir).ok();
-    }
-
-    #[test]
-    fn operator_missing_file_is_hard_error_not_self_sign() {
-        let cert_dir = unique_dir("op-missing");
-        let missing_cert = cert_dir.join("nope-cert.pem");
-        let missing_key = cert_dir.join("nope-key.pem");
-        let res = make_tls_acceptor(&cert_dir, Some(&missing_cert), Some(&missing_key));
-        assert!(
-            res.is_err(),
-            "a missing operator cert must error, never self-sign"
-        );
-        // And it must NOT have generated a fallback self-signed cert.
-        assert!(!cert_dir.join("cert.pem").exists());
-        fs::remove_dir_all(&cert_dir).ok();
-    }
-
-    #[test]
-    fn operator_cert_without_key_is_error() {
-        let store = unique_dir("op-onearg");
-        let (cert, _key) = write_operator_pem(&store);
-        let cert_dir = unique_dir("op-onearg-certdir");
-        // Only --cert, no --key: make_tls_acceptor rejects (defensive; async_main
-        // also validates before calling).
-        let res = make_tls_acceptor(&cert_dir, Some(&cert), None);
-        assert!(res.is_err());
-        fs::remove_dir_all(&store).ok();
-        fs::remove_dir_all(&cert_dir).ok();
-    }
-
-    #[test]
-    fn default_path_still_generates_self_signed() {
-        let cert_dir = unique_dir("default");
-        let mat = make_tls_acceptor(&cert_dir, None, None).expect("default self-signed");
-        assert!(!mat.spki_der.is_empty());
-        // Default path persists into cert_dir for stable TOFU.
-        assert!(cert_dir.join("cert.pem").exists());
-        assert!(cert_dir.join("key.pem").exists());
-        fs::remove_dir_all(&cert_dir).ok();
     }
 }

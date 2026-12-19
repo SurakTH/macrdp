@@ -1,7 +1,9 @@
 # Architecture
 
 ```
-src/main.rs       CLI, TCC preflight, TLS cert mgmt, RdpServer assembly
+src/main.rs       CLI, TCC preflight, helper spawn, RdpServer assembly
+src/credentials.rs Password-file ACL checks and Keychain credential lookup
+src/tls.rs        TLS cert/key loading, self-signed persistence, expiry warning, rustls acceptor
 src/scard_ipc.rs  Shared Unix-socket paths, peer identity, and bounded dialing
                   for the server and the separately-built IFD driver
 src/auth.rs       Startup PAM auth against the macOS account (libpam FFI)
