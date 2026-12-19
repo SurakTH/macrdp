@@ -20,6 +20,6 @@ preserved.
 These community release builds are ad-hoc signed, not Apple-notarized. On first
 launch you may need to right-click each app and choose Open.
 
-License: MIT OR Apache-2.0 (see LICENSE-MIT, LICENSE-APACHE, and CREDITS.md).
+License: MIT OR Apache-2.0 (see Licenses/ for LICENSE-MIT, LICENSE-APACHE, and CREDITS.md).
 Project: https://github.com/SurakTH/macrdp
 Based on macrdp by Clint Canada and contributors.

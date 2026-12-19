@@ -270,7 +270,7 @@ The fork's [release workflow](.github/workflows/release.yml) builds these downlo
 
 | File | What's included |
 |------|-----------------|
-| `s-macrdp-<ver>-aarch64-apple-darwin.dmg` | `S MacRDP.app` and `S MacRDP Controller.app`, with `LICENSE-MIT`, `LICENSE-APACHE`, `CREDITS.md`, `Read Me.txt`, and an Applications shortcut |
+| `s-macrdp-<ver>-aarch64-apple-darwin.dmg` | `S MacRDP.app` and `S MacRDP Controller.app`, with `Licenses/` (`LICENSE-MIT`, `LICENSE-APACHE`, `CREDITS.md`), `Read Me.txt`, and an Applications shortcut |
 | `macrdp-<ver>-aarch64-apple-darwin.tar.gz` | Standalone CLI binary and project documentation |
 | `s-macrdp-<ver>-aarch64-apple-darwin-app.zip` | Server app bundle, including the smart-card IFD handler and installer |
 | `s-macrdp.rb` | Rendered Homebrew Cask definition (also synced to `Casks/s-macrdp.rb` on stable releases) |

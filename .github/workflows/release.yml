@@ -454,26 +454,28 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Download Homebrew Cask artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: homebrew-cask
-          path: cask
-
       - name: Checkout main
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: main
           token: ${{ secrets.HOMEBREW_TAP_TOKEN || github.token }}
 
+      - name: Download Homebrew Cask artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: homebrew-cask
+          path: ${{ runner.temp }}/cask
+
       - name: Commit and push Casks/s-macrdp.rb
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          CASK_SRC: ${{ runner.temp }}/cask/s-macrdp.rb
         run: |
           set -euo pipefail
+          test -f "$CASK_SRC" || { echo "Missing downloaded Cask at $CASK_SRC" >&2; exit 1; }
           mkdir -p Casks
-          cp cask/s-macrdp.rb Casks/s-macrdp.rb
+          cp "$CASK_SRC" Casks/s-macrdp.rb
           if git diff --quiet -- Casks/s-macrdp.rb && [ -n "$(git ls-files Casks/s-macrdp.rb)" ]; then
             echo "Casks/s-macrdp.rb already up to date"
             exit 0
