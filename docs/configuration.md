@@ -17,7 +17,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           config.env made by the menu-bar app has
                           USE_KEYCHAIN=1, so change it to 0)
 --skip-auth               Bypass PAM (testing only)
---keychain                Read password from macOS Keychain (service=macrdp)
+--keychain                Read password from macOS Keychain (service=s-macrdp)
 --allow-ip IP[,IP...]     Only accept clients with an exact IPv4/IPv6 address in
                           this allowlist. Use commas or repeat the flag for more
                           than one address. Other addresses are rejected before
@@ -237,7 +237,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           Remote audio → Settings → "Record from this computer";
                           FreeRDP = /microphone.
                           REQUIRES the "macrdp Microphone" driver to be installed
-                          ONCE — macrdp.app bundles it; open the controller →
+                          ONCE — S MacRDP.app bundles it; open the controller →
                           Settings → Redirection → Microphone → "Install macrdp
                           Microphone…" (one admin prompt; Core Audio restarts,
                           briefly interrupting sound). The same place updates or
@@ -261,7 +261,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           flowing through a minimize (preserves "minimized
                           YouTube keeps playing on the Mac speakers") at the
                           cost of accepting that drift on refocus. See [audio.md](audio.md).
---cert-dir PATH           Persisted self-signed TLS cert (default ~/Library/Application Support/macrdp)
+--cert-dir PATH           Persisted self-signed TLS cert (default ~/Library/Application Support/s-macrdp)
 --cert PATH / --key PATH  Operator-supplied TLS cert + key (PEM) — serve a real CA / ACME /
                           Let's Encrypt cert instead of self-signed. Both required; no
                           silent self-sign fallback. Config: TLS_CERT / TLS_KEY.
@@ -390,7 +390,7 @@ failing past each cooldown; **a clean session — or any connection that got pas
 the fail-fast window (~3s, i.e. never authenticated) counts as a failure, so a reconnecting
 real client (mstsc reconnect-blank, flaky link) and a single benign disconnect (mstsc's
 first-connect cert-prompt "Broken pipe") never lock you out. Audit lines are
-tagged `macrdp::audit`: `grep 'macrdp::audit' ~/Library/Logs/macrdp.log` shows
+tagged `macrdp::audit`: `grep 'macrdp::audit' ~/Library/Logs/s-macrdp.log` shows
 `event="accept|reject|auth|disconnect"` with `src_ip`/`src_port`, and (for rejects) the reason
 and retry-after. The `auth` event is the explicit CredSSP/NLA login verdict
 (`outcome="success"` or `"did_not_complete"` + a `reason`), emitted once per connection when
@@ -629,7 +629,7 @@ save the current draft. **Load** stages the selected preset; review it and use
 **Manage** can replace, rename or delete a preset. Saving, renaming and deleting
 presets do not restart the server or change config.env.
 
-Presets are stored atomically in `~/Library/Application Support/macrdp/presets.json`
+Presets are stored atomically in `~/Library/Application Support/s-macrdp/presets.json`
 with private file permissions. They include video, audio and shortcut options,
 including the TCP frame limit, NV12, and the input shortcuts. Older presets with
 the pacing switch load into the equivalent numeric limit. Network addresses,

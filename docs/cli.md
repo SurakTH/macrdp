@@ -498,7 +498,7 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   client. Plain TCP (both flags off) remains the
                           #   zero-risk config for overlay-only setups.
                           #   macOS-only.
---cert-dir PATH           # default ~/Library/Application Support/macrdp
+--cert-dir PATH           # default ~/Library/Application Support/s-macrdp
 --cert PATH               # Operator-supplied TLS certificate (PEM; leaf first,
                           #   then any intermediate chain). Serve a real CA / ACME
                           #   / Let's Encrypt cert instead of the self-signed
@@ -593,7 +593,7 @@ connected for several seconds and *then* errored (e.g. mstsc's reconnect-blank o
 flaky link) is treated as legitimate and does **not** accrue toward a lockout — so a
 reconnecting real client is never locked out, and a single benign disconnect (mstsc's
 first-connect cert-prompt "Broken pipe") never does either. Audit lines are tagged
-`macrdp::audit`: `grep 'macrdp::audit' ~/Library/Logs/macrdp.log` shows
+`macrdp::audit`: `grep 'macrdp::audit' ~/Library/Logs/s-macrdp.log` shows
 `event="accept|reject|disconnect"` with the source IP and (for rejects) the reason
 and retry-after.
 
@@ -694,23 +694,23 @@ the lossy flow's DTLS is not covered. macrdp warns loudly at startup while the v
 session keys on disk break the capture's confidentiality, so use it only for protocol debugging.
 
 Deploying a change to the installed bundle (the LaunchAgent runs
-`/Applications/macrdp.app`, never `target/release`):
+`/Applications/S MacRDP.app`, never `target/release`):
 ```bash
 # Don't reinstall over a live session; a restart drops it.
 # An `accept` with no later `disconnect` means a client is connected.
-grep -E 'event="(accept|disconnect)"' ~/Library/Logs/macrdp.log | tail -5
+grep -E 'event="(accept|disconnect)"' ~/Library/Logs/s-macrdp.log | tail -5
 
 # Rebuild + install in one step. With the macrdp-dev cert, TCC grants survive.
 packaging/make-app.sh
 
 # Confirm the INSTALLED binary contains the change (pick a log string the change adds).
-strings /Applications/macrdp.app/Contents/MacOS/macrdp | grep -c '<new log string>'
+strings "/Applications/S MacRDP.app/Contents/MacOS/macrdp" | grep -c '<new log string>'
 
 launchctl kickstart -k gui/$(id -u)/com.clintcan.macrdp
-tail -f ~/Library/Logs/macrdp.log   # watch the new behaviour actually fire
+tail -f ~/Library/Logs/s-macrdp.log   # watch the new behaviour actually fire
 ```
 To compare the installed binary with a build, use the staged signed copy at
-`target/macrdp.app/Contents/MacOS/macrdp`. The installed binary is signed and
+`target/S MacRDP.app/Contents/MacOS/macrdp`. The installed binary is signed and
 `target/release/macrdp` isn't, so their hashes never match.
 
 To see what a `config.env` actually resolves to, add a throwaway `#[cfg(test)]` test

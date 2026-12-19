@@ -1,4 +1,4 @@
-# Packaging — `macrdp.app` (personal use)
+# Packaging — `S MacRDP.app` (personal use)
 
 Wraps the `macrdp` binary in a stably-signed `.app` bundle and runs it as a
 per-user **LaunchAgent**. The point is not double-click UX (macrdp is a
@@ -23,14 +23,14 @@ LaunchAgent and edits the same `config.env` — no re-permissioning.
 > `:3390`, so they're **mutually exclusive** — pick one. Use `dist/install.sh`
 > for the lightweight binary; use `packaging/` when you want a stable bundle
 > identity and a path a future GUI can build on. The build is staged in
-> `target/macrdp.app` (gitignored) before install.
+> `target/S MacRDP.app` (gitignored) before install.
 
 ## Files
 
 | File | Role |
 |------|------|
 | `Info.plist` | Bundle metadata template (`__VERSION__` filled from `Cargo.toml`); `LSUIElement` agent, `NSAppleEventsUsageDescription`. |
-| `config.env.example` | Seed for `~/Library/Application Support/macrdp/config.env`. The signed binary reads this directly via `macrdp --config`. |
+| `config.env.example` | Seed for `~/Library/Application Support/s-macrdp/config.env`. The signed binary reads this directly via `macrdp --config`. |
 | `launchagent.plist.template` | LaunchAgent template (`__LABEL__`/`__APP_DIR__`/`__HOME__` filled at install). |
 | `make-app.sh` | Build → assemble bundle → co-sign helper + bundle (incl. the embedded smart-card IFD handler and "macrdp Microphone" driver) → install. |
 | `install-launchagent.sh` | Seed config, render plist, bootstrap the agent. |
@@ -69,7 +69,7 @@ security add-generic-password -s macrdp -a "$(id -un)" -w 'YOUR_PASSWORD'
 # 3. Install + load the LaunchAgent.
 packaging/install-launchagent.sh
 
-# 4. First launch will need TCC grants. Grant macrdp.app under
+# 4. First launch will need TCC grants. Grant S MacRDP.app under
 #    System Settings -> Privacy & Security -> Screen Recording AND Accessibility,
 #    then: launchctl kickstart -k gui/$(id -u)/io.github.surakth.macrdp
 ```
@@ -77,9 +77,9 @@ packaging/install-launchagent.sh
 ## Day to day
 
 ```bash
-tail -f ~/Library/Logs/macrdp.log                       # logs
+tail -f ~/Library/Logs/s-macrdp.log                       # logs
 launchctl print gui/$(id -u)/io.github.surakth.macrdp        # status (state/pid)
-$EDITOR "$HOME/Library/Application Support/macrdp/config.env"
+$EDITOR "$HOME/Library/Application Support/s-macrdp/config.env"
 launchctl kickstart -k gui/$(id -u)/io.github.surakth.macrdp # apply config change
 launchctl bootout    gui/$(id -u)/io.github.surakth.macrdp   # stop entirely
 ```
@@ -113,7 +113,7 @@ it needs a one-time admin prompt and **isn't** done by drag-to-Applications:
 # Install the IFD handler (GUI admin prompt; no manual sudo). From a checkout:
 packaging/install-ifd-handler.sh
 # …or from an installed app (e.g. a DMG install):
-/Applications/macrdp.app/Contents/Resources/install-ifd-handler.sh
+/Applications/S MacRDP.app/Contents/Resources/install-ifd-handler.sh
 
 # Bind the USB device that triggers the driver load (macOS loads IFD drivers
 # only on a matching USB hotplug — a headless server needs a permanent dongle):
@@ -142,7 +142,7 @@ driver than the installed one, and **Remove…** once installed). Or by hand:
 
 ```bash
 # From an installed app (e.g. a DMG install):
-/Applications/macrdp.app/Contents/Resources/install-audio-plugin.sh
+/Applications/S MacRDP.app/Contents/Resources/install-audio-plugin.sh
 # …or from a checkout (after packaging/make-audio-plugin.sh):
 packaging/install-audio-plugin.sh
 # Uninstall:
@@ -214,7 +214,7 @@ Mac can listen to a live stream — see the trust note in `docs/macos-gotchas.md
   only true with a real certificate identity — ad-hoc signing (`-`) can NOT
   keep TCC grants across rebuilds.** An ad-hoc signature has no certificate,
   so its designated requirement degrades to `cdhash H"<hash of the binary>"`
-  (verify with `codesign -d -r- macrdp.app`) — TCC keys the grant to that
+  (verify with `codesign -d -r- "S MacRDP.app"`) — TCC keys the grant to that
   exact binary hash, and every rebuild changes it, invalidating the grant
   (confirmed live 2026-07-05: three consecutive ad-hoc rebuilds each required
   re-granting Screen Recording + Accessibility). The zero-cost fix is a

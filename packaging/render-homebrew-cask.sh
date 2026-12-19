@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Render the Homebrew Cask definition for S' MacRDP (SurakTH/homebrew-tap).
+# Render the Homebrew Cask definition for S' MacRDP (SurakTH/macrdp self-tap, Casks/s-macrdp.rb).
 #
 # Usage:
 #   packaging/render-homebrew-cask.sh \
@@ -87,11 +87,10 @@ cask "s-macrdp" do
   ]
 
   caveats <<~EOS
-    S' MacRDP CI builds are ad-hoc signed (not Apple notarized).
-    Install with:
-      brew install --cask --no-quarantine surakth/tap/s-macrdp
-    Or on first launch, right-click S MacRDP.app and S MacRDP Controller.app
-    in /Applications and choose Open.
+    S' MacRDP community CI builds are ad-hoc signed (not Apple notarized).
+    On first launch, if macOS Gatekeeper asks to confirm opening the apps,
+    right-click S MacRDP.app and S MacRDP Controller.app in /Applications
+    and choose Open (or allow them in System Settings -> Privacy & Security).
 
     Grant Screen & System Audio Recording and Accessibility permissions to
     S MacRDP.app in System Settings -> Privacy & Security, then restart the

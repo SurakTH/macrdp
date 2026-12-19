@@ -33,6 +33,11 @@ for expected in \
     }
 done
 
+if grep -Fq -- '--no-quarantine' "$CASK"; then
+    echo "test-homebrew-cask: Cask must not recommend --no-quarantine" >&2
+    exit 1
+fi
+
 if bash "$RENDER" \
     --version "0.10.9.5" \
     --tag "v0.10.9.5" \

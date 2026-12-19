@@ -37,7 +37,7 @@ Per-release upstream history remains in `docs/release-history.md`.
 
 ## Before you call a change "live"
 
-- **`/Applications/macrdp.app` is not `target/release/macrdp`.** Restarting the LaunchAgent
+- **`/Applications/S MacRDP.app` is not `target/release/macrdp`.** Restarting the LaunchAgent
   re-launches the *installed* bundle; it never rebuilds. And a quiet startup proves
   nothing, because `config.env` silently ignores unknown keys, so a stale binary just
   drops a new setting. Rebuild, verify and watch the log using the steps in `docs/cli.md`

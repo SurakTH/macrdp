@@ -109,16 +109,18 @@ handler together with the server; see [smart-card setup](docs/smart-card-redirec
 ### Install S' MacRDP with Homebrew (recommended)
 
 ```bash
-brew install --cask --no-quarantine surakth/tap/s-macrdp
+brew tap SurakTH/macrdp https://github.com/SurakTH/macrdp
+brew trust surakth/macrdp
+brew install --cask s-macrdp
 ```
 
 To upgrade later:
 
 ```bash
-brew upgrade --cask --no-quarantine s-macrdp
+brew upgrade --cask s-macrdp
 ```
 
-`--no-quarantine` is needed because CI builds are ad-hoc signed rather than Apple-notarized.
+Community CI builds are ad-hoc signed rather than Apple-notarized. On first launch, if macOS Gatekeeper asks to confirm opening the apps, right-click `S MacRDP.app` and `S MacRDP Controller.app` in `/Applications` and choose **Open** (or allow them in **System Settings → Privacy & Security → Open Anyway**).
 
 ### Install S' MacRDP from GitHub
 
@@ -265,7 +267,7 @@ The fork's [release workflow](.github/workflows/release.yml) builds these downlo
 | `s-macrdp-<ver>-aarch64-apple-darwin.dmg` | `S MacRDP.app` and `S MacRDP Controller.app`, with `LICENSE-MIT`, `LICENSE-APACHE`, `CREDITS.md`, `Read Me.txt`, and an Applications shortcut |
 | `macrdp-<ver>-aarch64-apple-darwin.tar.gz` | Standalone CLI binary and project documentation |
 | `s-macrdp-<ver>-aarch64-apple-darwin-app.zip` | Server app bundle, including the smart-card IFD handler and installer |
-| `s-macrdp.rb` | Rendered Homebrew Cask definition for `SurakTH/homebrew-tap` |
+| `s-macrdp.rb` | Rendered Homebrew Cask definition (also synced to `Casks/s-macrdp.rb` on stable releases) |
 | `SHA256SUMS` | SHA-256 checksums for the downloadable files |
 
 The fork's CI builds are ad-hoc signed and ship without Apple notarization. If macOS blocks a trusted download, follow [Apple's app-opening instructions](https://support.apple.com/en-us/102445). For Developer ID signing, notarization or an entitled USB build, see the [packaging guide](packaging/README.md).
