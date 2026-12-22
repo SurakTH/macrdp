@@ -43,6 +43,11 @@ GIT_COMMIT="$("$REPO_ROOT/scripts/app-version.sh" --commit)"
 
 echo "==> S MacRDP.app v$DISPLAY_VERSION  (bundle: $VERSION, id: $BUNDLE_ID, identity: $IDENTITY, install: $APP_DIR)"
 
+# Match the minimum macOS version for Core Audio Tap (@available(macOS 14.2, *))
+# so builds produced on newer macOS releases (e.g. macOS 26/27) remain
+# launchable on macOS 14.2+ / 15 without needing libclang_rt ___isPlatformVersionAtLeast.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.2}"
+
 # 1. Build the release binary (native target).
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     echo "==> cargo build --release"

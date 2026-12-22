@@ -27,6 +27,41 @@ GIT_COMMIT="$("$REPO_ROOT/scripts/app-version.sh" --commit)"
 echo "==> S' MacRDP Controller v$DISPLAY_VERSION  (bundle: $VERSION, id: $CONTROLLER_ID, identity: $IDENTITY, install: $APP_DIR)"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    # Command Line Tools for macOS 27.2 ships a SwiftUI interface that references
+    # SwiftUIMacros.StateMacro without bundling libSwiftUIMacros.dylib. When full
+    # Xcode isn't active and SDKROOT wasn't explicitly chosen, fall back to an
+    # installed CLT SDK that doesn't require StateMacro.
+    if [ -z "${SDKROOT:-}" ]; then
+        DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+        DEFAULT_SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
+        HAS_SWIFTUI_MACROS=0
+        for plugin in \
+            "$DEV_DIR/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" \
+            "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" \
+            "$DEV_DIR/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib"; do
+            [ -f "$plugin" ] && { HAS_SWIFTUI_MACROS=1; break; }
+        done
+        if [ "$HAS_SWIFTUI_MACROS" = "0" ] && [ -n "$DEFAULT_SDK" ] \
+            && grep -rql "StateMacro" \
+                "$DEFAULT_SDK/System/Library/Frameworks/SwiftUICore.framework" \
+                "$DEFAULT_SDK/System/Library/Frameworks/SwiftUI.framework" 2>/dev/null; then
+            SDK_DIR="$(dirname "$DEFAULT_SDK")"
+            FALLBACK_SDK=""
+            for cand in $(ls -1d "$SDK_DIR"/MacOSX*.sdk 2>/dev/null | sort -rV); do
+                [ -L "$cand" ] && continue
+                if ! grep -rql "StateMacro" \
+                    "$cand/System/Library/Frameworks/SwiftUICore.framework" \
+                    "$cand/System/Library/Frameworks/SwiftUI.framework" 2>/dev/null; then
+                    FALLBACK_SDK="$cand"
+                    break
+                fi
+            done
+            if [ -n "$FALLBACK_SDK" ]; then
+                export SDKROOT="$FALLBACK_SDK"
+                echo "==> CLT lacks libSwiftUIMacros.dylib; using fallback SDKROOT=$SDKROOT"
+            fi
+        fi
+    fi
     echo "==> swift build -c release --product macrdptray"
     ( cd "$GUI_DIR" && swift build -c release --product macrdptray )
 else

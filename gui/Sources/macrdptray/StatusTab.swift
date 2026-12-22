@@ -46,6 +46,25 @@ struct StatusView: View {
 
     var body: some View {
         Form {
+            if !model.hasKeychainPassword || credentialStatus == .waiting {
+                Section("Account password required") {
+                    Label(
+                        credentialStatus == .waiting
+                            ? "The server is waiting for a valid Mac account password in Keychain and cannot accept connections yet."
+                            : "Set your Mac account password in Keychain before starting S' MacRDP. Without it, the server cannot authenticate RDP logins.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.callout)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Button("Set Account Password…") {
+                        if model.controller.promptAndStorePassword() {
+                            refresh()
+                        }
+                    }
+                    .disabled(model.serverBusy)
+                }
+            }
             Section("Server") {
                 row("Status", model.serverAction?.progressTitle
                     ?? (!model.serverStatusKnown ? "Checking…" : model.serverRunning
@@ -128,8 +147,7 @@ struct StatusView: View {
                 }
                 if model.serverBusy {
                     ProgressView().controlSize(.small)
-                } else if let result = model.serverActionResult, !result.cancelled,
-                          !result.waitingForPassword {
+                } else if let result = model.serverActionResult, !result.cancelled {
                     VStack(alignment: .leading, spacing: 6) {
                         Label(result.message,
                               systemImage: result.success
@@ -137,6 +155,14 @@ struct StatusView: View {
                             .font(.caption)
                             .foregroundColor(result.success ? .secondary : .red)
                             .fixedSize(horizontal: false, vertical: true)
+                        if result.waitingForPassword {
+                            Button("Set Account Password…") {
+                                if model.controller.promptAndStorePassword() {
+                                    refresh()
+                                }
+                            }
+                            .controlSize(.small)
+                        }
                         if result.needsPermissionAttention && !result.running {
                             Button("Open Screen Recording…") { model.controller.openScreenRecording() }
                                 .controlSize(.small)
@@ -162,7 +188,11 @@ struct StatusView: View {
                 if credentialStatus == .waiting {
                     Text("Update your saved Mac password. The server will check for the change within 30 seconds.")
                         .font(.caption).foregroundColor(.secondary)
-                    Button("Update Account Password…") { model.controller.setPassword() }
+                    Button("Update Account Password…") {
+                        if model.controller.promptAndStorePassword() {
+                            refresh()
+                        }
+                    }
                         .disabled(model.serverBusy)
                 } else if conn.connected {
                     row("Client", conn.name ?? "connected")
@@ -218,6 +248,7 @@ struct StatusView: View {
             let target = controller.connectionTarget()
             let credential = s.running ? CredentialStatus.latest(for: s.pid, in: controller.logTail()) : nil
             let permissions = s.running ? controller.permissionStatus() : (screen: nil, accessibility: nil)
+            let hasPassword = controller.hasKeychainPassword()
             let ver = controller.versionComparison()
             DispatchQueue.main.async {
                 refreshing = false
@@ -230,6 +261,7 @@ struct StatusView: View {
                 live = l
                 if connectTarget != target { copiedAddress = false }
                 connectTarget = target
+                model.updateKeychainPasswordPresent(hasPassword)
                 model.updateServerRunning(s.running)
             }
         }

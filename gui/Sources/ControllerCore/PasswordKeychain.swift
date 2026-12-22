@@ -4,6 +4,25 @@ import Security
 /// Keep the existing headless reader (/usr/bin/security) trusted while storing
 /// password bytes through Security.framework, never through process arguments.
 public enum PasswordKeychain {
+    /// Generic-password Keychain service name shared by Controller and server.
+    public static let serviceName = "s-macrdp"
+
+    /// Check whether a Keychain password entry exists for `account` without
+    /// reading its secret payload (metadata-only lookup: fast, in-process, and
+    /// never triggers a Keychain ACL prompt).
+    public static func exists(
+        account: String,
+        copyMatching: (CFDictionary) -> OSStatus = { SecItemCopyMatching($0, nil) }
+    ) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        return copyMatching(query as CFDictionary) == errSecSuccess
+    }
+
     public static func save(
         account: String,
         password: String,
@@ -21,7 +40,7 @@ public enum PasswordKeychain {
         guard status == errSecSuccess, let access else { return status }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "s-macrdp",
+            kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account
         ]
         var bytes = Data(password.utf8)

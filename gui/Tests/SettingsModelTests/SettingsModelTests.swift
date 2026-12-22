@@ -522,13 +522,16 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.videoCodecPreference, .hevc)
         XCTAssertEqual(model.draft["CAPTURE_SIZE"], "2560x1440")
         XCTAssertEqual(model.draft["FPS"], "60")
-        XCTAssertEqual(model.draft["BITRATE"], "60")
+        XCTAssertEqual(model.draft["BITRATE"], "35")
         XCTAssertTrue(model.bool("CAPTURE_NV12"))
         XCTAssertFalse(model.bool("ENABLE_UDP_MULTITRANSPORT"))
         XCTAssertTrue(model.pendingProfileChanges.contains { $0.label == "Capture size" && $0.pending == "2560 × 1440" })
         XCTAssertEqual(model.draft["BIND"], "192.168.137.2:3390")
         XCTAssertNil(model.saved["CAPTURE_SIZE"])
+        model.applyProfile(.hevc1080)
+        XCTAssertEqual(model.draft["BITRATE"], "20")
         model.applyProfile(.hevc4K)
+        XCTAssertEqual(model.draft["BITRATE"], "60")
         XCTAssertTrue(model.pendingProfileChanges.contains { $0.label == "Prioritize HEVC encoding speed" && $0.pending == "On" })
     }
 
@@ -698,5 +701,38 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(saves, 1)
         XCTAssertEqual(model.saved["FPS"], "30")
         XCTAssertEqual(model.draft["FPS"], "60")
+    }
+
+    func testPrimaryOnConnectModeEnablesVirtualDisplayAndClearsLockFlags() {
+        let model = SettingsModel(controller: controller, initialConfig: [
+            "VIRTUAL_DISPLAY": "1",
+            "PRIMARY_MODE": "detach",
+            "CAPTURE_PRIMARY": "1",
+            "LOCK_ON_DISCONNECT": "1",
+            "AUTO_UNLOCK": "1",
+        ])
+        XCTAssertTrue(model.isBlankPrimaryMode)
+        model.setPrimaryMode("primary")
+        XCTAssertEqual(model.primaryMode, "primary")
+        XCTAssertEqual(model.draft["VIRTUAL_DISPLAY"], "1")
+        XCTAssertEqual(model.draft["CAPTURE_PRIMARY"], "0")
+        XCTAssertFalse(model.isBlankPrimaryMode)
+        XCTAssertEqual(model.draft["LOCK_ON_DISCONNECT"], "0")
+        XCTAssertEqual(model.draft["AUTO_UNLOCK"], "0")
+    }
+
+    func testProfileGroupsPartitionAllProfilesAndKeepH264FallbackSummaryVisible() {
+        let grouped = PerformanceProfile.h264Profiles
+            + PerformanceProfile.hevcProfiles
+            + PerformanceProfile.bitmapProfiles
+        XCTAssertEqual(Set(grouped), Set(PerformanceProfile.allCases))
+        XCTAssertEqual(grouped.count, PerformanceProfile.allCases.count)
+
+        let model = SettingsModel(controller: controller, initialConfig: PerformanceProfile.hevc1080.settings)
+        XCTAssertEqual(model.bitrateMbps, "20")
+        model.setBool("H264_MAIN_PROFILE", true)
+        XCTAssertTrue(model.pendingProfileChanges.contains {
+            $0.label == "H.264 Main Profile" && $0.saved == "Off" && $0.pending == "On"
+        })
     }
 }

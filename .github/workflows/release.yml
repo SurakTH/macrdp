@@ -143,6 +143,7 @@ jobs:
       - name: Build release binary
         shell: bash
         env:
+          MACOSX_DEPLOYMENT_TARGET: '14.2'
           MACRDP_VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           set -euo pipefail

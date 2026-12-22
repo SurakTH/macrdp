@@ -72,10 +72,11 @@ private struct StartupLogMarker {
 
 // macrdp Controller: a menu-bar app that controls the macrdp LaunchAgent
 // (label io.github.surakth.macrdp by default in this fork)
-// and toggles flags in config.env. It is a *controller* — quitting it leaves
-// the server running under launchd. It needs no TCC grants of its own (it only
-// runs `launchctl`, opens URLs, and edits files in the user's own Library);
-// the Screen Recording / Accessibility grants belong to the macrdp binary.
+// and toggles flags in config.env. Quitting stops the server by default
+// (with a "Quit Controller Only" menu option to leave it running). It needs
+// no TCC grants of its own (it only runs `launchctl`, opens URLs, and edits
+// files in the user's own Library); the Screen Recording / Accessibility
+// grants belong to the macrdp binary.
 
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Lazy so the controller can be instantiated for the headless --install-agent
@@ -110,8 +111,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                qos: .userInitiated)
     private(set) var activeServerAction: ServerAction?
     private var cachedAgentState: (loaded: Bool, pid: Int?) = (false, nil)
+    private var cachedHasKeychainPassword = true
     private var glyphRefreshInFlight = false
     private var updateCheckInFlight = false
+    private var quitStopsServer = true
+    private var terminating = false
     var cachedServerRunning: Bool { cachedAgentState.pid != nil }
     var cachedAgentStateSnapshot: (loaded: Bool, pid: Int?) { cachedAgentState }
 
@@ -136,7 +140,69 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // A Finder launch must visibly do something. The controller can stay a
         // menu-bar app after the window closes, but its initial launch opens the
         // Settings/Status window instead of appearing to do nothing.
-        DispatchQueue.main.async { [weak self] in self?.showSettings() }
+        DispatchQueue.main.async { [weak self] in
+            self?.showSettings()
+            self?.showMissingPasswordPromptIfNeeded()
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Wait for an in-flight stopServerNow() instead of letting a second
+        // Cmd+Q exit prematurely while the server LaunchAgent is still running.
+        if terminating { return .terminateLater }
+        let hasUnsavedChanges = settingsWindowController?.model.isDirty == true
+        let serverActive = cachedAgentState.loaded || cachedServerRunning
+        if quitStopsServer && serverActive {
+            let conn = cachedServerRunning ? currentConnection() : .none
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = "Quit S' MacRDP and stop the server?"
+            var info: String
+            if conn.connected {
+                let clientDesc = conn.name ?? conn.ip ?? "an RDP client"
+                info = "Currently connected: \(clientDesc). Quitting will stop the macrdp server and immediately disconnect your RDP session."
+            } else {
+                info = "Quitting will also stop the macrdp server, disconnecting any active RDP session and preventing new RDP connections until you open S' MacRDP Controller again."
+            }
+            if hasUnsavedChanges {
+                info += "\n\nUnsaved settings changes will also be discarded."
+            }
+            a.informativeText = info
+            a.addButton(withTitle: "Quit & Stop Server")
+            a.addButton(withTitle: "Quit Controller Only")
+            a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            switch a.runModal() {
+            case .alertFirstButtonReturn:
+                break
+            case .alertSecondButtonReturn:
+                quitStopsServer = false
+                return .terminateNow
+            default:
+                quitStopsServer = true
+                return .terminateCancel
+            }
+        } else if hasUnsavedChanges {
+            let a = NSAlert()
+            a.messageText = "Discard unsaved changes?"
+            a.informativeText = "Some settings haven't been applied yet. Quit and discard them?"
+            a.addButton(withTitle: "Discard & Quit")
+            a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() != .alertFirstButtonReturn {
+                quitStopsServer = true
+                return .terminateCancel
+            }
+        }
+        guard quitStopsServer else { return .terminateNow }
+        terminating = true
+        lifecycleQueue.async { [weak self] in
+            _ = self?.stopServerNow()
+            DispatchQueue.main.async {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
     }
 
     func applicationShouldHandleReopen(
@@ -172,8 +238,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let st = self.agentState()
+            let hasPassword = self.hasKeychainPassword()
             DispatchQueue.main.async {
                 self.cachedAgentState = st
+                self.cachedHasKeychainPassword = hasPassword
+                self.settingsWindowController?.model.updateKeychainPasswordPresent(hasPassword)
                 self.glyphRefreshInFlight = false
                 let running = st.pid != nil
                 // Dim the menu-bar icon when the server isn't running so state
@@ -263,8 +332,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let h = NSMenuItem(title: header, action: nil, keyEquivalent: "")
         h.isEnabled = false
         menu.addItem(h)
-        // Surface a server error (auth/port/crash) right under the header so a
-        // silent crash-loop isn't invisible.
+        // Surface missing password or server error right under the header so a
+        // silent wait/crash-loop isn't invisible.
+        if !cachedHasKeychainPassword {
+            menu.addItem(item("⚠️ Account password not set — Set Password…", #selector(setPassword)))
+        }
         if st.pid == nil, let err = lastServerError() {
             let e = NSMenuItem(title: "⚠️ \(err)", action: nil, keyEquivalent: "")
             e.isEnabled = false
@@ -297,7 +369,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(item("Check for Updates…", #selector(checkForUpdatesMenuAction)))
         menu.addItem(.separator())
-        menu.addItem(item("Quit Controller", #selector(quit)))
+        if st.loaded {
+            menu.addItem(item("Quit S' MacRDP (Stop Server)", #selector(quitWithServer)))
+            menu.addItem(item("Quit Controller Only", #selector(quitControllerOnly)))
+        } else {
+            menu.addItem(item("Quit S' MacRDP", #selector(quitWithServer)))
+        }
     }
 
     func item(_ title: String, _ sel: Selector) -> NSMenuItem {
@@ -901,7 +978,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Keychain via the `security` CLI. Native writes explicitly trust that
     /// reader so the headless server keeps working without an access prompt.
     func hasKeychainPassword() -> Bool {
-        run("/usr/bin/security", ["find-generic-password", "-s", "macrdp", "-a", NSUserName()]).code == 0
+        PasswordKeychain.exists(account: NSUserName())
+    }
+
+    /// Warn immediately on launch if no Keychain password is saved yet so the
+    /// user never wonders why the server stalls or refuses connections.
+    func showMissingPasswordPromptIfNeeded() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let present = self.hasKeychainPassword()
+            DispatchQueue.main.async {
+                self.cachedHasKeychainPassword = present
+                self.settingsWindowController?.model.updateKeychainPasswordPresent(present)
+                self.rebuildMenu()
+                guard !present else { return }
+                let a = NSAlert()
+                a.alertStyle = .warning
+                a.messageText = "Account password required"
+                a.informativeText = "S' MacRDP authenticates RDP logins against your Mac account and "
+                    + "requires saving your macOS account password in your login Keychain before the "
+                    + "server can start. Without it, the server will wait and cannot accept connections."
+                a.addButton(withTitle: "Set Account Password…")
+                a.addButton(withTitle: "Later")
+                NSApp.activate(ignoringOtherApps: true)
+                if a.runModal() == .alertFirstButtonReturn {
+                    _ = self.promptAndStorePassword()
+                }
+            }
+        }
     }
 
     @discardableResult
@@ -927,6 +1031,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             field.stringValue = ""
             switch result {
             case .saved:
+                cachedHasKeychainPassword = true
+                settingsWindowController?.model.updateKeychainPasswordPresent(true)
+                rebuildMenu()
                 return true
             case .invalid:
                 a.messageText = "Check your macOS account password"
@@ -1146,7 +1253,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openAccessibility() {
         openURL("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
     }
-    @objc func quit() { NSApp.terminate(nil) }
+    @objc func quit() { quitWithServer() }
+    @objc func quitWithServer() {
+        quitStopsServer = true
+        NSApp.terminate(nil)
+    }
+    @objc func quitControllerOnly() {
+        quitStopsServer = false
+        NSApp.terminate(nil)
+    }
 
     func openURL(_ s: String) { if let u = URL(string: s) { NSWorkspace.shared.open(u) } }
 

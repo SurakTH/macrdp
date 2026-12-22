@@ -3,6 +3,29 @@ import Security
 @testable import ControllerCore
 
 final class PasswordKeychainTests: XCTestCase {
+    func testServiceNameMatchesServerKeychainService() {
+        XCTAssertEqual(PasswordKeychain.serviceName, "s-macrdp")
+    }
+
+    func testExistsUsesMetadataOnlyQueryWithoutRequestingSecretData() {
+        var queried = false
+        let present = PasswordKeychain.exists(account: "test-account", copyMatching: { query in
+            let values = query as NSDictionary
+            XCTAssertEqual(values[kSecAttrService] as? String, "s-macrdp")
+            XCTAssertEqual(values[kSecAttrAccount] as? String, "test-account")
+            XCTAssertNil(values[kSecReturnData], "Existence check must not read secret bytes")
+            queried = true
+            return errSecSuccess
+        })
+        XCTAssertTrue(queried)
+        XCTAssertTrue(present)
+
+        let missing = PasswordKeychain.exists(account: "test-account", copyMatching: { _ in
+            errSecItemNotFound
+        })
+        XCTAssertFalse(missing)
+    }
+
     func testNativeWriteIncludesHeadlessReaderAccessAndPasswordData() {
         var called = false
         let status = PasswordKeychain.save(account: "test-account", password: "test-password", add: { attributes in

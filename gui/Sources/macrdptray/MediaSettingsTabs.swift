@@ -8,6 +8,10 @@ struct VideoTab: View {
 
     private var usesVideoEncoder: Bool { model.videoCodecPreference != .bitmap }
 
+    private var selectedH264Profile: PerformanceProfile? {
+        model.selectedProfile.flatMap { PerformanceProfile.h264Profiles.contains($0) ? $0 : nil }
+    }
+
     private var selectedHEVCProfile: PerformanceProfile? {
         model.selectedProfile.flatMap { PerformanceProfile.hevcProfiles.contains($0) ? $0 : nil }
     }
@@ -22,22 +26,54 @@ struct VideoTab: View {
                         Text(codec.title).tag(codec)
                     }
                 }
-                Text("H.265 uses HEVC with compatible clients such as Windows App and falls back to H.264 when available. See Performance for the codec in use.")
+                Text("H.265 uses HEVC with compatible clients such as Windows App and falls back to H.264 for other clients. See Performance for the codec in use.")
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("HEVC profiles") {
-                Picker("Profile", selection: Binding(
-                    get: { selectedHEVCProfile },
-                    set: { if let profile = $0 { model.applyProfile(profile) } })) {
-                    Text("Choose a profile…").tag(Optional<PerformanceProfile>.none)
-                    ForEach(PerformanceProfile.hevcProfiles) { profile in
-                        Text(profile.title).tag(Optional(profile))
+            if model.videoCodecPreference == .hevc {
+                Section("H.265 (HEVC)") {
+                    Picker("H.265 profile", selection: Binding(
+                        get: { selectedHEVCProfile },
+                        set: { if let profile = $0 { model.applyProfile(profile) } })) {
+                        Text("Custom").tag(Optional<PerformanceProfile>.none)
+                        ForEach(PerformanceProfile.hevcProfiles) { profile in
+                            Text(profile.title).tag(Optional(profile))
+                        }
                     }
+                    if let profile = selectedHEVCProfile {
+                        Text(profile.detail).font(.caption).foregroundColor(.secondary)
+                    }
+                    Toggle("Prioritize HEVC encoding speed", isOn: model.boolBinding("HEVC_HIGH_SPEED"))
+                    Text("Can reduce encoding delay at 4K. Fine detail may look softer at the same bitrate.")
+                        .font(.caption).foregroundColor(.secondary)
+                    ProfileReview(model: model)
                 }
-                if let profile = selectedHEVCProfile {
-                    Text(profile.detail).font(.caption).foregroundColor(.secondary)
+            }
+            if usesVideoEncoder {
+                Section(model.videoCodecPreference == .hevc ? "H.264 (AVC) · Fallback" : "H.264 (AVC)") {
+                    if model.videoCodecPreference == .h264 {
+                        Picker("H.264 profile", selection: Binding(
+                            get: { selectedH264Profile },
+                            set: { if let profile = $0 { model.applyProfile(profile) } })) {
+                            Text("Custom").tag(Optional<PerformanceProfile>.none)
+                            ForEach(PerformanceProfile.h264Profiles) { profile in
+                                Text(profile.title).tag(Optional(profile))
+                            }
+                        }
+                        if let profile = selectedH264Profile {
+                            Text(profile.detail).font(.caption).foregroundColor(.secondary)
+                        }
+                        ProfileReview(model: model)
+                    } else {
+                        Text("Used automatically when a client does not advertise HEVC support.")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                    Toggle("H.264 Main Profile (Preview)", isOn: model.boolBinding("H264_MAIN_PROFILE"))
+                        .disabled(model.bool("AVC444"))
+                    Text(model.bool("AVC444")
+                        ? "Unavailable while AVC444 diagnostics is on in Advanced Video."
+                        : "Try clearer detail at the same bitrate on compatible H.264 clients.")
+                        .font(.caption).foregroundColor(.secondary)
                 }
-                ProfileReview(model: model)
             }
             Section("Frame rate") {
                 TextField("FPS", text: Binding(get: { model.frameRate }, set: { model.setFrameRate($0) }),
@@ -125,26 +161,15 @@ struct VideoTab: View {
             }
             Text("Off uses the standard capture cadence. Faster intervals may make typing feel more responsive and can show transient image artifacts.")
                 .font(.caption).foregroundColor(.secondary)
-            if model.videoCodecPreference == .hevc {
-                Toggle("Prioritize HEVC encoding speed", isOn: model.boolBinding("HEVC_HIGH_SPEED"))
-                Text("Can reduce encoding delay at 4K. Fine detail may look softer at the same bitrate.")
-                    .font(.caption).foregroundColor(.secondary)
-            }
-            if model.videoCodecPreference == .h264 && !model.bool("AVC444") {
-                Toggle("H.264 Main Profile (Preview)", isOn: model.boolBinding("H264_MAIN_PROFILE"))
-                Text("Try clearer detail at the same bitrate on compatible clients.")
-                    .font(.caption).foregroundColor(.secondary)
-            }
             Toggle("NV12 capture for AVC420 and HEVC", isOn: model.boolBinding("CAPTURE_NV12"))
                 .disabled(model.bool("AVC444"))
             Text(model.bool("AVC444") || !usesVideoEncoder
                 ? "NV12 requires AVC420 or HEVC with AVC444 disabled. Your preference is retained."
                 : "Can reduce capture CPU use at high resolutions. Off uses the standard BGRA capture path.")
                 .font(.caption).foregroundColor(.secondary)
-            Toggle("AVC444 diagnostics", isOn: model.boolBinding("AVC444"))
-            Text("Known issue: tested mstsc clients render severe gray/pink color corruption. "
-                + "Use Ultimate or LAN Max for real work.")
-                .font(.caption).foregroundColor(.orange)
+            Toggle("AVC444 diagnostics (Experimental)", isOn: model.boolBinding("AVC444"))
+            Text("Experimental 4:4:4 chroma for H.264 clients (unused when H.265 is negotiated). Verify rendering with your RDP client; leave off for normal use.")
+                .font(.caption).foregroundColor(.secondary)
         }
     }
 }
@@ -212,24 +237,31 @@ struct DisplayTab: View {
             Section("Primary screen (while connected)") {
                 Picker("Physical panel", selection: Binding(
                     get: { model.primaryMode }, set: { model.setPrimaryMode($0) })) {
-                    Text("Keep local screen on").tag("none")
-                    Text("Blank — move apps to remote").tag("detach")
-                    Text("Blank — keep apps on Mac (lockable)").tag("shield")
-                    Text("Blank — keep apps on Mac (can't lock)").tag("capture")
+                    Text("Keep local screen on — Mac as primary").tag("none")
+                    Text("Keep local screen on — RDP as primary (Mac as extended display)").tag("primary")
+                    Text("Blank local screen — move apps & menu bar to RDP").tag("detach")
+                    Text("Blank local screen — keep Mac as primary (lockable)").tag("shield")
+                    if model.primaryMode == "capture" {
+                        Text("Blank — legacy gamma capture (unsupported on macOS 27)").tag("capture")
+                    }
                 }
                 .pickerStyle(.radioGroup)
-                Text("Blank modes auto-enable the virtual display. “Blank — move apps to remote” covers "
-                    + "the local screen and moves windows back when you disconnect.")
-                    .font(.caption).foregroundColor(.secondary)
-                if model.primaryMode == "capture" {
-                    Text("The Mac cannot lock while this mode is active. It can also disable Mission Control "
-                        + "and Space shortcuts on the virtual display. "
-                        + "Choose “Keep local screen on” to use them.")
+                if model.primaryMode == "primary" {
+                    Text("Promotes the RDP virtual display to primary (menu bar + Dock) while connected and keeps your Mac screen visible as a secondary extended display. Restores your Mac as primary when you disconnect.")
+                        .font(.caption).foregroundColor(.secondary)
+                } else if model.primaryMode == "shield" {
+                    Text("Covers the Mac screen with a black window while keeping the Mac as primary so the Lock Screen stays visible locally. Trade-off: the menu bar and Dock remain on the blanked Mac screen.")
+                        .font(.caption).foregroundColor(.secondary)
+                } else if model.primaryMode == "capture" {
+                    Text("Legacy gamma capture no longer blanks built-in displays on macOS 27, cannot lock the Mac, and can disable Mission Control / Space shortcuts. Switch to “Blank local screen — move apps & menu bar to RDP” or “Keep local screen on — RDP as primary”.")
+                        .font(.caption).foregroundColor(.orange)
+                } else {
+                    Text("Primary/blank modes auto-enable the virtual display. “Blank local screen — move apps & menu bar to RDP” covers the local screen and moves windows back when you disconnect.")
                         .font(.caption).foregroundColor(.secondary)
                 }
             }
             Section("Lock while away (experimental)") {
-                let headless = model.primaryMode != "none"
+                let headless = model.isBlankPrimaryMode
                 Toggle("Lock the Mac when the last client disconnects",
                        isOn: model.boolBinding("LOCK_ON_DISCONNECT"))
                     .disabled(!headless)

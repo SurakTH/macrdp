@@ -10,7 +10,9 @@ import SwiftUI
 enum PerformanceProfile: String, CaseIterable, Identifiable {
     case stable, hevc1080, hevc1440, hevc4K, ultimate, lan, native, fast, fourK, fourKText
 
+    static let h264Profiles: [Self] = [.stable, .fourK, .fourKText, .ultimate, .lan, .fast]
     static let hevcProfiles: [Self] = [.hevc1080, .hevc1440, .hevc4K]
+    static let bitmapProfiles: [Self] = [.native]
 
     var id: String { rawValue }
 
@@ -34,11 +36,11 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
         case .stable:
             return "1080p AVC420 at 60 FPS with a 60 Mbps adaptive bitrate target over TCP. Tested on wired LAN."
         case .hevc4K:
-            return "4K/60 over TCP with HEVC on compatible clients, faster encoding, NV12, and a two-frame acknowledgement limit."
+            return "4K/60 over TCP with HEVC on compatible clients, faster encoding, NV12, 60 Mbps adaptive ceiling, and a two-frame acknowledgement limit."
         case .hevc1080:
-            return "1080p/60 over TCP with HEVC on compatible clients, direct NV12 capture, and a 60 Mbps adaptive ceiling."
+            return "1080p/60 over TCP with HEVC on compatible clients, direct NV12 capture, and a 20 Mbps adaptive ceiling."
         case .hevc1440:
-            return "2560 × 1440 at 60 FPS over TCP with direct NV12 capture and a 60 Mbps adaptive ceiling."
+            return "2560 × 1440 at 60 FPS over TCP with direct NV12 capture and a 35 Mbps adaptive ceiling."
         case .ultimate:
             return "Best overall balance: AVC420 at 60 FPS, 25 Mbps adaptive, UDP offered, AAC."
         case .lan:
@@ -77,16 +79,18 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
         switch self {
         case .hevc4K:
             return PerformanceProfile.hevc1080.settings.merging([
-                "CAPTURE_SIZE": "3840x2160", "HEVC_HIGH_SPEED": "1",
+                "CAPTURE_SIZE": "3840x2160", "BITRATE": "60", "HEVC_HIGH_SPEED": "1",
                 "RESPONSIVE_CAPTURE": "1", "H264_MAX_UNACKED_FRAMES": "2",
                 "KEYFRAME_ON_CHANGE": "0",
             ]) { _, new in new }
         case .hevc1080:
             return PerformanceProfile.stable.settings.merging([
-                "PREFER_HEVC": "1", "CAPTURE_NV12": "1",
+                "PREFER_HEVC": "1", "CAPTURE_NV12": "1", "BITRATE": "20",
             ]) { _, new in new }
         case .hevc1440:
-            return PerformanceProfile.hevc1080.settings.merging(["CAPTURE_SIZE": "2560x1440"]) { _, new in new }
+            return PerformanceProfile.hevc1080.settings.merging([
+                "CAPTURE_SIZE": "2560x1440", "BITRATE": "35",
+            ]) { _, new in new }
         case .stable:
             values.merge([
                 "ENABLE_H264": "1", "HIDPI": "0", "CAPTURE_SIZE": "1920x1080",
@@ -228,6 +232,9 @@ final class SettingsModel: ObservableObject {
     /// out to `launchctl`, which per-render would spawn a subprocess per keystroke).
     @Published private(set) var serverRunning = false
     @Published private(set) var serverStatusKnown = false
+    /// Cached Keychain presence for `s-macrdp` so SwiftUI views never shell out
+    /// to `/usr/bin/security` synchronously during body evaluation.
+    @Published private(set) var hasKeychainPassword = true
     /// Lifecycle work is serialized by AppController and reflected here so the
     /// SwiftUI window remains responsive and never lets Start/Stop be spammed.
     @Published private(set) var serverAction: ServerAction?
@@ -267,7 +274,11 @@ final class SettingsModel: ObservableObject {
             // Resolve even if the user leaves Status before its first refresh.
             DispatchQueue.global(qos: .utility).async { [weak self, controller] in
                 let running = controller.agentState().pid != nil
-                DispatchQueue.main.async { self?.updateServerRunning(running) }
+                let hasPassword = controller.hasKeychainPassword()
+                DispatchQueue.main.async {
+                    self?.updateKeychainPasswordPresent(hasPassword)
+                    self?.updateServerRunning(running)
+                }
             }
         }
     }
@@ -327,7 +338,7 @@ final class SettingsModel: ObservableObject {
             ("Frame rate limit", "\(fps) fps"),
             ("Bitrate ceiling", video ? "\(bitrate) Mbps" : "Unavailable"),
             ("Video codec", video ? codec : "Bitmap / RemoteFX"),
-            ("H.264 Main Profile", toggle("H264_MAIN_PROFILE", when: preference == .h264 && !avc444)),
+            ("H.264 Main Profile", toggle("H264_MAIN_PROFILE", when: video && !avc444)),
             ("Prioritize HEVC encoding speed", toggle("HEVC_HIGH_SPEED", when: preference == .hevc)),
             ("Adaptive bitrate", toggle("ADAPTIVE_BITRATE", when: video)),
             ("Capture mode", video && !avc444 && settingEnabled("CAPTURE_NV12", in: config) ? "NV12" : "Standard"),
@@ -478,6 +489,10 @@ final class SettingsModel: ObservableObject {
         serverStatusKnown = true
     }
 
+    func updateKeychainPasswordPresent(_ present: Bool) {
+        hasKeychainPassword = present
+    }
+
     // MARK: - Typed value access + SwiftUI bindings
 
     private static let managedSwitches = [
@@ -566,11 +581,10 @@ final class SettingsModel: ObservableObject {
             if modeActive { draft["PRIMARY_MODE"] = "none" }
             if draft["CAPTURE_PRIMARY"] == "1" { draft["CAPTURE_PRIMARY"] = "0" }
         }
-        // No headless mode => clear the lock/unlock pair. Both only run inside the
-        // headless session watcher, so without a mode the server ignores them
-        // (with a startup warning) and a stale ON would silently re-arm the moment
-        // a mode is picked again. `primaryMode` honors a legacy CAPTURE_PRIMARY=1.
-        if primaryMode == "none" {
+        // No blanking/headless mode => clear the lock/unlock pair. Both only run
+        // inside a blanking session watcher (`detach`, `shield`, `capture`), not
+        // when the local screen stays visibly on (`none`, `primary`).
+        if !isBlankPrimaryMode {
             if draft["LOCK_ON_DISCONNECT"] == "1" { draft["LOCK_ON_DISCONNECT"] = "0" }
             if draft["AUTO_UNLOCK"] == "1" { draft["AUTO_UNLOCK"] = "0" }
         }
@@ -850,6 +864,13 @@ final class SettingsModel: ObservableObject {
         let m = draft["PRIMARY_MODE"] ?? ""
         if !m.isEmpty { return m }
         return draft["CAPTURE_PRIMARY"] == "1" ? "capture" : "none"
+    }
+
+    /// True when the local Mac panel is blanked while connected (eligible for
+    /// lock-on-disconnect / auto-unlock). False when the local screen stays on
+    /// (`none` or `primary`).
+    var isBlankPrimaryMode: Bool {
+        ["detach", "shield", "capture"].contains(primaryMode)
     }
 
     /// Choosing a mode makes `PRIMARY_MODE` authoritative and retires the legacy

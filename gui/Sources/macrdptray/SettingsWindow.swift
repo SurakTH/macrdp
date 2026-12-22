@@ -97,7 +97,13 @@ extension AppController {
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide S' MacRDP Controller", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit S' MacRDP Controller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quitItem = NSMenuItem(
+            title: "Quit S' MacRDP",
+            action: #selector(quitWithServer),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        appMenu.addItem(quitItem)
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -287,7 +293,6 @@ struct SettingsView: View {
 
 private struct ConnectionTab: View {
     @ObservedObject var model: SettingsModel
-    private let commonProfiles: [PerformanceProfile] = [.stable] + PerformanceProfile.hevcProfiles + [.fourK, .fourKText]
 
     var body: some View {
         Form {
@@ -299,12 +304,20 @@ private struct ConnectionTab: View {
                             model.applyProfile(profile)
                         }
                     })) {
-                    ForEach(commonProfiles) { profile in
-                        Text(profile.title).tag(profile.rawValue)
+                    Section("H.264 (AVC)") {
+                        ForEach(PerformanceProfile.h264Profiles) { profile in
+                            Text(profile.title).tag(profile.rawValue)
+                        }
                     }
-                    Divider()
-                    ForEach(PerformanceProfile.allCases.filter { !commonProfiles.contains($0) }) { profile in
-                        Text(profile.title).tag(profile.rawValue)
+                    Section("H.265 (HEVC) · Preview") {
+                        ForEach(PerformanceProfile.hevcProfiles) { profile in
+                            Text(profile.title).tag(profile.rawValue)
+                        }
+                    }
+                    Section("Bitmap / Legacy") {
+                        ForEach(PerformanceProfile.bitmapProfiles) { profile in
+                            Text(profile.title).tag(profile.rawValue)
+                        }
                     }
                     if model.selectedProfile == nil {
                         Divider()
@@ -400,7 +413,7 @@ private struct ConnectionTab: View {
                 }
             }
             Section("Account") {
-                Button(model.controller.hasKeychainPassword()
+                Button(model.hasKeychainPassword
                     ? "Change Account Password…" : "Set Account Password…") {
                     model.controller.setPassword()
                 }
@@ -517,7 +530,7 @@ extension AppController {
         let rawPort = (readConfig()["BIND"] ?? "127.0.0.1:3390").split(separator: ":").last
         guard let rawPort, let port = UInt16(rawPort), port != 0 else { return .none }
         // lsof ORs selection filters by default. Combine PID and TCP state.
-        let out = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:ESTABLISHED", "-Fn"])
+        let out = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:ESTABLISHED", "-Fn"], timeout: 1)
         guard out.code == 0, let clientIP = establishedRDPHost(in: out.stdout, localPort: port) else {
             return .none
         }
