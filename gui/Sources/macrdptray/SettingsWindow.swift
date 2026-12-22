@@ -294,39 +294,44 @@ struct SettingsView: View {
 private struct ConnectionTab: View {
     @ObservedObject var model: SettingsModel
 
+    private var activeCodecProfiles: [PerformanceProfile] {
+        PerformanceProfile.profiles(for: model.videoCodecPreference)
+    }
+
+    private var selectedCodecProfile: PerformanceProfile? {
+        model.selectedProfile.flatMap { activeCodecProfiles.contains($0) ? $0 : nil }
+    }
+
     var body: some View {
         Form {
             Section("Performance profile") {
+                Picker("Codec", selection: Binding(
+                    get: { model.videoCodecPreference },
+                    set: { model.setVideoCodecPreference($0) })) {
+                    ForEach(VideoCodecPreference.allCases, id: \.self) { codec in
+                        Text(codec.shortTitle).tag(codec)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
                 Picker("Profile", selection: Binding(
-                    get: { model.selectedProfile?.rawValue ?? "custom" },
+                    get: { selectedCodecProfile?.rawValue ?? "custom" },
                     set: { value in
                         if let profile = PerformanceProfile(rawValue: value) {
                             model.applyProfile(profile)
                         }
                     })) {
-                    Section("H.264 (AVC)") {
-                        ForEach(PerformanceProfile.h264Profiles) { profile in
-                            Text(profile.title).tag(profile.rawValue)
-                        }
+                    ForEach(activeCodecProfiles) { profile in
+                        Text(profile.title).tag(profile.rawValue)
                     }
-                    Section("H.265 (HEVC) · Preview") {
-                        ForEach(PerformanceProfile.hevcProfiles) { profile in
-                            Text(profile.title).tag(profile.rawValue)
-                        }
-                    }
-                    Section("Bitmap / Legacy") {
-                        ForEach(PerformanceProfile.bitmapProfiles) { profile in
-                            Text(profile.title).tag(profile.rawValue)
-                        }
-                    }
-                    if model.selectedProfile == nil {
+                    if selectedCodecProfile == nil {
                         Divider()
                         Text("Custom").tag("custom")
                     }
                 }
                 .pickerStyle(.menu)
-                Text(model.selectedProfile?.detail
-                    ?? "Current settings differ from the built-in profiles.")
+                Text(selectedCodecProfile?.detail
+                    ?? "Current settings differ from the built-in \(model.videoCodecPreference.shortTitle) profiles.")
                     .font(.caption).foregroundColor(.secondary)
                 ProfileReview(model: model)
             }

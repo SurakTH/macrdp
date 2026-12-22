@@ -14,6 +14,14 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
     static let hevcProfiles: [Self] = [.hevc1080, .hevc1440, .hevc4K]
     static let bitmapProfiles: [Self] = [.native]
 
+    static func profiles(for codec: VideoCodecPreference) -> [Self] {
+        switch codec {
+        case .h264: return h264Profiles
+        case .hevc: return hevcProfiles
+        case .bitmap: return bitmapProfiles
+        }
+    }
+
     var id: String { rawValue }
 
     var title: String {
@@ -74,6 +82,7 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
             "H264_MAX_UNACKED_FRAMES": "0",
             "CAPTURE_NV12": "0",
             "ENABLE_LOSSY_AUDIO": "0",
+            "AUDIO_CORE_TAP": "1",
             "STATS_ENDPOINT": "1",
         ]
         switch self {
@@ -151,7 +160,7 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
             if key == "H264_MAX_UNACKED_FRAMES" {
                 return UInt32(SettingsModel.pacingLimit(in: config)) == UInt32(value)
             }
-            if ["CAPTURE_NV12", "ENABLE_LOSSY_AUDIO", "PREFER_HEVC", "HEVC_HIGH_SPEED", "H264_MAIN_PROFILE"].contains(key) {
+            if ["CAPTURE_NV12", "ENABLE_LOSSY_AUDIO", "AUDIO_CORE_TAP", "PREFER_HEVC", "HEVC_HIGH_SPEED", "H264_MAIN_PROFILE"].contains(key) {
                 return SettingsModel.settingEnabled(key, in: config) == (value == "1")
             }
             return config[key, default: Self.settingFallback(key)] == value
@@ -183,6 +192,14 @@ enum VideoCodecPreference: String, CaseIterable {
         case .h264: return "H.264 (AVC)"
         case .hevc: return "Prefer H.265 (HEVC) · Preview"
         case .bitmap: return "Bitmap / Legacy"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .h264: return "H.264"
+        case .hevc: return "H.265 (HEVC)"
+        case .bitmap: return "Bitmap"
         }
     }
 }
@@ -251,21 +268,29 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var presetError: String?
     private let presetStore: PersonalPresetStore
     private var presetLoadFailed = false
+    private let codecStore: CodecProfileStore?
+    private var codecSnapshots: [String: [String: String]] = [:]
 
     init(controller: AppController,
          initialConfig: [String: String]? = nil,
          saveSettings: (([String: String]) throws -> Void)? = nil,
          performAction: ((ServerAction, @escaping (ServerActionResult) -> Void) -> Void)? = nil,
-         presetStore: PersonalPresetStore? = nil) {
+         presetStore: PersonalPresetStore? = nil,
+         codecStore: CodecProfileStore? = nil) {
         self.controller = controller
+        let supportDir = controller.configURL.deletingLastPathComponent()
         self.presetStore = presetStore ?? PersonalPresetStore(
-            url: controller.configURL.deletingLastPathComponent().appendingPathComponent("presets.json"))
+            url: supportDir.appendingPathComponent("presets.json"))
+        self.codecStore = codecStore ?? (initialConfig == nil
+            ? CodecProfileStore(url: supportDir.appendingPathComponent("codec_profiles.json"))
+            : nil)
         self.saveSettings = saveSettings ?? { [unowned controller] in try controller.saveConfig(changes: $0) }
         self.performAction = performAction ?? { [unowned controller] in controller.performServerAction($0, completion: $1) }
         if initialConfig == nil { controller.ensureConfigExists() }
         let cfg = initialConfig ?? controller.readConfig()
         self.saved = cfg
         self.draft = cfg
+        self.codecSnapshots = (try? self.codecStore?.load()) ?? [:]
         self.serverRunning = controller.cachedServerRunning
         self.serverStatusKnown = initialConfig != nil
         do { personalPresets = try self.presetStore.load() }
@@ -419,11 +444,18 @@ final class SettingsModel: ObservableObject {
         let cfg = controller.readConfig()
         saved = cfg
         draft = cfg
+        codecSnapshots = (try? codecStore?.load()) ?? [:]
         customCaptureSelected = false
         fastFlushSelected = false
     }
 
-    func revert() { draft = saved; customCaptureSelected = false; fastFlushSelected = false; applyError = nil }
+    func revert() {
+        draft = saved
+        codecSnapshots = (try? codecStore?.load()) ?? [:]
+        customCaptureSelected = false
+        fastFlushSelected = false
+        applyError = nil
+    }
 
     /// A failed write leaves the entire draft intact and never restarts the server.
     func apply() {
@@ -444,6 +476,9 @@ final class SettingsModel: ObservableObject {
             }
             saved = candidate
             draft = candidate
+            let activeCodec = VideoCodecPreference(config: saved)
+            codecSnapshots[activeCodec.rawValue] = CodecProfileStore.extract(from: saved)
+            try? codecStore?.save(codecSnapshots)
         } else if !restartRequired {
             return
         }
@@ -551,11 +586,68 @@ final class SettingsModel: ObservableObject {
     var videoCodecPreference: VideoCodecPreference { VideoCodecPreference(config: draft) }
 
     func setVideoCodecPreference(_ preference: VideoCodecPreference) {
+        let current = videoCodecPreference
+        if current != preference {
+            let currentProfile = selectedProfile
+            let outgoingSnapshot = CodecProfileStore.extract(from: draft)
+            if !outgoingSnapshot.isEmpty {
+                codecSnapshots[current.rawValue] = outgoingSnapshot
+            }
+            if let restored = codecSnapshots[preference.rawValue], !restored.isEmpty {
+                customCaptureSelected = false
+                fastFlushSelected = false
+                for key in CodecProfileStore.codecScopedKeys {
+                    if let value = restored[key] {
+                        draft[key] = value
+                    } else if saved[key] != nil {
+                        // Explicitly clear keys that exist on disk so apply()
+                        // writes the clearance back to config.env.
+                        draft[key] = ""
+                    } else {
+                        draft.removeValue(forKey: key)
+                    }
+                }
+            } else if let currentProfile {
+                let seed = Self.defaultProfile(for: preference, matching: currentProfile, currentSize: draft["CAPTURE_SIZE"] ?? "")
+                for (key, value) in seed.settings {
+                    draft[key] = value
+                }
+                setTCPPacingLimit(seed.settings["H264_MAX_UNACKED_FRAMES"] ?? "0")
+                if let depth = seed.settings["H264_FRAMES_IN_FLIGHT"] { setEncoderQueueDepth(depth) }
+                if let fps = seed.settings["FPS"] { setFrameRate(fps) }
+                if let bitrate = seed.settings["BITRATE"], !bitrate.isEmpty { setBitrate(bitrate) }
+                clearLegacyVideoProfileFlags()
+            }
+        }
         cleanExtraFlags(preference == .bitmap ? ["--enable-h264", "--avc444"] : ["--enable-h264"])
         if preference != .bitmap {
             draft["PREFER_HEVC"] = preference == .hevc ? "1" : "0"
         }
         setBool("ENABLE_H264", preference != .bitmap)
+    }
+
+    private static func defaultProfile(
+        for codec: VideoCodecPreference,
+        matching previous: PerformanceProfile,
+        currentSize: String
+    ) -> PerformanceProfile {
+        switch codec {
+        case .hevc:
+            if previous == .fourK || previous == .fourKText || currentSize == "3840x2160" {
+                return .hevc4K
+            }
+            if currentSize == "2560x1440" {
+                return .hevc1440
+            }
+            return .hevc1080
+        case .h264:
+            if previous == .hevc4K || currentSize == "3840x2160" {
+                return .fourK
+            }
+            return .stable
+        case .bitmap:
+            return .native
+        }
     }
 
     func stringBinding(_ key: String, default def: String = "") -> Binding<String> {
@@ -750,7 +842,7 @@ final class SettingsModel: ObservableObject {
         cleanExtraFlags([
             "--flush-interval-ms", "--width", "--height", "--hidpi",
             "--enable-h264", "--avc444", "--adaptive-bitrate",
-            "--enable-aac", "--enable-udp-multitransport", "--udp-migrate-egfx",
+            "--enable-aac", "--audio-core-tap", "--enable-udp-multitransport", "--udp-migrate-egfx",
         ])
         if !bool("VIRTUAL_DISPLAY") {
             cleanExtraFlags(["--no-client-resolution"])

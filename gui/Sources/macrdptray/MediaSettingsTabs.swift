@@ -8,71 +8,94 @@ struct VideoTab: View {
 
     private var usesVideoEncoder: Bool { model.videoCodecPreference != .bitmap }
 
-    private var selectedH264Profile: PerformanceProfile? {
-        model.selectedProfile.flatMap { PerformanceProfile.h264Profiles.contains($0) ? $0 : nil }
+    private var activeCodecProfiles: [PerformanceProfile] {
+        PerformanceProfile.profiles(for: model.videoCodecPreference)
     }
 
-    private var selectedHEVCProfile: PerformanceProfile? {
-        model.selectedProfile.flatMap { PerformanceProfile.hevcProfiles.contains($0) ? $0 : nil }
+    private var selectedCodecProfile: PerformanceProfile? {
+        model.selectedProfile.flatMap { activeCodecProfiles.contains($0) ? $0 : nil }
+    }
+
+    private var codecCaption: String {
+        switch model.videoCodecPreference {
+        case .h264:
+            return "Standard H.264 video — works with every RDP client (mstsc, Windows App, FreeRDP). Each codec remembers its own profile and bitrate."
+        case .hevc:
+            return "Uses H.265 (HEVC) with compatible clients such as Windows App and automatically falls back to H.264 for mstsc.exe. Each codec remembers its own profile and bitrate."
+        case .bitmap:
+            return "Bitmap / RemoteFX rendering for sharp static text and UI at lower frame rates."
+        }
     }
 
     var body: some View {
         Form {
             Section("Video codec") {
-                Picker("Preferred codec", selection: Binding(
+                Picker("Video codec", selection: Binding(
                     get: { model.videoCodecPreference },
                     set: { model.setVideoCodecPreference($0) })) {
                     ForEach(VideoCodecPreference.allCases, id: \.self) { codec in
-                        Text(codec.title).tag(codec)
+                        Text(codec.shortTitle).tag(codec)
                     }
                 }
-                Text("H.265 uses HEVC with compatible clients such as Windows App and falls back to H.264 for other clients. See Performance for the codec in use.")
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Text(codecCaption)
                     .font(.caption).foregroundColor(.secondary)
             }
-            if model.videoCodecPreference == .hevc {
-                Section("H.265 (HEVC)") {
-                    Picker("H.265 profile", selection: Binding(
-                        get: { selectedHEVCProfile },
+            switch model.videoCodecPreference {
+            case .h264:
+                Section("H.264 (AVC)") {
+                    Picker("Profile", selection: Binding(
+                        get: { selectedCodecProfile },
                         set: { if let profile = $0 { model.applyProfile(profile) } })) {
                         Text("Custom").tag(Optional<PerformanceProfile>.none)
-                        ForEach(PerformanceProfile.hevcProfiles) { profile in
+                        ForEach(PerformanceProfile.h264Profiles) { profile in
                             Text(profile.title).tag(Optional(profile))
                         }
                     }
-                    if let profile = selectedHEVCProfile {
+                    if let profile = selectedCodecProfile {
                         Text(profile.detail).font(.caption).foregroundColor(.secondary)
                     }
-                    Toggle("Prioritize HEVC encoding speed", isOn: model.boolBinding("HEVC_HIGH_SPEED"))
-                    Text("Can reduce encoding delay at 4K. Fine detail may look softer at the same bitrate.")
-                        .font(.caption).foregroundColor(.secondary)
                     ProfileReview(model: model)
-                }
-            }
-            if usesVideoEncoder {
-                Section(model.videoCodecPreference == .hevc ? "H.264 (AVC) · Fallback" : "H.264 (AVC)") {
-                    if model.videoCodecPreference == .h264 {
-                        Picker("H.264 profile", selection: Binding(
-                            get: { selectedH264Profile },
-                            set: { if let profile = $0 { model.applyProfile(profile) } })) {
-                            Text("Custom").tag(Optional<PerformanceProfile>.none)
-                            ForEach(PerformanceProfile.h264Profiles) { profile in
-                                Text(profile.title).tag(Optional(profile))
-                            }
-                        }
-                        if let profile = selectedH264Profile {
-                            Text(profile.detail).font(.caption).foregroundColor(.secondary)
-                        }
-                        ProfileReview(model: model)
-                    } else {
-                        Text("Used automatically when a client does not advertise HEVC support.")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
                     Toggle("H.264 Main Profile (Preview)", isOn: model.boolBinding("H264_MAIN_PROFILE"))
                         .disabled(model.bool("AVC444"))
                     Text(model.bool("AVC444")
                         ? "Unavailable while AVC444 diagnostics is on in Advanced Video."
                         : "Try clearer detail at the same bitrate on compatible H.264 clients.")
                         .font(.caption).foregroundColor(.secondary)
+                }
+            case .hevc:
+                Section("H.265 (HEVC)") {
+                    Picker("Profile", selection: Binding(
+                        get: { selectedCodecProfile },
+                        set: { if let profile = $0 { model.applyProfile(profile) } })) {
+                        Text("Custom").tag(Optional<PerformanceProfile>.none)
+                        ForEach(PerformanceProfile.hevcProfiles) { profile in
+                            Text(profile.title).tag(Optional(profile))
+                        }
+                    }
+                    if let profile = selectedCodecProfile {
+                        Text(profile.detail).font(.caption).foregroundColor(.secondary)
+                    }
+                    ProfileReview(model: model)
+                    Toggle("Prioritize HEVC encoding speed", isOn: model.boolBinding("HEVC_HIGH_SPEED"))
+                    Text("Can reduce encoding delay at 4K. Fine detail may look softer at the same bitrate.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            case .bitmap:
+                Section("Bitmap / Legacy") {
+                    Picker("Profile", selection: Binding(
+                        get: { selectedCodecProfile },
+                        set: { if let profile = $0 { model.applyProfile(profile) } })) {
+                        Text("Custom").tag(Optional<PerformanceProfile>.none)
+                        ForEach(PerformanceProfile.bitmapProfiles) { profile in
+                            Text(profile.title).tag(Optional(profile))
+                        }
+                    }
+                    if let profile = selectedCodecProfile {
+                        Text(profile.detail).font(.caption).foregroundColor(.secondary)
+                    }
+                    ProfileReview(model: model)
                 }
             }
             Section("Frame rate") {
@@ -81,15 +104,15 @@ struct VideoTab: View {
                 Text("Automatic uses 60 FPS for H.264 and H.265, or 15 FPS for bitmap video.")
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Bitrate") {
-                TextField("Bitrate ceiling (Mbps)", text: Binding(
-                    get: { model.bitrateInput },
-                    set: { model.setBitrate($0) }), prompt: Text("6"))
-                .disabled(!usesVideoEncoder)
-                Toggle("Adaptive bitrate (lower under congestion)", isOn: model.boolBinding("ADAPTIVE_BITRATE"))
-                    .disabled(!usesVideoEncoder)
-                Text("Enter 1–2147 Mbps or leave empty for 6 Mbps. Adaptive bitrate lowers the target under congestion for H.264 and H.265.")
-                    .font(.caption).foregroundColor(.secondary)
+            if usesVideoEncoder {
+                Section("Bitrate") {
+                    TextField("Bitrate ceiling (Mbps)", text: Binding(
+                        get: { model.bitrateInput },
+                        set: { model.setBitrate($0) }), prompt: Text("6"))
+                    Toggle("Adaptive bitrate (lower under congestion)", isOn: model.boolBinding("ADAPTIVE_BITRATE"))
+                    Text("Enter 1–2147 Mbps or leave empty for 6 Mbps. Adaptive bitrate lowers the target under congestion for H.264 and H.265.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
             }
             Section("Capture resolution") {
                 Picker("Physical screen", selection: Binding(
@@ -114,18 +137,19 @@ struct VideoTab: View {
                     : "1080p is the tested starting point for typing. Higher resolutions sharpen detail but increase load. Fixed sizes stay fixed when the client window changes.")
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("TCP video pacing") {
-                Toggle("Pace TCP video when the client falls behind", isOn: Binding(
-                    get: { model.tcpPacingEnabled }, set: { model.setTCPPacingEnabled($0) }))
-                TextField("Unacknowledged frame limit", text: Binding(
-                    get: { model.tcpPacingLimit }, set: { model.setTCPPacingLimit($0) }), prompt: Text("0"))
-                Text("0 turns pacing off. The 4K/60 HEVC profile uses 2. When the client falls behind, the server skips some captures before encoding.")
-                    .font(.caption).foregroundColor(.secondary)
-            }
-            .disabled(!usesVideoEncoder)
-            Section {
-                DisclosureGroup("Advanced Video", isExpanded: $showAdvanced) {
-                    advancedVideoSettings.disabled(!usesVideoEncoder)
+            if usesVideoEncoder {
+                Section("TCP video pacing") {
+                    Toggle("Pace TCP video when the client falls behind", isOn: Binding(
+                        get: { model.tcpPacingEnabled }, set: { model.setTCPPacingEnabled($0) }))
+                    TextField("Unacknowledged frame limit", text: Binding(
+                        get: { model.tcpPacingLimit }, set: { model.setTCPPacingLimit($0) }), prompt: Text("0"))
+                    Text("0 turns pacing off. The 4K/60 HEVC profile uses 2. When the client falls behind, the server skips some captures before encoding.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Section {
+                    DisclosureGroup("Advanced Video", isExpanded: $showAdvanced) {
+                        advancedVideoSettings
+                    }
                 }
             }
         }
@@ -163,10 +187,18 @@ struct VideoTab: View {
                 .font(.caption).foregroundColor(.secondary)
             Toggle("NV12 capture for AVC420 and HEVC", isOn: model.boolBinding("CAPTURE_NV12"))
                 .disabled(model.bool("AVC444"))
-            Text(model.bool("AVC444") || !usesVideoEncoder
+            Text(model.bool("AVC444")
                 ? "NV12 requires AVC420 or HEVC with AVC444 disabled. Your preference is retained."
                 : "Can reduce capture CPU use at high resolutions. Off uses the standard BGRA capture path.")
                 .font(.caption).foregroundColor(.secondary)
+            if model.videoCodecPreference == .hevc {
+                Toggle("H.264 fallback: Main Profile (Preview)", isOn: model.boolBinding("H264_MAIN_PROFILE"))
+                    .disabled(model.bool("AVC444"))
+                Text(model.bool("AVC444")
+                    ? "Unavailable while AVC444 diagnostics is on."
+                    : "Used only when a client falls back from H.265 to H.264 (such as mstsc.exe).")
+                    .font(.caption).foregroundColor(.secondary)
+            }
             Toggle("AVC444 diagnostics (Experimental)", isOn: model.boolBinding("AVC444"))
             Text("Experimental 4:4:4 chroma for H.264 clients (unused when H.265 is negotiated). Verify rendering with your RDP client; leave off for normal use.")
                 .font(.caption).foregroundColor(.secondary)

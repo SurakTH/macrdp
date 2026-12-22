@@ -735,4 +735,87 @@ final class SettingsModelTests: XCTestCase {
             $0.label == "H.264 Main Profile" && $0.saved == "Off" && $0.pending == "On"
         })
     }
+
+    func testAllBuiltInProfilesEnableCoreAudioTapByDefault() {
+        for profile in PerformanceProfile.allCases {
+            XCTAssertEqual(
+                profile.settings["AUDIO_CORE_TAP"], "1",
+                "\(profile.rawValue) should prefer Core Audio Tap by default"
+            )
+        }
+    }
+
+    func testSwitchingBetweenH264AndHEVCRemembersSeparateSettings() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let codecStore = CodecProfileStore(url: dir.appendingPathComponent("codec_profiles.json"))
+
+        var initial = PerformanceProfile.stable.settings
+        initial["BIND"] = "0.0.0.0:3390"
+        let model = SettingsModel(
+            controller: controller,
+            initialConfig: initial,
+            saveSettings: { _ in },
+            performAction: { _, done in
+                done(ServerActionResult(success: true, message: "ok", running: true, repaired: false, needsPermissionAttention: false))
+            },
+            codecStore: codecStore
+        )
+
+        // First-time switch from H.264 Stable (1080p) -> H.265 seeds 1080p HEVC (20 Mbps).
+        model.setVideoCodecPreference(.hevc)
+        XCTAssertEqual(model.videoCodecPreference, .hevc)
+        XCTAssertEqual(model.selectedProfile, .hevc1080)
+        XCTAssertEqual(model.bitrateMbps, "20")
+
+        // Customize H.265 to 1440p (35 Mbps) and apply.
+        model.applyProfile(.hevc1440)
+        XCTAssertEqual(model.bitrateMbps, "35")
+        model.apply()
+
+        // Switch back to H.264: restores Stable (1080p, 60 Mbps) without clobbering network.
+        model.setVideoCodecPreference(.h264)
+        XCTAssertEqual(model.videoCodecPreference, .h264)
+        XCTAssertEqual(model.selectedProfile, .stable)
+        XCTAssertEqual(model.bitrateMbps, "60")
+        XCTAssertEqual(model.draft["BIND"], "0.0.0.0:3390")
+
+        // Customize H.264 bitrate to 45 Mbps, then switch back to H.265 -> restores 1440p / 35 Mbps.
+        model.setBitrate("45")
+        model.setBool("H264_MAIN_PROFILE", true)
+        model.setVideoCodecPreference(.hevc)
+        XCTAssertEqual(model.selectedProfile, .hevc1440)
+        XCTAssertEqual(model.bitrateMbps, "35")
+        XCTAssertFalse(model.bool("H264_MAIN_PROFILE"))
+
+        // Switch to H.264 again -> restores custom 45 Mbps + Main Profile.
+        model.setVideoCodecPreference(.h264)
+        XCTAssertEqual(model.bitrateMbps, "45")
+        XCTAssertTrue(model.bool("H264_MAIN_PROFILE"))
+
+        // If a key exists in saved config.env (e.g. FLUSH_INTERVAL_MS=10) but is
+        // absent from the target codec's snapshot, switching clears it explicitly
+        // so apply() writes the clearance to disk instead of skipping it.
+        var writes: [[String: String]] = []
+        let sparseStore = CodecProfileStore(url: dir.appendingPathComponent("sparse.json"))
+        try sparseStore.save(["hevc": ["BITRATE": "35", "CAPTURE_SIZE": "2560x1440"]])
+        let clearModel = SettingsModel(
+            controller: controller,
+            initialConfig: [
+                "ENABLE_H264": "1",
+                "PREFER_HEVC": "0",
+                "BITRATE": "60",
+                "FLUSH_INTERVAL_MS": "10",
+            ],
+            saveSettings: { writes.append($0) },
+            performAction: { _, done in
+                done(ServerActionResult(success: true, message: "ok", running: false, repaired: false, needsPermissionAttention: false))
+            },
+            codecStore: sparseStore
+        )
+        clearModel.setVideoCodecPreference(.hevc)
+        XCTAssertEqual(clearModel.draft["FLUSH_INTERVAL_MS"], "")
+        clearModel.apply()
+        XCTAssertEqual(writes.last?["FLUSH_INTERVAL_MS"], "")
+    }
 }

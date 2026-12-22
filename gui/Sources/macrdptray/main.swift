@@ -1287,6 +1287,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             USE_KEYCHAIN=1
             ENABLE_H264=0
             ENABLE_AAC=0
+            AUDIO_CORE_TAP=1
             HIDPI=0
             UNMINIMIZE=0
             APP_SWITCHER_HUD=0
