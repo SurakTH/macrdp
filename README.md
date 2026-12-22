@@ -27,6 +27,12 @@ v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-laten
 
 ## Fork releases
 
+### v0.10.9.7
+
+Restores macOS 27 compatibility for `Ctrl+Arrow` (Space switching / Mission Control) and `Cmd+Space` (input source switching) via PTY-backed `osascript -i`, pins `MACOSX_DEPLOYMENT_TARGET=14.2` across local and CI release builds so binaries stay compatible with macOS 15+, and adds an automatic Command Line Tools SDK fallback in `gui/make-tray-app.sh`. Adds a new session-scoped `PRIMARY_MODE=primary` (`--primary-on-connect`) virtual-display mode that promotes RDP to primary while keeping the Mac screen visible as an extended display, fixes `reanchor_as_main()` after live resize, separates `H.264 | H.265 (HEVC) | Bitmap` into a segmented switcher across **Video** and **Connection** tabs with independent per-codec saved settings and tuned HEVC bitrates (`1080p = 20 Mbps`, `1440p = 35 Mbps`, `4K = 60 Mbps`), enables **Core Audio Tap** by default across all built-in Performance Profiles, fixes EGFX `Avc420Region` exclusive bounds and AVC444 SPS/padding bugs, fixes the `"s-macrdp"` Keychain onboarding warnings with in-process lookup, and adds a pre-quit confirmation warning (stopping `macrdp` cleanly with `Quit & Stop Server` / `Quit Controller Only` / `Cancel`).
+
+[Download v0.10.9.7](https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.7) or read the [full release notes](docs/releases/v0.10.9.7.md).
+
 ### v0.10.9.6
 
 Shows the active version in the Controller window title bar (`S' MacRDP Controller — v0.10.9.6`) and sidebar pill badge, and adds a manual **Check for Updates…** action (Status tab, menu bar, and app menu) against GitHub Releases with **Open Release Page** and **Copy brew upgrade** actions. Disables Camera controls with a clear notice on ad-hoc builds without a bundled `.systemextension`, fixes the `release.yml` Homebrew self-tap artifact checkout order, declutters the DMG layout (licenses moved into `Licenses/`), removes unused direct dependencies, and refactors server/GUI modules.
