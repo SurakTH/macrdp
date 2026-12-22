@@ -15,8 +15,10 @@ use core_graphics::{
     geometry::{CGPoint, CGRect},
 };
 use std::{
+    fs::File,
     io::{self, BufRead, BufReader, Write},
-    process::{Child, ChildStdin, Command, Stdio},
+    os::fd::FromRawFd,
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
@@ -219,19 +221,70 @@ fn dispatch(pending: Receiver<(Shortcut, Instant)>, closed: &AtomicBool) {
 
 struct ScriptProcess {
     child: Child,
-    input: ChildStdin,
+    input: File,
     reply: Receiver<Result<(), String>>,
+}
+
+/// Allocate a PTY pair for `/usr/bin/osascript -i`.
+///
+/// On macOS 27+, `osascript -i` checks `isatty(STDIN_FILENO)` and buffers piped
+/// stdin until EOF instead of executing blocks interactively, causing every
+/// shortcut to time out. Giving `osascript -i` a PTY slave on stdin restores
+/// immediate line-by-line evaluation on macOS 27 while remaining compatible
+/// with macOS 14–26. Echo and signal generation are disabled on the slave so
+/// written commands never fill the master read buffer or signal the helper.
+fn open_shortcut_pty() -> io::Result<(File, Stdio)> {
+    unsafe {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        if libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let setup = (|| -> io::Result<()> {
+            for fd in [master, slave] {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let mut attrs: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(slave, &mut attrs) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            attrs.c_lflag &= !(libc::ECHO | libc::ISIG);
+            if libc::tcsetattr(slave, libc::TCSANOW, &attrs) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = setup {
+            libc::close(master);
+            libc::close(slave);
+            return Err(error);
+        }
+
+        Ok((File::from_raw_fd(master), Stdio::from_raw_fd(slave)))
+    }
 }
 
 impl ScriptProcess {
     fn start() -> io::Result<Self> {
+        let (input, slave_stdin) = open_shortcut_pty()?;
         let mut child = Command::new("/usr/bin/osascript")
             .arg("-i")
-            .stdin(Stdio::piped())
+            .stdin(slave_stdin)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        let input = child.stdin.take().expect("piped stdin");
         let errors = child.stderr.take().expect("piped stderr");
         let (completed, reply) = mpsc::sync_channel(1);
         if let Err(error) = thread::Builder::new()
@@ -275,6 +328,7 @@ impl ScriptProcess {
             self.input,
             "try\n{script}\nlog \"{COMPLETED}\"\non error detail\nlog (\"{FAILED}\" & detail)\nend try"
         )?;
+        self.input.flush()?;
         self.reply
             .recv_timeout(REPLY_TIMEOUT)
             .map_err(|error| match error {

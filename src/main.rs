@@ -272,7 +272,7 @@ struct Args {
     /// Read the password from the macOS Keychain instead of prompting.
     /// Expects a generic-password entry: service `s-macrdp`, account = the
     /// resolved username. Create it once with:
-    ///   security add-generic-password -s macrdp -a $USER -w
+    ///   security add-generic-password -s s-macrdp -a $USER -w
     /// Lets launchd start macrdp without an interactive terminal.
     #[arg(long)]
     keychain: bool,
@@ -377,6 +377,14 @@ struct Args {
     /// --virtual-display.
     #[arg(long)]
     make_primary: bool,
+
+    /// While an RDP client is connected, promote the virtual display to be the
+    /// system's primary display (with the menu bar and Dock) while keeping the
+    /// local Mac screen visibly on as an extended secondary display. Restores
+    /// the Mac screen as primary on last-client disconnect. Requires
+    /// --virtual-display.
+    #[arg(long)]
+    primary_on_connect: bool,
 
     /// While an RDP client is connected, shield the physical displays and
     /// move app windows onto the virtual display. When the last client
@@ -1688,11 +1696,19 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                     match install(vd_id) {
                         Ok(ovr) => {
                             installed_at = Some(Instant::now());
-                            info!(
-                                label,
-                                "RDP client connected — Mac is now headless via the \
-                                 virtual display"
-                            );
+                            if label == "primary" {
+                                info!(
+                                    label,
+                                    "RDP client connected — virtual display is now primary \
+                                     (local screen remains visible as an extended display)"
+                                );
+                            } else {
+                                info!(
+                                    label,
+                                    "RDP client connected — Mac is now headless via the \
+                                     virtual display"
+                                );
+                            }
                             *slot.lock().expect("overlay mutex poisoned") = Some(ovr);
                             // (--restore-windows-on-disconnect) Auto-gather any
                             // windows stranded on the built-in panel (e.g. swept
@@ -2234,6 +2250,7 @@ fn args_from_config(path: &Path) -> Result<Args> {
             primary_mode = "capture".to_string();
         }
         match primary_mode.as_str() {
+            "primary" => argv.push("--primary-on-connect".into()),
             "detach" => argv.push("--detach-primary".into()),
             "capture" => argv.push("--capture-primary".into()),
             "shield" => argv.push("--shield-primary".into()),
@@ -2698,6 +2715,12 @@ async fn async_main() -> Result<()> {
              virtual display to be the system's primary)"
         ));
     }
+    if args.primary_on_connect && !args.virtual_display {
+        return Err(anyhow!(
+            "--primary-on-connect requires --virtual-display (it promotes the \
+             virtual display to be the system's primary while connected)"
+        ));
+    }
     if args.detach_primary && !args.virtual_display {
         return Err(anyhow!(
             "--detach-primary requires --virtual-display (you'd be left \
@@ -2716,9 +2739,29 @@ async fn async_main() -> Result<()> {
              with no usable display otherwise)"
         ));
     }
-    // All three headless mechanisms fight over the same display arrangement,
+    // Primary-display arrangement modes fight over the same display layout,
     // so exactly one may be active. Checked pairwise so the error names the
     // actual conflict.
+    if args.primary_on_connect && args.detach_primary {
+        return Err(anyhow!(
+            "--primary-on-connect and --detach-primary are mutually exclusive"
+        ));
+    }
+    if args.primary_on_connect && args.capture_primary {
+        return Err(anyhow!(
+            "--primary-on-connect and --capture-primary are mutually exclusive"
+        ));
+    }
+    if args.primary_on_connect && args.shield_primary {
+        return Err(anyhow!(
+            "--primary-on-connect and --shield-primary are mutually exclusive"
+        ));
+    }
+    if args.primary_on_connect && args.make_primary {
+        return Err(anyhow!(
+            "--primary-on-connect and --make-primary are mutually exclusive"
+        ));
+    }
     if args.capture_primary && args.detach_primary {
         return Err(anyhow!(
             "--capture-primary and --detach-primary are mutually exclusive \
@@ -2777,6 +2820,9 @@ async fn async_main() -> Result<()> {
     let primary_override: std::sync::Arc<
         std::sync::Mutex<Option<virtual_display::PrimaryOverride>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let session_primary_override: std::sync::Arc<
+        std::sync::Mutex<Option<virtual_display::SessionPrimaryOverride>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
     let captured_primary: std::sync::Arc<
         std::sync::Mutex<Option<virtual_display::CapturedPrimary>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -2794,6 +2840,7 @@ async fn async_main() -> Result<()> {
     // dropped here first so the user's layout is restored before exit.
     // This restores the local display layout before the forced exit.
     let cleanup_primary = primary_override.clone();
+    let cleanup_session_primary = session_primary_override.clone();
     let cleanup_capture = captured_primary.clone();
     let cleanup_shield = shielded_primary.clone();
     tokio::spawn(async move {
@@ -2808,6 +2855,13 @@ async fn async_main() -> Result<()> {
         }
         if let Some(ovr) = cleanup_shield.lock().expect("shield mutex poisoned").take() {
             drop(ovr); // lowers the shield windows
+        }
+        if let Some(ovr) = cleanup_session_primary
+            .lock()
+            .expect("session primary mutex poisoned")
+            .take()
+        {
+            drop(ovr); // restores display arrangement
         }
         if let Some(ovr) = cleanup_primary
             .lock()
@@ -3104,6 +3158,25 @@ async fn async_main() -> Result<()> {
             lock_activity.clone(),
             Arc::clone(&password),
             auto_unlock,
+        );
+    } else if args.primary_on_connect {
+        let vd_id = virtual_display
+            .as_ref()
+            .expect("checked above when --primary-on-connect")
+            .lock()
+            .expect("virtual display mutex poisoned")
+            .display_id();
+        spawn_primary_overlay_watcher(
+            "primary",
+            vd_id,
+            session_tracker.clone(),
+            session_primary_override.clone(),
+            virtual_display::SessionPrimaryOverride::install,
+            false,
+            physical_main_id,
+            None,
+            Arc::clone(&password),
+            false,
         );
     } else if args.make_primary {
         let vd_id = virtual_display
@@ -3417,7 +3490,10 @@ async fn async_main() -> Result<()> {
         cursor_scale: args.cursor_scale,
         // Only attach the tracker when the watchdog needs it. Saves
         // a useless atomic increment/decrement per session otherwise.
-        session_tracker: (args.detach_primary || args.capture_primary || args.shield_primary)
+        session_tracker: (args.detach_primary
+            || args.capture_primary
+            || args.shield_primary
+            || args.primary_on_connect)
             .then(|| session_tracker.clone()),
         #[cfg(target_os = "macos")]
         gfx: gfx.clone(),
@@ -4218,6 +4294,22 @@ mod config_tests {
         assert!(args.keychain);
         // EXTRA_FLAGS is parsed as real CLI tokens.
         assert_eq!(args.fps, Some(30));
+    }
+
+    #[test]
+    fn primary_on_connect_config_bridge() {
+        let path = write_temp(
+            "primary-on-connect",
+            "VIRTUAL_DISPLAY=1\nPRIMARY_MODE=primary\n",
+        );
+        let args = args_from_config(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert!(args.virtual_display);
+        assert!(args.primary_on_connect);
+        assert!(!args.detach_primary);
+        assert!(!args.capture_primary);
+        assert!(!args.shield_primary);
+        assert!(!args.make_primary);
     }
 
     #[test]

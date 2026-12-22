@@ -885,62 +885,64 @@ impl CaptureDisplay {
                             tracing::info!(failed, "re-fitted shield windows after re-mode");
                         }
                     }
-                    let captured_primary = self.captured_primary.clone();
-                    let shielded_primary = self.shielded_primary.clone();
-                    std::thread::spawn(move || {
-                        // Re-blank after each window-gather sweep. DIAGNOSED from
-                        // the callback trace: the vd re-mode resets the physical
-                        // gamma WITHOUT emitting a CGDisplay reconfiguration event
-                        // (it's the private CGVirtualDisplay applySettings), so an
-                        // event-driven re-blank never fires — AND the sync
-                        // re-assert on the capture path (before this thread) is
-                        // undone ~700 ms later by the gather's own WindowServer
-                        // relayout, which re-resets the gamma. That's the "quick
-                        // blink a little less than a second after the resize". So
-                        // the re-assert has to run AFTER each sweep, here.
-                        let reblank = || {
-                            if let Some(cap) = captured_primary.as_ref() {
-                                if let Some(g) =
-                                    cap.lock().expect("captured_primary poisoned").as_ref()
-                                {
-                                    g.reassert_blanking();
+                    if self.captured_primary.is_some() || self.shielded_primary.is_some() {
+                        let captured_primary = self.captured_primary.clone();
+                        let shielded_primary = self.shielded_primary.clone();
+                        std::thread::spawn(move || {
+                            // Re-blank after each window-gather sweep. DIAGNOSED from
+                            // the callback trace: the vd re-mode resets the physical
+                            // gamma WITHOUT emitting a CGDisplay reconfiguration event
+                            // (it's the private CGVirtualDisplay applySettings), so an
+                            // event-driven re-blank never fires — AND the sync
+                            // re-assert on the capture path (before this thread) is
+                            // undone ~700 ms later by the gather's own WindowServer
+                            // relayout, which re-resets the gamma. That's the "quick
+                            // blink a little less than a second after the resize". So
+                            // the re-assert has to run AFTER each sweep, here.
+                            let reblank = || {
+                                if let Some(cap) = captured_primary.as_ref() {
+                                    if let Some(g) =
+                                        cap.lock().expect("captured_primary poisoned").as_ref()
+                                    {
+                                        g.reassert_blanking();
+                                    }
                                 }
-                            }
-                            if let Some(sh) = shielded_primary.as_ref() {
-                                if let Some(g) =
-                                    sh.lock().expect("shielded_primary poisoned").as_ref()
-                                {
-                                    g.reassert_blanking();
+                                if let Some(sh) = shielded_primary.as_ref() {
+                                    if let Some(g) =
+                                        sh.lock().expect("shielded_primary poisoned").as_ref()
+                                    {
+                                        g.reassert_blanking();
+                                    }
                                 }
+                            };
+                            // TWO sweeps. The re-anchor's WindowServer relayout can
+                            // still be finishing well after the first sweep (it fires
+                            // during the reactivation churn, so it's slow) and would
+                            // re-strand windows the first sweep just placed — the
+                            // "apps flicker then disappear" symptom. A second sweep
+                            // after the relayout has fully settled sticks. Robust to
+                            // however long the relayout takes; a no-op second sweep is
+                            // cheap when the first already stuck.
+                            std::thread::sleep(std::time::Duration::from_millis(700));
+                            let first = crate::input::gather_windows_onto_display(vd_id);
+                            reblank();
+                            std::thread::sleep(std::time::Duration::from_millis(1000));
+                            let second = crate::input::gather_windows_onto_display(vd_id);
+                            reblank();
+                            // One more after the relayout has fully settled, in case
+                            // the second sweep's relayout also trails.
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            reblank();
+                            if first > 0 || second > 0 {
+                                tracing::info!(
+                                    first,
+                                    second,
+                                    display_id = vd_id,
+                                    "gathered stranded windows after live resize (two sweeps)"
+                                );
                             }
-                        };
-                        // TWO sweeps. The re-anchor's WindowServer relayout can
-                        // still be finishing well after the first sweep (it fires
-                        // during the reactivation churn, so it's slow) and would
-                        // re-strand windows the first sweep just placed — the
-                        // "apps flicker then disappear" symptom. A second sweep
-                        // after the relayout has fully settled sticks. Robust to
-                        // however long the relayout takes; a no-op second sweep is
-                        // cheap when the first already stuck.
-                        std::thread::sleep(std::time::Duration::from_millis(700));
-                        let first = crate::input::gather_windows_onto_display(vd_id);
-                        reblank();
-                        std::thread::sleep(std::time::Duration::from_millis(1000));
-                        let second = crate::input::gather_windows_onto_display(vd_id);
-                        reblank();
-                        // One more after the relayout has fully settled, in case
-                        // the second sweep's relayout also trails.
-                        std::thread::sleep(std::time::Duration::from_millis(400));
-                        reblank();
-                        if first > 0 || second > 0 {
-                            tracing::info!(
-                                first,
-                                second,
-                                display_id = vd_id,
-                                "gathered stranded windows after live resize (two sweeps)"
-                            );
-                        }
-                    });
+                        });
+                    }
                 }
                 (width, height)
             }

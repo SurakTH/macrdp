@@ -215,7 +215,7 @@ impl Avc444Scratch {
             main_y: vec![0; full],
             main_u: vec![128; chroma],
             main_v: vec![128; chroma],
-            aux_y: vec![0; full],
+            aux_y: vec![128; full],
             aux_u: vec![128; chroma],
             aux_v: vec![128; chroma],
         })
@@ -228,7 +228,7 @@ impl Avc444Scratch {
         self.y444.fill(0);
         self.u444.fill(128);
         self.v444.fill(128);
-        self.aux_y.fill(0);
+        self.aux_y.fill(128);
         self.aux_u.fill(128);
         self.aux_v.fill(128);
 
@@ -2233,11 +2233,13 @@ mod ffi {
                     let slice = std::slice::from_raw_parts(ptr_out, size_out);
                     // Windows 10 mstsc shows a black screen unless the SPS
                     // states the decode buffering (see h264_sps.rs).
-                    parameter_sets.push(if codec == PictureCodec::Avc420 {
-                        crate::h264_sps::fix_parameter_set(slice)
-                    } else {
-                        slice.to_vec()
-                    });
+                    parameter_sets.push(
+                        if matches!(codec, PictureCodec::Avc420 | PictureCodec::Avc444) {
+                            crate::h264_sps::fix_parameter_set(slice)
+                        } else {
+                            slice.to_vec()
+                        },
+                    );
                     index += 1;
                     if count_out > 0 && index >= count_out {
                         break;
@@ -3043,6 +3045,21 @@ mod version_comparison {
             );
             assert_eq!(latency.len() as u32 + skips + drops, captures);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn avc444_scratch_pads_aux_y_with_neutral_chroma() -> anyhow::Result<()> {
+        // Non-16-aligned height (20 -> 32): padding rows in aux_y store chroma
+        // samples and must stay centered at 128 rather than 0.
+        let (w, h) = (32u16, 20u16);
+        let mut scratch = crate::videotoolbox::Avc444Scratch::new(w, h)?;
+        let bgra = vec![0u8; usize::from(w) * usize::from(h) * 4];
+        scratch.prepare(&bgra, usize::from(w) * 4, usize::from(w), usize::from(h))?;
+        assert!(
+            scratch.aux_y.iter().all(|&v| v == 128),
+            "black input + macroblock padding should leave all aux_y chroma samples at neutral 128"
+        );
         Ok(())
     }
 }

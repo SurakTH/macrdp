@@ -3615,14 +3615,7 @@ impl Gfx {
                 )
             };
 
-            let regions = [Avc420Region {
-                left: 0,
-                top: 0,
-                right: width.saturating_sub(1),
-                bottom: height.saturating_sub(1),
-                quantization_parameter: 22,
-                quality: 100,
-            }];
+            let regions = [Avc420Region::full_frame(width, height, 22)];
             // Prepare AVC420 outside the graphics lock, which also handles
             // ACKs. Copy the encoded slices directly into the final bitmap.
             let avc420 = (auxiliary.is_none() && !hevc420)
@@ -7300,7 +7293,9 @@ mod tests {
 
     #[test]
     fn avc420_prepared_bitmap_matches_legacy_framing() {
-        let regions = [Avc420Region::new(0, 0, 1919, 1079, 22, 100)];
+        let regions = [Avc420Region::full_frame(1920, 1080, 22)];
+        assert_eq!(regions[0].right, 1920);
+        assert_eq!(regions[0].bottom, 1080);
         let mut frame = EncodedFrame {
             data: vec![0, 0, 0, 2, 0x65, 0x88, 0, 0, 0, 3, 0x06, 0x01, 0x80],
             parameter_sets: vec![vec![0x67, 0x42, 0x00], vec![0x68, 0xCE, 0x06]],

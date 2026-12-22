@@ -15,13 +15,14 @@ mod private_api;
 #[cfg(target_os = "macos")]
 pub use macos::{
     is_hidpi_virtual_display, run_select_mode_helper, screen_is_locked, shield_keeps_physical_main,
-    CapturedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay, SELECT_MODE_ARG,
+    CapturedPrimary, PrimaryOverride, SessionPrimaryOverride, ShieldedPrimary, VirtualDisplay,
+    SELECT_MODE_ARG,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
-    is_hidpi_virtual_display, screen_is_locked, CapturedPrimary, PrimaryOverride, ShieldedPrimary,
-    VirtualDisplay,
+    is_hidpi_virtual_display, screen_is_locked, CapturedPrimary, PrimaryOverride,
+    SessionPrimaryOverride, ShieldedPrimary, VirtualDisplay,
 };
 
 /// When the virtual display runs HiDPI (`--virtual-display-hidpi`).
@@ -645,7 +646,21 @@ mod macos {
             vd.configure_display_origin(&config, 0, 0).map_err(|e| {
                 anyhow!("CGConfigureDisplayOrigin(vd, 0, 0) (re-anchor): CGError {e}")
             })?;
-            vd.complete_configuration(&config, CGConfigureOption::ConfigureForAppOnly)
+            if main_id != self.display_id {
+                let vd_width = b.size.width.round() as i32;
+                let old_main = CGDisplay::new(main_id);
+                old_main
+                    .configure_display_origin(&config, vd_width, 0)
+                    .map_err(|e| {
+                        anyhow!(
+                            "CGConfigureDisplayOrigin(main {main_id}, {vd_width}, 0) (re-anchor): CGError {e}"
+                        )
+                    })?;
+            }
+            // ConfigureForSession matches PrimaryOverride / CapturedPrimary /
+            // ShieldedPrimary so WindowServer keeps the re-anchored arrangement
+            // across subsequent live re-modes instead of snapping back.
+            vd.complete_configuration(&config, CGConfigureOption::ConfigureForSession)
                 .map_err(|e| anyhow!("CGCompleteDisplayConfiguration (re-anchor): CGError {e}"))?;
             self.origin_pts = (0.0, 0.0);
             Ok(true)
@@ -758,6 +773,20 @@ mod macos {
             } else {
                 tracing::info!("restored original display arrangement");
             }
+        }
+    }
+
+    /// Session-scoped wrapper around [`PrimaryOverride`] for `--primary-on-connect`:
+    /// promotes the virtual display to primary `(0, 0)` while an RDP client is
+    /// connected (keeping the local Mac screen visible as an extended display) and
+    /// restores the original arrangement when dropped on disconnect or shutdown.
+    pub struct SessionPrimaryOverride {
+        _guard: Option<PrimaryOverride>,
+    }
+
+    impl SessionPrimaryOverride {
+        pub fn install(virtual_display_id: u32) -> Result<Self> {
+            PrimaryOverride::install(virtual_display_id).map(|guard| Self { _guard: guard })
         }
     }
 
@@ -1858,6 +1887,14 @@ mod stub {
 
     impl PrimaryOverride {
         pub fn install(_virtual_display_id: u32) -> Result<Option<Self>> {
+            Err(anyhow!("primary-display override is macOS-only"))
+        }
+    }
+
+    pub struct SessionPrimaryOverride;
+
+    impl SessionPrimaryOverride {
+        pub fn install(_virtual_display_id: u32) -> Result<Self> {
             Err(anyhow!("primary-display override is macOS-only"))
         }
     }
