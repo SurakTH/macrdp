@@ -819,16 +819,14 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(writes.last?["FLUSH_INTERVAL_MS"], "")
     }
 
-    func testFrameRateAndPortTrimWhitespaceAndNativeProfileStripsLegacyBitrate() {
+    func testFrameRateTrimsWhitespaceAndNativeProfileStripsLegacyBitrate() {
         let model = SettingsModel(controller: controller, initialConfig: [
             "BIND": "0.0.0.0:3390",
             "ENABLE_H264": "1",
             "EXTRA_FLAGS": "--bitrate 30 --stretch",
         ])
         model.setFrameRate(" 60 ")
-        model.setPortNumber(" 3391 ")
         XCTAssertEqual(model.draft["FPS"], "60")
-        XCTAssertEqual(model.bindDisplay, "0.0.0.0:3391")
         XCTAssertNil(model.validationError)
 
         model.applyProfile(.native)

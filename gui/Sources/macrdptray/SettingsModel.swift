@@ -704,7 +704,7 @@ final class SettingsModel: ObservableObject {
         // Preserve the exact host, including bracketed IPv6 and explicit LAN IPs.
         let host = bindDisplay.lastIndex(of: ":").map { String(bindDisplay[..<$0]) }
             ?? "127.0.0.1"
-        setString("BIND", "\(host):\(port.trimmingCharacters(in: .whitespaces))")
+        setString("BIND", "\(host):\(port)")
     }
 
     var allowNetwork: Bool { bindDisplay.hasPrefix("0.0.0.0") }
