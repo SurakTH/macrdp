@@ -3,13 +3,13 @@ name: security
 # Dependency vulnerability / supply-chain scanning (cargo-deny against the
 # RustSec advisory DB). This is SEPARATE from ci.yml on purpose:
 #
-#   * It runs on a daily SCHEDULE, not just on push/PR. macrdp pins IronRDP at a
+#   * It runs on a weekly SCHEDULE, not just on push/PR. macrdp pins IronRDP at a
 #     deliberately old rev and ships frozen releases for weeks, so a newly
 #     published advisory against a version we already froze must be caught
 #     WITHOUT a code change triggering it. Only a scheduled re-scan of the
 #     unchanged Cargo.lock does that — the whole point of the job.
 #   * Keeping it out of ci.yml avoids dragging the full macOS test matrix into
-#     the daily cron.
+#     the scheduled cron.
 #
 # A failed scheduled run emails the repo owner (GitHub's default for scheduled
 # workflow failures), so no extra notification wiring is needed.
@@ -36,8 +36,8 @@ on:
       - 'scripts/check-ironrdp-pin.sh'
       - '.github/workflows/security.yml'
   schedule:
-    # 07:12 UTC daily. Off the hour so it isn't in the top-of-hour runner surge.
-    - cron: '12 7 * * *'
+    # 07:12 UTC every Monday. Off the hour so it isn't in the top-of-hour runner surge.
+    - cron: '12 7 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -95,7 +95,7 @@ jobs:
       # (that lands in ~/.cargo/bin), only the registry, so the payoff is tiny —
       # and it's what would force the hard-to-allowlist GitHub Actions cache
       # endpoints into the block-mode egress policy. A ~1 min fresh compile on a
-      # daily job is the cheaper trade.
+      # weekly job is the cheaper trade.
 
       # VERSION-PINNED (not float-to-latest): the tool you add to DETECT
       # supply-chain issues shouldn't itself auto-run whatever crates.io serves as
@@ -107,7 +107,7 @@ jobs:
       # Every IronRDP pin must be one commit on a protected macrdp* branch of
       # clintcan/IronRDP: cargo-deny's `sources` check only sees the URL, and
       # GitHub serves any commit of the IronRDP fork network through that URL.
-      # The daily run uses main's copy of this workflow and script, so a bad pin
+      # The weekly run uses main's copy of this workflow and script, so a bad pin
       # that got past review is still caught. Needs only github.com, which the
       # egress policy above allows.
       - name: Check the IronRDP pin

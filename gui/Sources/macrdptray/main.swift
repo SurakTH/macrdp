@@ -291,7 +291,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let line = raw.replacingOccurrences(
                 of: "\u{1b}\\[[0-9;]*m", with: "", options: .regularExpression)
             if line.contains("authentication failed") { return "Login failed — check the account password" }
-            if line.contains("Address already in use") { return "Port in use — another server is bound to :3390" }
+            if line.contains("Address already in use") {
+                let bind = readConfig()["BIND"] ?? "127.0.0.1:3390"
+                let port = RDPListener.port(fromBind: bind).map(String.init) ?? "3390"
+                return "Port in use — another server is bound to :\(port)"
+            }
             if line.contains("panicked") { return "Server crashed — see Open Logs" }
         }
         return nil

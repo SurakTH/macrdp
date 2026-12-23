@@ -706,7 +706,7 @@ final class SettingsModel: ObservableObject {
         // Preserve the exact host, including bracketed IPv6 and explicit LAN IPs.
         let host = bindDisplay.lastIndex(of: ":").map { String(bindDisplay[..<$0]) }
             ?? "127.0.0.1"
-        setString("BIND", "\(host):\(port)")
+        setString("BIND", "\(host):\(port.trimmingCharacters(in: .whitespaces))")
     }
 
     var allowNetwork: Bool { bindDisplay.hasPrefix("0.0.0.0") }
@@ -839,11 +839,15 @@ final class SettingsModel: ObservableObject {
     }
 
     private func clearLegacyVideoProfileFlags() {
-        cleanExtraFlags([
+        var flags = [
             "--flush-interval-ms", "--width", "--height", "--hidpi",
             "--enable-h264", "--avc444", "--adaptive-bitrate",
             "--enable-aac", "--audio-core-tap", "--enable-udp-multitransport", "--udp-migrate-egfx",
-        ])
+        ]
+        if (draft["BITRATE"] ?? "").isEmpty {
+            flags.append("--bitrate")
+        }
+        cleanExtraFlags(flags)
         if !bool("VIRTUAL_DISPLAY") {
             cleanExtraFlags(["--no-client-resolution"])
         }
@@ -872,7 +876,7 @@ final class SettingsModel: ObservableObject {
     }
 
     var savedTCPPacingSummary: String {
-        guard saved["ENABLE_H264"] == "1" else { return "Requires H.264" }
+        guard saved["ENABLE_H264"] == "1" else { return "Requires H.264 or H.265" }
         let limit = UInt32(Self.pacingLimit(in: saved)) ?? 0
         return limit == 0 ? "Off" : "\(limit) unacknowledged frames"
     }
@@ -1022,7 +1026,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func setFrameRate(_ fps: String) {
-        draft["FPS"] = fps
+        draft["FPS"] = fps.trimmingCharacters(in: .whitespaces)
         let extra = string("EXTRA_FLAGS")
         let cleaned = Self.strippingFlag("--fps", from: extra)
         if cleaned != extra { draft["EXTRA_FLAGS"] = cleaned }

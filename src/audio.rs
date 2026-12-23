@@ -669,7 +669,7 @@ async fn capture_loop(
                 tokio::pin!(next_input);
                 loop {
                     if audio_ref.is_closed() || generation.load(Ordering::SeqCst) != my_gen {
-                        return Ok(());
+                        break None;
                     }
                     if mute_on_minimize
                         && suppressed_since
@@ -693,6 +693,13 @@ async fn capture_loop(
             } else {
                 source.next(stats).await
             };
+            if generation.load(Ordering::SeqCst) != my_gen
+                || audio_s.as_ref().is_some_and(|a| a.is_closed())
+            {
+                debug!(my_gen, "audio capture loop closing; stopping source");
+                source.stop();
+                break 'reconnect;
+            }
             let Some((in_left, in_right)) = samples else {
                 let tapped = matches!(source, CaptureSource::Tap(_));
                 source.stop();

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ControllerCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -223,7 +224,7 @@ struct StatusView: View {
                         row("Frames sent", "\(l.frames)")
                     } else {
                         Text("Turn on “Live statistics endpoint” in Advanced (then Apply) to see "
-                            + "bitrate, link RTT and frame-rate here. Shown only over H.264.")
+                            + "bitrate, link RTT and frame-rate here. Shown over H.264 and H.265.")
                             .font(.caption).foregroundColor(.secondary)
                     }
                 }
