@@ -456,10 +456,12 @@ notes in `docs/known-quirks.md` for the full story and the tuning history.
 
 `--virtual-display --width W --height H` allocates a headless display via undocumented `CGVirtualDisplay*` private API and serves it over RDP instead of mirroring the Mac's panel. Behaves like plugging in an external monitor — the remote session gets its own desktop at the requested resolution, and you keep using the Mac locally as normal. Add `--make-primary` to give the virtual display the menu bar so new app windows open there.
 
-To go *fully* headless while a client is connected, pick one:
+To let the RDP virtual display act as your primary desktop while a client is connected, pick one:
 
-- **`--detach-primary`** — **Blank — move apps to remote** in Controller. Covers physical displays with black windows, moves app windows onto the virtual display, and moves them back after the last client disconnects. Physical displays remain enabled so macOS can show the local workspace when the covers are removed.
-- **`--capture-primary`** — takes exclusive `CGDisplayCapture` of every physical display and forces the gamma LUT to map every input to black. Backlight stays on but panels render solid black. Works everywhere capture is allowed; uses only public CG symbols.
+- **`--primary-on-connect`** — **Keep local screen on — RDP as primary (Mac as extended display)** in Controller (`PRIMARY_MODE=primary`). Promotes the virtual display to `(0, 0)` (menu bar + Dock) on connect while leaving the physical Mac screen visibly active as an extended secondary display (does not blank or pull windows off the local screen), and restores the Mac as primary on disconnect or shutdown.
+- **`--detach-primary`** — **Blank local screen — move apps & menu bar to RDP** in Controller (`PRIMARY_MODE=detach`). Covers physical displays with black windows, moves app windows onto the virtual display, and moves them back after the last client disconnects. Physical displays remain enabled so macOS can show the local workspace when the covers are removed.
+- **`--shield-primary`** — **Blank local screen — keep Mac as primary (lockable)** in Controller (`PRIMARY_MODE=shield`). Covers the Mac screen with an opaque black window while keeping the Mac as primary so Lock Screen remains visible locally (trade-off: menu bar and Dock remain on the blanked Mac screen).
+- **`--capture-primary`** — *(deprecated on macOS 27)* takes exclusive `CGDisplayCapture` of every physical display and forces the gamma LUT to map every input to black. Gamma blanking no longer blanks Apple Silicon built-in panels on macOS 27.
 
 Old configurations with `PRIMARY_MODE=detach` use **Blank — move apps to
 remote** automatically. The old display-disable operation could leave the
@@ -552,13 +554,13 @@ Fast flush is optional. Its interval accepts 8–1000 ms, with quick choices at
 felt faster at 8 ms but sometimes showed image artifacts. Disabling the toggle
 restores capture cadence. Normal profiles also turn the experiment off.
 
-In **Video → Experimental**, **H.264 encoder queue depth** controls how many
+In **Video → Advanced Video**, **Encoder queue depth** controls how many
 frames can be in the encode and send pipeline at once. An empty field uses
 the server default of 2. For a 4K/60 comparison, keep resolution, bitrate,
 transport and flush settings fixed, then compare depths 1 and 2 during the
 same scrolling or motion sequence. Check both frame rate and input response.
 
-**Video → TCP video pacing** limits how far H.264 on TCP can run ahead of
+**Video → TCP video pacing** limits how far H.264/H.265 on TCP can run ahead of
 client acknowledgements. The switch suggests 3 outstanding frames when enabled,
 and the field accepts an explicit limit. Enter 0 to disable it. The server reads
 `H264_MAX_UNACKED_FRAMES` (CLI `--h264-max-unacked-frames`). Older configs
@@ -566,9 +568,16 @@ with only `TCP_VIDEO_BACKPRESSURE=1` use a limit of 3. When both keys are
 present, the numeric value takes precedence. Status shows the saved limit.
 Compare limits with resolution, encoder depth, and bitrate held constant.
 
-**Video → Experimental → NV12 capture for AVC420** is opt-in and requires
-H.264 AVC420. It can reduce capture CPU use on large displays and uses the
-same periodic and recovery keyframe schedule as BGRA.
+**Video → Advanced Video → NV12 capture for AVC420 and HEVC** reduces capture
+CPU use on large displays and uses the same periodic and recovery keyframe
+schedule as BGRA (enabled by default in the 4K and HEVC profiles).
+
+Both **Connection** and **Video** use a segmented **H.264 | H.265 (HEVC) |
+Bitmap** switcher that remembers each codec's profile, bitrate, resolution, and
+tuning independently in `codec_profiles.json`. The built-in H.265 profiles use
+adaptive ceilings of **20 Mbps** (`1080p/60 HEVC Preview`), **35 Mbps**
+(`1440p/60 HEVC Preview`), and **60 Mbps** (`4K/60 HEVC Preview`), and all
+built-in profiles enable **Core Audio Tap** (`AUDIO_CORE_TAP=1`) by default.
 
 **Connection → 4K/60 Preview** stages a 3840 × 2160 physical capture, a 60 FPS
 limit, NV12, and an adaptive bitrate ceiling of 60 Mbps over TCP. It keeps the

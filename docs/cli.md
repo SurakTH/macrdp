@@ -183,6 +183,16 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   Config: PRIMARY_MODE=shield.
                           #   Env: MACRDP_SHIELD_HELPER (path override),
                           #   MACRDP_SHIELD_PORT (default 40244). macOS-only.
+--primary-on-connect      # Promote the virtual display to system primary (menu bar
+                          #   + Dock) while an RDP client is connected, keeping the
+                          #   local Mac screen visible as an extended secondary
+                          #   display (does not blank or gather windows off the Mac
+                          #   panel). Restores the original arrangement when the last
+                          #   client disconnects or on server shutdown. Requires
+                          #   --virtual-display; mutually exclusive with
+                          #   --make-primary/--detach-primary/--capture-primary/
+                          #   --shield-primary. Config: PRIMARY_MODE=primary.
+                          #   macOS-only.
 --restore-windows-on-disconnect  # Make windows follow you between the local
                           #   built-in screen and the remote virtual display
                           #   (opt-in; needs --detach-primary/--capture-primary).

@@ -85,15 +85,26 @@ automatic). Invalid FPS, bitrate, and client IP values prevent Apply. Turning of
 H.264 also turns off dependent AVC444 and UDP video migration settings. Choosing
 a bitrate removes old `--bitrate` overrides from Extra flags.
 
-The Connection tab includes these performance profiles.
+The Connection and Video tabs share a segmented codec switcher (**H.264** |
+**H.265 (HEVC)** | **Bitmap**). Switching codecs remembers each codec's own
+profile, bitrate, resolution, and tuning separately in
+`~/Library/Application Support/s-macrdp/codec_profiles.json` without changing
+Network, Virtual Display, or shortcut settings. All built-in profiles prefer
+**Core Audio Tap** (`AUDIO_CORE_TAP=1`, with automatic ScreenCaptureKit
+fallback).
 
-| Profile | Intended use |
-|---|---|
-| **Stable** | 1080p AVC420 at 60 FPS with a 60 Mbps adaptive encoder target over TCP, tested on wired LAN. |
-| **Ultimate** | Recommended overall mode: AVC420, 60 FPS, 25 Mbps adaptive, UDP offered and AAC. |
-| **LAN Max** | Highest live-verified LAN quality: HiDPI AVC420, 60 FPS, 50 Mbps, stable TCP and PCM. |
-| **Native** | Sharpest text/UI: HiDPI bitmap/RemoteFX at a stable 12 FPS. |
-| **Fast** | Lowest latency: AVC420, 60 FPS, 50 Mbps and a one-frame pipeline. |
+| Codec | Profile | Intended use |
+|---|---|---|
+| H.264 | **Stable** | 1080p AVC420 at 60 FPS with a 60 Mbps adaptive encoder target over TCP, tested on wired LAN. |
+| H.264 | **4K/60 Preview** | 4K AVC420 at 60 FPS with NV12 capture and a 60 Mbps adaptive ceiling over TCP. |
+| H.264 | **4K/60 Sharp Text (LAN)** | 4K AVC420 at 60 FPS with a 100 Mbps adaptive ceiling for fast wired LANs. |
+| H.264 | **Ultimate** | Balanced AVC420: 60 FPS, 25 Mbps adaptive, UDP offered, AAC audio. |
+| H.264 | **LAN Max** | HiDPI AVC420 at 60 FPS, 50 Mbps, stable TCP and PCM audio. |
+| H.264 | **Fast** | Lowest latency: AVC420 at 60 FPS, 50 Mbps and a one-frame pipeline. |
+| H.265 | **1080p/60 HEVC Preview** | 1080p/60 HEVC (Windows App) with NV12 capture and a 20 Mbps adaptive ceiling. |
+| H.265 | **1440p/60 HEVC Preview** | 2560 × 1440 at 60 FPS HEVC with NV12 capture and a 35 Mbps adaptive ceiling. |
+| H.265 | **4K/60 HEVC Preview** | 4K/60 HEVC with high-speed encoding, NV12 capture, 60 Mbps adaptive ceiling, and 2-frame TCP pacing. |
+| Bitmap | **Native** | Sharpest static text/UI: HiDPI bitmap/RemoteFX at a stable 12 FPS. |
 
 The Connection tab's **Port** field changes the RDP listening port (default
 3390; valid range 1–65535). Apply saves it and restarts a running server, so
@@ -107,9 +118,9 @@ client; CIDR ranges are intentionally not accepted. The Status tab shows the
 active profile, the address to enter in the RDP client, the allowlist, and
 Start/Restart/Stop controls.
 
-AVC444 remains available only under Video → Experimental. Tested `mstsc` clients
-still develop severe gray/pink color corruption, so use Ultimate or LAN Max for
-real work.
+AVC444 remains hidden under **Video → Advanced Video** as an experimental
+diagnostic toggle (H.264 only; unused when H.265 is negotiated). It defaults to
+all-IDR encoding, which is heavy over TCP; leave it off for normal work.
 
 ## Menu
 
@@ -139,21 +150,25 @@ real work.
   installer as `IFD_VID`/`IFD_PID`, and runs it (one admin prompt). Choose
   *Keep default trigger* to leave the bundle's baked-in IDs.
 - **Display** — **Virtual display (headless)** toggle, a **Primary screen** radio
-  (`PRIMARY_MODE`: *Keep local screen on* / *Detach — move apps to remote* /
-  *Blank — keep apps on Mac*), and a **Virtual display resolution** picker
-  (1280×720 / 1600×900 / 1920×1080 default / 2560×1440). **Detach** disables the
-  physical panel so macOS moves your real apps onto the virtual display (the
-  responsive "remote into my desktop" setup); **Blank** (capture) just blacks the
-  panel and leaves apps on it. Both need the virtual display, so picking either
-  auto-enables it; turning the virtual display off resets the mode to *Keep on*.
-  A virtual display at the client's resolution is captured 1:1 (no scaling), so
-  it's snappier than mirroring a non-matching panel.
+  (`PRIMARY_MODE`: *Keep local screen on — Mac as primary* (`none`) / *Keep
+  local screen on — RDP as primary (Mac as extended display)* (`primary`) /
+  *Blank local screen — move apps & menu bar to RDP* (`detach`) / *Blank local
+  screen — keep Mac as primary (lockable)* (`shield`)), and a **Virtual display
+  resolution** picker (1280×720 / 1600×900 / 1920×1080 default / 2560×1440 /
+  3840×2160). Legacy gamma `capture` is hidden unless already configured
+  because it no longer blanks Apple Silicon panels on macOS 27. All non-`none`
+  modes auto-enable the virtual display; turning the virtual display off resets
+  the mode to `none`.
 - **Edit config… · Set/Change Account Password…** — edit flags; (re)store the
-  Keychain password.
-- **Open Logs** — opens `~/Library/Logs/macrdp.log`.
+  Keychain password (`"s-macrdp"`). Missing passwords surface on launch, in a
+  top Status banner, and in the menu bar.
+- **Open Logs** — opens `~/Library/Logs/s-macrdp.log`.
 - **Permissions** — Screen Recording / Accessibility with **live ✓ / needs-grant
   status** (parsed from the server log); clicking opens the System Settings pane.
-- **Quit Controller** — quits the menu-bar app only; the server keeps running.
+- **Quit S' MacRDP (Stop Server) · Quit Controller Only** — quitting (`Cmd+Q`
+  or the primary quit item) warns that active RDP sessions will disconnect,
+  offers **Quit & Stop Server**, **Quit Controller Only**, or **Cancel**, and
+  cleanly unloads the server LaunchAgent before exiting when stopping the server.
 
 ## Distribution (paid product)
 

@@ -722,19 +722,18 @@ then delete; promote a parked item to *In flight* when work actually starts.
   `Ctrl+Alt+Shift+R` resync hotkey (above, DONE) is the *manual* answer to this idle-audio
   drift; an *automatic* audio-only mute-on-silence is the still-parked hands-free version.
 
-- [ ] **AVC444 (4:4:4 chroma) — exclusive-region correction built; live re-verification pending.** Opt-in
+- [ ] **AVC444 (4:4:4 chroma) — decodes cleanly on `mstsc` build 26100; inter-frame tuning remains.** Opt-in
   `--avc444` + `./start.sh avc444` wire the existing B-area split into one continuous
   VideoToolbox H.264 session (main then auxiliary), as MS-RDPEGFX requires, and EGFX AVC444 v1.
   Includes V10+ capability gating, AVC420/bitmap fallback, 16-pixel padding, PTS pairing,
   mismatch→synchronized-IDR recovery, reusable buffers, 2x2 main-chroma averaging,
-  slice/parameter-set-only NAL output, and a stability-first all-IDR HiDPI 10 FPS preset. The
-  initial two-session implementation corrupted inter-frame references and produced the
-  severe gray/color-stripe image reported 2026-08-26. The first single-session and stricter
-  all-IDR fixes still corrupted mstsc build 26100. The pinned IronRDP helper then proved to
-  encode a 1920x1080 RFX AVC region as the odd 1919x1079 (`width-1`/`height-1`) despite the
-  protocol's exclusive right/bottom bounds. The vendored EGFX correction now emits
-  `width`/`height` without enlarging the outer destination. Server tests pass; end-to-end
-  visual re-verification of this region correction remains.
+  slice/parameter-set-only NAL output, exclusive `Avc420Region::full_frame` bounds in
+  `src/h264.rs`, SPS `bitstream_restriction` fix-up for `PictureCodec::Avc444`, neutral `128`
+  padding in `aux_y`, and a stability-first all-IDR default (`MACRDP_AVC444_ALL_INTRA=1`).
+  Live-verified 2026-12-22 on `mstsc` build 26100 at 2560×1440: renders cleanly without the
+  earlier gray/pink corruption, but the default all-IDR mode sends ~1.08 MB/frame (~500+ Mbps
+  at 60 FPS) and saturates TCP. Kept tucked under Controller's **Video → Advanced Video** as
+  experimental until inter-frame (`AVC444_ALL_INTRA=0`) stability is verified on `mstsc`.
 
 ## Not planned
 
