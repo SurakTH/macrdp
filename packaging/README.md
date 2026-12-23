@@ -64,7 +64,7 @@ Optional **`packaging/dmg-background.png`** sets a window background.
 packaging/make-app.sh
 
 # 2. Store the macOS account password so launchd can start headless.
-security add-generic-password -s macrdp -a "$(id -un)" -w 'YOUR_PASSWORD'
+security add-generic-password -s s-macrdp -a "$(id -un)" -w 'YOUR_PASSWORD'
 
 # 3. Install + load the LaunchAgent.
 packaging/install-launchagent.sh

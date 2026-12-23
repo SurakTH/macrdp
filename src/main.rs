@@ -421,7 +421,8 @@ struct Args {
 
     /// Make windows follow you between the local built-in screen and the
     /// remote virtual display (opt-in; only meaningful with
-    /// --detach-primary/--capture-primary). By default the virtual display
+    /// --detach-primary/--capture-primary/--shield-primary/--primary-on-connect).
+    /// By default the virtual display
     /// is process-lifetime, so on disconnect its windows stay stranded on
     /// the (now off-screen) virtual display — invisible on a laptop's
     /// built-in panel until you reconnect. With this flag, the last-client
@@ -2601,6 +2602,14 @@ fn spawn_autodetect_ticker(
     })
 }
 
+fn supports_headless_session_lock(args: &Args) -> bool {
+    args.detach_primary || args.capture_primary || args.shield_primary
+}
+
+fn supports_restore_windows_on_disconnect(args: &Args) -> bool {
+    supports_headless_session_lock(args) || args.primary_on_connect
+}
+
 async fn async_main() -> Result<()> {
     let mut args = Args::parse();
     // Where the auth-status file goes for the controller (#266): beside the
@@ -2780,14 +2789,18 @@ async fn async_main() -> Result<()> {
              (pick one mechanism for going headless)"
         ));
     }
-    if (args.restore_windows_on_disconnect || args.lock_on_disconnect || args.auto_unlock)
-        && !(args.detach_primary || args.capture_primary || args.shield_primary)
-    {
+    if args.restore_windows_on_disconnect && !supports_restore_windows_on_disconnect(&args) {
         warn!(
-            "--restore-windows-on-disconnect / --lock-on-disconnect / \
-             --auto-unlock have no effect without --detach-primary, \
-             --capture-primary or --shield-primary (they need the headless \
-             session watcher); ignoring"
+            "--restore-windows-on-disconnect has no effect without \
+             --detach-primary, --capture-primary, --shield-primary or \
+             --primary-on-connect (it needs a session display watcher); ignoring"
+        );
+    }
+    if (args.lock_on_disconnect || args.auto_unlock) && !supports_headless_session_lock(&args) {
+        warn!(
+            "--lock-on-disconnect / --auto-unlock have no effect without \
+             --detach-primary, --capture-primary or --shield-primary (they need \
+             the headless session watcher); ignoring"
         );
     }
     if args.lock_on_disconnect {
@@ -3172,7 +3185,7 @@ async fn async_main() -> Result<()> {
             session_tracker.clone(),
             session_primary_override.clone(),
             virtual_display::SessionPrimaryOverride::install,
-            false,
+            args.restore_windows_on_disconnect,
             physical_main_id,
             None,
             Arc::clone(&password),
@@ -4300,12 +4313,15 @@ mod config_tests {
     fn primary_on_connect_config_bridge() {
         let path = write_temp(
             "primary-on-connect",
-            "VIRTUAL_DISPLAY=1\nPRIMARY_MODE=primary\n",
+            "VIRTUAL_DISPLAY=1\nPRIMARY_MODE=primary\nRESTORE_WINDOWS_ON_DISCONNECT=1\n",
         );
         let args = args_from_config(&path).unwrap();
         fs::remove_file(&path).ok();
         assert!(args.virtual_display);
         assert!(args.primary_on_connect);
+        assert!(args.restore_windows_on_disconnect);
+        assert!(supports_restore_windows_on_disconnect(&args));
+        assert!(!supports_headless_session_lock(&args));
         assert!(!args.detach_primary);
         assert!(!args.capture_primary);
         assert!(!args.shield_primary);

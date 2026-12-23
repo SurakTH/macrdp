@@ -427,7 +427,7 @@ private struct ConnectionTab: View {
             }
             Section("Quick setup") {
                 Button("Set Up Remote Desktop preset") { model.applyRemoteDesktopPreset() }
-                Text("Stages a headless virtual display + detach the physical panel + H.264 + the "
+                Text("Stages a headless virtual display + detach the physical panel + H.264/H.265 + the "
                     + "app-switcher HUD. Review the Display/Video tabs, then Apply.")
                     .font(.caption).foregroundColor(.secondary)
             }

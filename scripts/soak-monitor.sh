@@ -16,13 +16,13 @@
 #
 #   scripts/soak-monitor.sh analyze [--csv FILE] [--logs GLOB]
 #       Summarize the CSV trend (first/last/min/max/delta of each metric) and
-#       grep the logs (default ~/Library/Logs/macrdp.log*) for red flags.
+#       grep the logs (default ~/Library/Logs/s-macrdp.log*) for red flags.
 #
 # macOS-only (uses ps -M / lsof / stat -f). No deps beyond the base system.
 
 set -u
 
-DEFAULT_LOGS="$HOME/Library/Logs/macrdp.log"
+DEFAULT_LOGS="$HOME/Library/Logs/s-macrdp.log"
 
 # Match the macrdp SERVER binary exactly — `macrdp` followed by a space (args) or
 # end of the argv — so it does NOT match `macrdptray` (the controller) or

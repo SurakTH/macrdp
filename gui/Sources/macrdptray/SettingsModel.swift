@@ -620,9 +620,7 @@ final class SettingsModel: ObservableObject {
             }
         }
         cleanExtraFlags(preference == .bitmap ? ["--enable-h264", "--avc444"] : ["--enable-h264"])
-        if preference != .bitmap {
-            draft["PREFER_HEVC"] = preference == .hevc ? "1" : "0"
-        }
+        draft["PREFER_HEVC"] = preference == .hevc ? "1" : "0"
         setBool("ENABLE_H264", preference != .bitmap)
     }
 
@@ -798,6 +796,10 @@ final class SettingsModel: ObservableObject {
 
     func loadPersonalPreset() {
         guard let preset = selectedPersonalPreset else { return }
+        let outgoingSnapshot = CodecProfileStore.extract(from: draft)
+        if !outgoingSnapshot.isEmpty {
+            codecSnapshots[videoCodecPreference.rawValue] = outgoingSnapshot
+        }
         customCaptureSelected = false
         fastFlushSelected = false
         for key in PersonalPreset.allowedKeys.subtracting(Self.presetSwitches)
@@ -1151,9 +1153,11 @@ final class SettingsModel: ObservableObject {
     /// The user reviews and hits Apply; unlike the old menu preset it does not
     /// self-install/start — Start on the tray does that.
     func applyRemoteDesktopPreset() {
+        if videoCodecPreference == .bitmap {
+            setVideoCodecPreference(.h264)
+        }
         draft["VIRTUAL_DISPLAY"] = "1"
         draft["PRIMARY_MODE"] = "detach"
-        draft["ENABLE_H264"] = "1"
         draft["APP_SWITCHER_HUD"] = "1"
         if (draft["VD_WIDTH"] ?? "").isEmpty { draft["VD_WIDTH"] = "1920" }
         if (draft["VD_HEIGHT"] ?? "").isEmpty { draft["VD_HEIGHT"] = "1080" }

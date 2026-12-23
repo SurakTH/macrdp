@@ -834,4 +834,59 @@ final class SettingsModelTests: XCTestCase {
         model.applyProfile(.native)
         XCTAssertEqual(model.draft["EXTRA_FLAGS"], "--stretch")
     }
+
+    func testBitmapRoundTripFromHEVCKeepsNativeProfileAndPresetsRespectCodecSnapshots() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let codecStore = CodecProfileStore(url: dir.appendingPathComponent("codec_profiles.json"))
+        let presetStore = PersonalPresetStore(url: dir.appendingPathComponent("presets.json"))
+        let h264Preset = PersonalPreset(name: "1080p H264", settings: PerformanceProfile.stable.settings)
+        try presetStore.save([h264Preset])
+
+        let model = SettingsModel(
+            controller: controller,
+            initialConfig: PerformanceProfile.hevc1440.settings,
+            saveSettings: { _ in },
+            performAction: { _, done in
+                done(ServerActionResult(success: true, message: "ok", running: false, repaired: false, needsPermissionAttention: false))
+            },
+            presetStore: presetStore,
+            codecStore: codecStore
+        )
+
+        // Switching HEVC -> Bitmap -> HEVC -> Bitmap must reset PREFER_HEVC="0"
+        // on every Bitmap visit so PerformanceProfile.native still matches.
+        model.setVideoCodecPreference(.bitmap)
+        XCTAssertEqual(model.selectedProfile, .native)
+        XCTAssertEqual(model.draft["PREFER_HEVC"], "0")
+        model.setVideoCodecPreference(.hevc)
+        XCTAssertEqual(model.selectedProfile, .hevc1440)
+        model.setVideoCodecPreference(.bitmap)
+        XCTAssertEqual(model.selectedProfile, .native)
+        XCTAssertEqual(model.draft["PREFER_HEVC"], "0")
+
+        // Set Up Remote Desktop preset from Bitmap restores/seeds H.264 instead of
+        // leaking Bitmap's 12 FPS into H.264 or HEVC.
+        model.applyRemoteDesktopPreset()
+        XCTAssertEqual(model.videoCodecPreference, .h264)
+        XCTAssertEqual(model.frameRate, "60")
+        XCTAssertEqual(model.draft["VIRTUAL_DISPLAY"], "1")
+        XCTAssertEqual(model.draft["PRIMARY_MODE"], "detach")
+
+        // While on HEVC with unsaved bitrate tuning, loading an H.264 personal preset
+        // snapshots the outgoing HEVC state first so switching back restores it.
+        model.setVideoCodecPreference(.hevc)
+        model.setBitrate("42")
+        model.selectPersonalPreset(h264Preset.id)
+        model.loadPersonalPreset()
+        XCTAssertEqual(model.videoCodecPreference, .h264)
+        XCTAssertEqual(model.bitrateMbps, "60")
+        model.setVideoCodecPreference(.hevc)
+        XCTAssertEqual(model.bitrateMbps, "42")
+
+        // Set Up Remote Desktop preset while already on HEVC preserves HEVC.
+        model.applyRemoteDesktopPreset()
+        XCTAssertEqual(model.videoCodecPreference, .hevc)
+        XCTAssertEqual(model.bitrateMbps, "42")
+    }
 }

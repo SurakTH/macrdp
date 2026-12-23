@@ -68,7 +68,7 @@ def summarize(lines, start, end):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--log", type=Path, default=Path.home() / "Library/Logs/macrdp.log")
+    parser.add_argument("--log", type=Path, default=Path.home() / "Library/Logs/s-macrdp.log")
     parser.add_argument("--since", type=utc_timestamp)
     parser.add_argument("--until", type=utc_timestamp)
     args = parser.parse_args()
