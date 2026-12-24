@@ -1,8 +1,8 @@
 cask "s-macrdp" do
-  version "0.10.9.6"
-  sha256 "67001d2029df50f2a3bd98c590eb7e0a9ec22aad2c0044260049eac29dfc29b9"
+  version "0.10.9.7"
+  sha256 "cd46de81badf3051b0cf900ed6be18f91bf1592d1bdfd9337cc6008ae4397ec8"
 
-  url "https://github.com/SurakTH/macrdp/releases/download/v0.10.9.6/s-macrdp-v0.10.9.6-aarch64-apple-darwin.dmg"
+  url "https://github.com/SurakTH/macrdp/releases/download/v0.10.9.7/s-macrdp-v0.10.9.7-aarch64-apple-darwin.dmg"
   name "S' MacRDP"
   desc "Native RDP server for macOS with experimental H.265 (HEVC) and performance presets"
   homepage "https://github.com/SurakTH/macrdp"
