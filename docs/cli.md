@@ -182,7 +182,8 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   single-panel note in docs/known-quirks.md.
                           #   Config: PRIMARY_MODE=shield.
                           #   Env: MACRDP_SHIELD_HELPER (path override),
-                          #   MACRDP_SHIELD_PORT (default 40244). macOS-only.
+                          #   MACRDP_SHIELD_SOCKET (per-process 0600 AF_UNIX
+                          #   socket inside a 0700 temp dir). macOS-only.
 --primary-on-connect      # Promote the virtual display to system primary (menu bar
                           #   + Dock) while an RDP client is connected, keeping the
                           #   local Mac screen visible as an extended secondary
@@ -542,16 +543,19 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   naming a file. AUDIT_LOG=1 (default) still gates
                           #   whether the events emit at all. Config key: AUDIT_FILE.
                           #   Schema + collector configs: docs/siem-forwarding.md.
---stats-endpoint          # Expose a loopback (127.0.0.1) READ-ONLY live-telemetry
-                          #   endpoint that the menu-bar controller's Status pane
-                          #   reads: current H.264 bitrate + ceiling, link RTT,
+--stats-endpoint          # Expose a private owner-only (0600 AF_UNIX, peer-UID
+                          #   verified) READ-ONLY live-telemetry socket that the
+                          #   menu-bar controller's Status/Performance tabs read:
+                          #   current H.264/HEVC bitrate + ceiling, link RTT,
                           #   standing queue, fps, frames sent, session size. Writes
                           #   one JSON line per connect then closes — NO disk writes;
                           #   the snapshot is in-memory, updated in the encode path.
                           #   Default OFF; the runtime path is a byte-identical no-op
-                          #   when off. Loopback-only, carries no client IP/hostname.
-                          #   Port MACRDP_STATS_PORT (default 40245). Config keys:
-                          #   STATS_ENDPOINT, STATS_PORT. macOS-built; cross-platform.
+                          #   when off. Carries no client IP/hostname.
+                          #   Socket: MACRDP_STATS_SOCKET (default
+                          #   ~/Library/Application Support/s-macrdp/stats.sock).
+                          #   Config keys: STATS_ENDPOINT, STATS_SOCKET.
+                          #   macOS-built; cross-platform.
 --network-autodetect      # Opt-in (default OFF; NETWORK_AUTODETECT=1 in config.env).
                           #   Report network characteristics to the client (MS-RDPBCGR
                           #   2.2.14 auto-detect) using IronRDP's own AutoDetectManager:

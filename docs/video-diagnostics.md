@@ -9,7 +9,9 @@ The Windows typing result still needs confirmation after rebuilding.
 
 Enable the existing local endpoint with `--stats-endpoint` or
 `STATS_ENDPOINT=1` in config.env, then restart the server when no session is
-in use. The endpoint listens only on 127.0.0.1 (default port 40245).
+in use. The endpoint listens on an owner-only (`0600`) `AF_UNIX` socket
+(`~/Library/Application Support/s-macrdp/stats.sock`, overridable via
+`MACRDP_STATS_SOCKET` or `--socket`).
 
 On the Mac, start a recording:
 

@@ -331,15 +331,17 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           dedups), so an independent-loss link of rate p drops a
                           payload only at p^2. Verified smooth on mstsc at
                           5/10/15% loss where single-send glitches. Off by default.
---stats-endpoint          Expose a loopback (127.0.0.1) READ-ONLY live-telemetry
-                          endpoint the menu-bar controller's Status pane reads:
-                          current H.264 bitrate + ceiling, link RTT, standing
-                          queue, fps, frames sent, session size. One JSON line per
+--stats-endpoint          Expose a private owner-only (0600 AF_UNIX, peer-UID
+                          verified) READ-ONLY live-telemetry socket the menu-bar
+                          controller's Status and Performance tabs read: current
+                          H.264/HEVC bitrate + ceiling, link RTT, standing queue,
+                          fps, frames sent, session size. One JSON line per
                           connect, then closes — NO disk writes (the snapshot is
                           in-memory, updated in the encode path). Default OFF; the
                           runtime path is a byte-identical no-op when off. Carries
-                          no client IP/hostname. Port MACRDP_STATS_PORT (40245).
-                          Config keys: STATS_ENDPOINT, STATS_PORT.
+                          no client IP/hostname. Socket MACRDP_STATS_SOCKET
+                          (default ~/Library/Application Support/s-macrdp/stats.sock).
+                          Config keys: STATS_ENDPOINT, STATS_SOCKET.
 ```
 
 `RUST_LOG=debug` for verbose logging.
