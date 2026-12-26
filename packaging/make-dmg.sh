@@ -45,8 +45,15 @@ mkdir -p "$OUT_DIR"
 echo "==> DMG v$VERSION (identity: $IDENTITY) including:"
 for a in "${apps[@]}"; do echo "      - $(basename "$a")"; done
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+WORK="$(mktemp -d /tmp/macrdp-dmg.XXXXXX)"
+MOUNT=""
+cleanup() {
+    if [ -n "${MOUNT:-}" ] && [ -d "$MOUNT" ]; then
+        hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
 STAGE="$WORK/dmg"
 mkdir -p "$STAGE"
 for a in "${apps[@]}"; do cp -R "$a" "$STAGE/"; done
@@ -69,45 +76,52 @@ BG="$REPO_ROOT/packaging/dmg-background.png"
 MOUNT="$(hdiutil attach "$RW" -nobrowse -noverify -noautoopen 2>/dev/null | grep -o '/Volumes/.*' | head -1 || true)"
 if [ -n "$MOUNT" ]; then
     echo "==> styling DMG window (best-effort)"
-    bg_clause=""
+    has_bg="0"
     if [ -f "$BG" ]; then
         mkdir -p "$MOUNT/.background"
         cp "$BG" "$MOUNT/.background/bg.png"
-        bg_clause='set background picture of theViewOptions to file ".background:bg.png"'
+        has_bg="1"
     fi
-    osascript >/dev/null 2>&1 <<OSA || echo "   (Finder styling skipped — automation not permitted)"
-tell application "Finder"
-  tell disk "$VOL_NAME"
-    open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    set the bounds of container window to {200, 120, 860, 530}
-    set theViewOptions to the icon view options of container window
-    set arrangement of theViewOptions to not arranged
-    set icon size of theViewOptions to 84
-    $bg_clause
-    try
-      set position of item "S MacRDP.app" of container window to {155, 115}
-    end try
-    try
-      set position of item "S MacRDP Controller.app" of container window to {155, 285}
-    end try
-    set position of item "Applications" of container window to {465, 115}
-    try
-      set position of item "Read Me.txt" of container window to {385, 285}
-    end try
-    try
-      set position of item "Licenses" of container window to {540, 285}
-    end try
-    update without registering applications
-    delay 1
-    close
+    osascript - "$VOL_NAME" "$has_bg" >/dev/null 2>&1 <<'OSA' || echo "   (Finder styling skipped — automation not permitted)"
+on run argv
+  set volName to item 1 of argv
+  set hasBg to item 2 of argv
+  tell application "Finder"
+    tell disk volName
+      open
+      set current view of container window to icon view
+      set toolbar visible of container window to false
+      set statusbar visible of container window to false
+      set the bounds of container window to {200, 120, 860, 530}
+      set theViewOptions to the icon view options of container window
+      set arrangement of theViewOptions to not arranged
+      set icon size of theViewOptions to 84
+      if hasBg is "1" then
+        set background picture of theViewOptions to file ".background:bg.png"
+      end if
+      try
+        set position of item "S MacRDP.app" of container window to {155, 115}
+      end try
+      try
+        set position of item "S MacRDP Controller.app" of container window to {155, 285}
+      end try
+      set position of item "Applications" of container window to {465, 115}
+      try
+        set position of item "Read Me.txt" of container window to {385, 285}
+      end try
+      try
+        set position of item "Licenses" of container window to {540, 285}
+      end try
+      update without registering applications
+      delay 1
+      close
+    end tell
   end tell
-end tell
+end run
 OSA
     sync
     hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true
+    MOUNT=""
 fi
 echo "==> hdiutil convert (compressed)"
 hdiutil convert "$RW" -format UDZO -o "$DMG" >/dev/null

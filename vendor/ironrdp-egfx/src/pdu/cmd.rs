@@ -204,9 +204,15 @@ impl<'de> Decode<'de> for GfxPdu {
         let pdu_length = src.read_u32();
 
         #[expect(clippy::unwrap_used, reason = "FIXED_PART_SIZE is a small constant")]
-        let _payload_length = pdu_length
+        let payload_length = pdu_length
             .checked_sub(Self::FIXED_PART_SIZE.try_into().unwrap())
             .ok_or_else(|| invalid_field_err!("Length", "GFX PDU length is too small", in: src))?;
+        let payload_length = usize::try_from(payload_length)
+            .map_err(|_| invalid_field_err!("Length", "GFX PDU length exceeds addressable size", in: src))?;
+        ensure_size!(in: src, size: payload_length);
+        let payload = src.read_slice(payload_length);
+        let mut pdu_src = ReadCursor::new(payload);
+        let src = &mut pdu_src;
 
         match cmdid {
             RDPGFX_CMDID_WIRETOSURFACE_1 => {

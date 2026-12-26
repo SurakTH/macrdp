@@ -104,6 +104,7 @@ mod macos {
                         // re-enabling position polling in non-RDP-driven cases
     pub struct Inner {
         source: CGEventSource,
+        last_seed: Option<i32>,
         last_hash: u64,
         last_pos: Option<(u16, u16)>,
         desktop_w: u16,
@@ -138,6 +139,7 @@ mod macos {
             };
             Ok(Self {
                 source,
+                last_seed: None,
                 last_hash: 0,
                 last_pos: None,
                 desktop_w,
@@ -152,6 +154,7 @@ mod macos {
         pub fn set_scale(&mut self, cursor_scale: f64) {
             if cursor_scale.is_finite() && cursor_scale > 0.0 {
                 self.cursor_scale = cursor_scale;
+                self.last_seed = None;
                 self.last_hash = 0;
             }
         }
@@ -195,10 +198,20 @@ mod macos {
         }
 
         fn poll_shape(&mut self, out: &mut Vec<DisplayUpdate>) {
+            // Fast path: check SkyLight's integer cursor seed before paying for
+            // two WindowServer IPC bitmap copies, allocation, un-premultiply,
+            // and hashing at 15 Hz on the capture loop.
+            let seed = private_api::current_cursor_seed();
+            if let Some(s) = seed {
+                if self.last_seed == Some(s) && self.last_hash != 0 {
+                    return;
+                }
+            }
             // A failed read keeps the last shape; `None` below is a hidden cursor.
             let Some(cursor) = (unsafe { read_cursor_bitmap() }) else {
                 return;
             };
+            self.last_seed = seed;
             let cursor = (!fully_transparent(&cursor.0)).then_some(cursor);
 
             // Size and hotspot are hashed too, so identical pixels at different
@@ -264,6 +277,10 @@ mod macos {
                 scale = self.cursor_scale,
                 "cursor shape changed"
             );
+            // Clamp hotspot unconditionally into [0, w-1] x [0, h-1] per
+            // MS-RDPBCGR 2.2.9.1.1.4.4 (even when `scale == 1.0` skips resize).
+            let hot_x = hot_x.min(w.saturating_sub(1));
+            let hot_y = hot_y.min(h.saturating_sub(1));
             out.push(DisplayUpdate::RGBAPointer(RGBAPointer {
                 // macrdp doesn't maintain a client-side pointer cache; every
                 // shape change re-sends the full bitmap to slot 0 (the encoder
@@ -313,7 +330,12 @@ mod macos {
 
         // Fallback: NSCursor only sees cursors set in macrdp's process,
         // but works as a last resort if the private SkyLight symbols are
-        // ever removed.
+        // ever removed. Wrap in an autoreleasepool so 15 Hz fallback polls
+        // never leak AppKit temporaries on the capture thread.
+        objc2::rc::autoreleasepool(|_| read_cursor_bitmap_appkit())
+    }
+
+    unsafe fn read_cursor_bitmap_appkit() -> Option<(Vec<u8>, u16, u16, u16, u16)> {
         let cursor: Retained<NSCursor> = match NSCursor::currentSystemCursor() {
             Some(c) => c,
             None => NSCursor::currentCursor(),
@@ -364,21 +386,26 @@ mod macos {
         if ptr.is_null() {
             return None;
         }
-        let stride = rep.bytesPerRow() as usize;
+        let stride_raw = rep.bytesPerRow();
+        if stride_raw <= 0 {
+            return None;
+        }
+        let stride = stride_raw as usize;
         let row_bytes = (w as usize) * 4;
+        if stride < row_bytes {
+            return None;
+        }
         let mut data = Vec::with_capacity((w as usize) * (h as usize) * 4);
         for row in 0..(h as usize) {
             let src = std::slice::from_raw_parts(ptr.add(row * stride), row_bytes);
             data.extend_from_slice(src);
         }
 
-        Some((
-            data,
-            w as u16,
-            h as u16,
-            hot.x.round().max(0.0).min(f64::from(u16::MAX)) as u16,
-            hot.y.round().max(0.0).min(f64::from(u16::MAX)) as u16,
-        ))
+        let hot_x = (hot.x.round().max(0.0).min(f64::from(u16::MAX)) as u16)
+            .min((w as u16).saturating_sub(1));
+        let hot_y = (hot.y.round().max(0.0).min(f64::from(u16::MAX)) as u16)
+            .min((h as u16).saturating_sub(1));
+        Some((data, w as u16, h as u16, hot_x, hot_y))
     }
 
     /// Resample a tightly-packed top-down RGBA cursor bitmap (and its hotspot)
@@ -526,7 +553,7 @@ mod macos {
 
     /// An app hiding the cursor leaves WindowServer a cursor image with every alpha at 0.
     fn fully_transparent(rgba: &[u8]) -> bool {
-        rgba.chunks_exact(4).all(|p| p[3] == 0)
+        rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0)
     }
 
     #[cfg(test)]

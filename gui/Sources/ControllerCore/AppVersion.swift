@@ -55,11 +55,20 @@ public struct VersionComparison: Equatable, Sendable {
         self.server = server
     }
 
+    private static func normalizedDisplayVersion(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return String(trimmed.dropFirst())
+        }
+        return trimmed
+    }
+
     public var isMismatch: Bool {
         guard let server else { return false }
         return controller.displayVersion != "?"
             && server.displayVersion != "?"
-            && controller.displayVersion != server.displayVersion
+            && Self.normalizedDisplayVersion(controller.displayVersion)
+                != Self.normalizedDisplayVersion(server.displayVersion)
     }
 
     public var statusSummary: String {
@@ -203,7 +212,12 @@ public struct LatestReleaseInfo: Equatable, Sendable {
               let url = URL(string: raw),
               url.scheme?.lowercased() == "https",
               url.host?.lowercased() == "github.com",
-              url.path.lowercased().hasPrefix("/surakth/macrdp/releases/") else {
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              !url.pathComponents.contains(".."),
+              !url.pathComponents.contains("."),
+              url.standardized.path.lowercased().hasPrefix("/surakth/macrdp/releases/") else {
             return nil
         }
         return url

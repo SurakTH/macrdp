@@ -21,11 +21,13 @@
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <mach/mach_time.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <string.h>
 #include <math.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -92,43 +94,62 @@ enum {
 // ---------------------------------------------------------------------------
 static AudioServerPlugInHostRef gHost = NULL;
 static os_log_t gLog = NULL;
-static UInt32 gRefCount = 0;
+static _Atomic uint32_t gRefCount = 0;
 
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 gIOClientsRunning = 0;   // # of StartIO not yet balanced by StopIO
 static Boolean gDeviceRunning = false;
 
 // Host-clock anchor for GetZeroTimeStamp (set on the first StartIO).
-static UInt64 gAnchorHostTime = 0;
+// Protected by a C11-race-free seqlock (`gClockSeq`: odd while updating) so the
+// real-time GetZeroTimeStamp thread reads a consistent (anchor, seed) snapshot
+// without taking `gStateMutex`.
+static _Atomic uint32_t gClockSeq = 0;
+static _Atomic UInt64 gAnchorHostTime = 0;
 static Float64 gHostTicksPerFrame = 0.0;
-static UInt64 gClockSeed = 1;
+static _Atomic UInt64 gClockSeed = 1;
 
 // Shared-memory feed from macrdp. The mapping is managed entirely off the
-// real-time IO thread by a 1 s timer on gFeedQueue (feed_tick), which maps the
-// segment when a session starts, follows it when a newer session replaces it, and
-// drops it when the session ends or the device stops. DoIOOperation only
-// atomically loads the current pointer. A replaced mapping is not unmapped
-// immediately: it is parked in gRetired and unmapped on the NEXT tick, ~1 s
-// later, long after any IO cycle that loaded it has returned. So the IO thread
-// never reads unmapped memory, and nothing is unmapped from StopIO.
+// real-time IO thread by a 1 s timer on gFeedQueue (feed_tick), which is
+// suspended whenever idle (`!gDeviceRunning && gRing == NULL && gRetired == NULL`)
+// so coreaudiod incurs zero idle wakeups.
 static _Atomic(MacrdpMicRing*) gRing = NULL;
 static MacrdpMicRing* gRetired = NULL;       // feed queue only
 static uint64_t gRetiredAt = 0;              // mach_absolute_time of the retirement
 static uint64_t gRetireGraceTicks = 0;       // 500 ms in host ticks (set at Initialize)
 static dispatch_queue_t gFeedQueue = NULL;
 static dispatch_source_t gFeedTimer = NULL;
+static Boolean gFeedTimerResumed = false;    // feed queue only
 
 static void ensure_log(void) {
-    if (gLog == NULL) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         gLog = os_log_create("com.clintcan.macrdp.mic", "plugin");
+    });
+}
+
+// Active GUI console user's UID, or false if no graphical user is logged in
+// (e.g. loginwindow / root). Used to ensure only the active console user's
+// macrdp process can supply microphone audio into coreaudiod.
+static Boolean active_console_uid(uid_t* outUid) {
+    uid_t uid = 0;
+    CFStringRef user = SCDynamicStoreCopyConsoleUser(NULL, &uid, NULL);
+    if (user == NULL) {
+        return false;
     }
+    Boolean isLoginWindow = CFEqual(user, CFSTR("loginwindow"));
+    CFRelease(user);
+    if (isLoginWindow || uid == 0) {
+        return false;
+    }
+    *outUid = uid;
+    return true;
 }
 
 // Read-only map of the segment the name currently refers to, or NULL. Rejects
-// anything that isn't a well-formed version-2 ring: wrong size, writable by
-// anyone but its owner, or a header whose sizes differ from this build's. The IO
-// path then indexes with the compile-time constants, never the header's values.
-// Runs on the feed queue — blocking syscalls are fine here.
+// anything that isn't a well-formed version-2 ring owned by the active console
+// user: wrong size, wrong owner, writable by anyone but its owner, or a header
+// whose sizes differ from this build's. Runs on the feed queue.
 static MacrdpMicRing* feed_map(void) {
     int fd = shm_open(MACRDP_MIC_SHM_NAME, O_RDONLY);
     if (fd < 0) {
@@ -142,6 +163,16 @@ static MacrdpMicRing* feed_map(void) {
     }
     // Log a rejection once, not on every tick while it persists.
     static Boolean sLoggedReject = false;
+    uid_t consoleUid = 0;
+    if (!active_console_uid(&consoleUid) || st.st_uid != consoleUid) {
+        if (!sLoggedReject) {
+            os_log(gLog, "macrdp-mic: ignoring feed owned by uid %u (console uid %u)",
+                   (unsigned)st.st_uid, (unsigned)consoleUid);
+            sLoggedReject = true;
+        }
+        close(fd);
+        return NULL;
+    }
     if ((size_t)st.st_size < sizeof(MacrdpMicRing) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
         if (!sLoggedReject) {
             os_log(gLog, "macrdp-mic: ignoring a feed with size %lld / mode %o",
@@ -174,14 +205,35 @@ static MacrdpMicRing* feed_map(void) {
     return ring;
 }
 
-// The session_id of the segment the name refers to now, or 0.
+// Header-only check of the current segment's session_id (maps only the 40-byte
+// header instead of the full 512 KiB sample buffer every second), or 0.
 static uint64_t feed_current_session_id(void) {
-    MacrdpMicRing* ring = feed_map();
-    if (ring == NULL) {
+    const size_t headerLen = offsetof(MacrdpMicRing, samples);
+    int fd = shm_open(MACRDP_MIC_SHM_NAME, O_RDONLY);
+    if (fd < 0) {
         return 0;
     }
-    uint64_t id = ring->session_id;
-    munmap((void*)ring, sizeof(MacrdpMicRing));
+    struct stat st;
+    uid_t consoleUid = 0;
+    if (fstat(fd, &st) != 0 ||
+        !active_console_uid(&consoleUid) ||
+        st.st_uid != consoleUid ||
+        (size_t)st.st_size < sizeof(MacrdpMicRing) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        close(fd);
+        return 0;
+    }
+    void* p = mmap(NULL, headerLen, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) {
+        return 0;
+    }
+    const MacrdpMicRing* ring = (const MacrdpMicRing*)p;
+    uint32_t magic = atomic_load_explicit((_Atomic uint32_t*)&ring->magic, memory_order_acquire);
+    uint64_t id = (magic == MACRDP_MIC_MAGIC && ring->version == MACRDP_MIC_VERSION)
+        ? ring->session_id
+        : 0;
+    munmap(p, headerLen);
     return id;
 }
 
@@ -199,7 +251,7 @@ static void feed_publish(MacrdpMicRing* next) {
     }
 }
 
-// Once a second on the feed queue, and once more on StartIO.
+// Once a second on the feed queue while active/retiring, and immediately on StartIO.
 static void feed_tick(void) {
     if (gRetired != NULL) {
         // Unmap a retired mapping only once it has been retired for 500 ms — far
@@ -219,6 +271,13 @@ static void feed_tick(void) {
     if (!running) {
         if (cur != NULL) {
             feed_publish(NULL);
+            return; // Keep timer running one more tick to unmap gRetired.
+        }
+        // Fully idle and nothing left to retire: suspend the timer to avoid
+        // waking coreaudiod when no app is recording.
+        if (gRetired == NULL && gFeedTimerResumed) {
+            dispatch_suspend(gFeedTimer);
+            gFeedTimerResumed = false;
         }
         return;
     }
@@ -236,13 +295,24 @@ static void feed_tick(void) {
     }
 }
 
+static void feed_ensure_timer_running(void) {
+    dispatch_async(gFeedQueue, ^{
+        if (!gFeedTimerResumed && gFeedTimer != NULL) {
+            gFeedTimerResumed = true;
+            dispatch_resume(gFeedTimer);
+        }
+        feed_tick();
+    });
+}
+
 static void feed_start_timer(void) {
     gFeedQueue = dispatch_queue_create("com.clintcan.macrdp.mic.feed", DISPATCH_QUEUE_SERIAL);
     gFeedTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gFeedQueue);
-    dispatch_source_set_timer(gFeedTimer, dispatch_time(DISPATCH_TIME_NOW, 0),
+    dispatch_source_set_timer(gFeedTimer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
                               NSEC_PER_SEC, NSEC_PER_SEC / 10);
     dispatch_source_set_event_handler(gFeedTimer, ^{ feed_tick(); });
-    dispatch_resume(gFeedTimer);
+    // Starts suspended; resumed on StartIO and re-suspended once idle.
+    gFeedTimerResumed = false;
 }
 
 // ===========================================================================
@@ -328,6 +398,28 @@ static AudioServerPlugInDriverRef gDriverRef = &gInterfacePtr;
 // coreaudiod calls it with the requested TYPE UUID; we return our single
 // interface if it wants the AudioServerPlugIn type.
 // ---------------------------------------------------------------------------
+static uint32_t refcount_inc(void) {
+    uint32_t cur = atomic_load_explicit(&gRefCount, memory_order_relaxed);
+    while (cur != UINT32_MAX) {
+        if (atomic_compare_exchange_weak_explicit(
+                &gRefCount, &cur, cur + 1, memory_order_relaxed, memory_order_relaxed)) {
+            return cur + 1;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static uint32_t refcount_dec(void) {
+    uint32_t cur = atomic_load_explicit(&gRefCount, memory_order_relaxed);
+    while (cur != 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &gRefCount, &cur, cur - 1, memory_order_relaxed, memory_order_relaxed)) {
+            return cur - 1;
+        }
+    }
+    return 0;
+}
+
 void* MacRDPMic_Create(CFAllocatorRef inAllocator, CFUUIDRef inRequestedTypeUUID);
 void* MacRDPMic_Create(CFAllocatorRef inAllocator, CFUUIDRef inRequestedTypeUUID) {
     (void)inAllocator;
@@ -335,7 +427,7 @@ void* MacRDPMic_Create(CFAllocatorRef inAllocator, CFUUIDRef inRequestedTypeUUID
     if (inRequestedTypeUUID != NULL &&
         CFEqual(inRequestedTypeUUID, kAudioServerPlugInTypeUUID)) {
         os_log(gLog, "macrdp-mic: factory handing out the AudioServerPlugIn interface");
-        gRefCount++;
+        refcount_inc();
         return gDriverRef;
     }
     return NULL;
@@ -350,7 +442,7 @@ static HRESULT MacRDPMic_QueryInterface(void* inDriver, REFIID inUUID, LPVOID* o
     if (requested != NULL &&
         (CFEqual(requested, IUnknownUUID) ||
          CFEqual(requested, kAudioServerPlugInDriverInterfaceUUID))) {
-        gRefCount++;
+        refcount_inc();
         *outInterface = gDriverRef;
         result = S_OK;
     }
@@ -364,10 +456,7 @@ static ULONG MacRDPMic_AddRef(void* inDriver) {
     if (inDriver != gDriverRef) {
         return 0;
     }
-    if (gRefCount != UINT32_MAX) {
-        gRefCount++;
-    }
-    return gRefCount;
+    return refcount_inc();
 }
 
 static ULONG MacRDPMic_Release(void* inDriver) {
@@ -375,10 +464,7 @@ static ULONG MacRDPMic_Release(void* inDriver) {
         return 0;
     }
     // The interface is a static singleton — never actually freed; just track.
-    if (gRefCount != 0) {
-        gRefCount--;
-    }
-    return gRefCount;
+    return refcount_dec();
 }
 
 // ---------------------------------------------------------------------------
@@ -661,12 +747,13 @@ static OSStatus MacRDPMic_GetPropertyData(AudioServerPlugInDriverRef inDriver, A
                     *(AudioObjectID*)outData = kObjectID_Device; need = sizeof(AudioObjectID); break;
                 case kAudioPlugInPropertyTranslateUIDToDevice:
                     // The qualifier is the requested device-UID CFString.
-                    *(AudioObjectID*)outData = kObjectID_Device;
+                    // Default to kAudioObjectUnknown unless it matches our UID.
+                    *(AudioObjectID*)outData = kAudioObjectUnknown;
                     if (inQualifierDataSize == sizeof(CFStringRef) && inQualifierData != NULL) {
                         CFStringRef want = *(const CFStringRef*)inQualifierData;
                         CFStringRef ours = CFSTR(kDeviceUID);
-                        if (want != NULL && CFStringCompare(want, ours, 0) != kCFCompareEqualTo) {
-                            *(AudioObjectID*)outData = kAudioObjectUnknown;
+                        if (want != NULL && CFStringCompare(want, ours, 0) == kCFCompareEqualTo) {
+                            *(AudioObjectID*)outData = kObjectID_Device;
                         }
                     }
                     break;
@@ -792,11 +879,19 @@ static OSStatus MacRDPMic_StartIO(AudioServerPlugInDriverRef inDriver, AudioObje
     }
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientsRunning == 0) {
-        gAnchorHostTime = mach_absolute_time();
-        gClockSeed++;
+        // Compute anchor time BEFORE entering the odd seqlock window so the
+        // RT reader spin window stays a handful of instructions.
+        UInt64 nowAnchor = mach_absolute_time();
+        uint32_t seq = atomic_load_explicit(&gClockSeq, memory_order_relaxed);
+        UInt64 prevSeed = atomic_load_explicit(&gClockSeed, memory_order_relaxed);
+        atomic_store_explicit(&gClockSeq, seq + 1, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&gAnchorHostTime, nowAnchor, memory_order_relaxed);
+        atomic_store_explicit(&gClockSeed, prevSeed + 1, memory_order_relaxed);
+        atomic_store_explicit(&gClockSeq, seq + 2, memory_order_release);
         gDeviceRunning = true;
-        // Look for the feed now rather than at the next tick.
-        dispatch_async(gFeedQueue, ^{ feed_tick(); });
+        // Resume the feed timer and look for the feed immediately.
+        feed_ensure_timer_running();
         os_log(gLog, "macrdp-mic: StartIO (first client) — clock anchored");
     }
     gIOClientsRunning++;
@@ -828,14 +923,34 @@ static OSStatus MacRDPMic_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, 
     if (inDeviceObjectID != kObjectID_Device || outSampleTime == NULL || outHostTime == NULL || outSeed == NULL) {
         return kAudioHardwareIllegalOperationError;
     }
+    // Lock-free seqlock snapshot of (gAnchorHostTime, gClockSeed).
+    UInt64 anchor = 0;
+    UInt64 seed = 0;
+    for (;;) {
+        uint32_t s1 = atomic_load_explicit(&gClockSeq, memory_order_acquire);
+        if ((s1 & 1u) != 0) {
+            sched_yield();
+            continue;
+        }
+        anchor = atomic_load_explicit(&gAnchorHostTime, memory_order_relaxed);
+        seed = atomic_load_explicit(&gClockSeed, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t s2 = atomic_load_explicit(&gClockSeq, memory_order_relaxed);
+        if (s1 == s2) {
+            break;
+        }
+    }
     // The virtual clock is driven purely by the host clock: every kRingFrames
     // frames is a new zero timestamp. coreaudiod interpolates between these.
     UInt64 now = mach_absolute_time();
-    Float64 elapsedFrames = (Float64)(now - gAnchorHostTime) / gHostTicksPerFrame;
+    if (now < anchor) {
+        now = anchor;
+    }
+    Float64 elapsedFrames = (Float64)(now - anchor) / gHostTicksPerFrame;
     UInt64 periods = (UInt64)(elapsedFrames / (Float64)kRingFrames);
     *outSampleTime = (Float64)(periods * kRingFrames);
-    *outHostTime = gAnchorHostTime + (UInt64)((Float64)(periods * kRingFrames) * gHostTicksPerFrame);
-    *outSeed = gClockSeed;
+    *outHostTime = anchor + (UInt64)((Float64)(periods * kRingFrames) * gHostTicksPerFrame);
+    *outSeed = seed;
     return noErr;
 }
 
@@ -881,16 +996,19 @@ static OSStatus MacRDPMic_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
         uint64_t w = atomic_load_explicit(&ring->write_frames, memory_order_acquire);
         uint64_t targetLatency = (kTargetLatencyFrames < cap) ? (uint64_t)kTargetLatencyFrames : cap / 2;
         uint64_t maxLatency = (kMaxLatencyFrames < cap) ? (uint64_t)kMaxLatencyFrames : cap;
+        Boolean discontinuity = false;
         if (ring->session_id != sSession) {
             // A new segment (a new session): start near the freshest audio. Keyed
             // on the session id, not the address — a new mapping can reuse an
             // old one's address.
             sSession = ring->session_id;
             sRead = (w > targetLatency) ? w - targetLatency : 0;
+            discontinuity = true;
         }
         uint64_t r = sRead;
         if (r > w) {
             r = w;   // can't read ahead of the writer
+            discontinuity = true;
         }
         uint64_t avail = w - r;
 
@@ -900,13 +1018,18 @@ static OSStatus MacRDPMic_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
         if (avail > maxLatency) {
             r = w - targetLatency;
             avail = targetLatency;
+            discontinuity = true;
         }
         uint32_t toRead = (avail < (uint64_t)inIOBufferFrameSize) ? (uint32_t)avail : inIOBufferFrameSize;
 
+        // Apply a short linear fade-in across the first 64 frames after any
+        // skip/session jump so latency corrections never produce audible clicks.
+        const uint32_t fadeFrames = (discontinuity && toRead > 0) ? ((toRead < 64u) ? toRead : 64u) : 0u;
         for (uint32_t i = 0; i < toRead; i++) {
             const float* src = &ring->samples[((r + i) & (cap - 1)) * MACRDP_MIC_CHANNELS];
+            float gain = (i < fadeFrames) ? ((float)(i + 1u) / (float)fadeFrames) : 1.0f;
             for (uint32_t c = 0; c < kChannelsPerFrame; c++) {
-                out[i * kChannelsPerFrame + c] = src[c < MACRDP_MIC_CHANNELS ? c : 0];
+                out[i * kChannelsPerFrame + c] = src[c < MACRDP_MIC_CHANNELS ? c : 0] * gain;
             }
         }
         // Underrun: silence the frames the writer hasn't produced yet.

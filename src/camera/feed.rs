@@ -111,11 +111,15 @@ extern "C" fn queue_altered(_stream: u32, _token: *mut c_void, _refcon: *mut c_v
 
 #[allow(clippy::duplicated_attributes)]
 #[link(name = "CoreFoundation", kind = "framework")]
+#[link(name = "CoreVideo", kind = "framework")]
 #[link(name = "CoreMedia", kind = "framework")]
 #[link(name = "CoreMediaIO", kind = "framework")]
 extern "C" {
     fn CFRetain(cf: CfTypeRef) -> CfTypeRef;
     fn CFRelease(cf: CfTypeRef);
+    fn CVPixelBufferGetWidth(pixel_buffer: CvImageBufferRef) -> usize;
+    fn CVPixelBufferGetHeight(pixel_buffer: CvImageBufferRef) -> usize;
+    fn CVPixelBufferGetPixelFormatType(pixel_buffer: CvImageBufferRef) -> u32;
     fn CFStringGetCString(
         the_string: CfTypeRef,
         buffer: *mut c_char,
@@ -177,6 +181,9 @@ pub struct CameraFeed {
     device_id: CmioObjectId,
     sink_stream_id: CmioObjectId,
     queue: CmSimpleQueueRef,
+    /// Cached CMVideoFormatDescription keyed by `(width, height, pixel_format)`
+    /// so steady-state frames avoid allocating a fresh format description at 30 fps.
+    cached_fmt: Option<(usize, usize, u32, CmFormatDescriptionRef)>,
     enqueued: u64,
     dropped_full: u64,
 }
@@ -264,6 +271,7 @@ impl CameraFeed {
                 device_id,
                 sink_stream_id,
                 queue,
+                cached_fmt: None,
                 enqueued: 0,
                 dropped_full: 0,
             })
@@ -286,13 +294,30 @@ impl CameraFeed {
                 return;
             }
 
-            let mut fmt: CmFormatDescriptionRef = ptr::null();
-            if CMVideoFormatDescriptionCreateForImageBuffer(ptr::null(), image_buffer, &mut fmt)
-                != 0
-                || fmt.is_null()
-            {
-                return;
-            }
+            let w = CVPixelBufferGetWidth(image_buffer);
+            let h = CVPixelBufferGetHeight(image_buffer);
+            let pix_fmt = CVPixelBufferGetPixelFormatType(image_buffer);
+            let fmt = match self.cached_fmt {
+                Some((cw, ch, cf, desc)) if cw == w && ch == h && cf == pix_fmt => desc,
+                old => {
+                    if let Some((_, _, _, old_desc)) = old {
+                        CFRelease(old_desc);
+                        self.cached_fmt = None;
+                    }
+                    let mut created: CmFormatDescriptionRef = ptr::null();
+                    if CMVideoFormatDescriptionCreateForImageBuffer(
+                        ptr::null(),
+                        image_buffer,
+                        &mut created,
+                    ) != 0
+                        || created.is_null()
+                    {
+                        return;
+                    }
+                    self.cached_fmt = Some((w, h, pix_fmt, created));
+                    created
+                }
+            };
             let now = CMClockGetTime(CMClockGetHostTimeClock());
             let timing = CmSampleTimingInfo {
                 duration: CM_TIME_INVALID,
@@ -310,7 +335,6 @@ impl CameraFeed {
                 &timing,
                 &mut sample,
             );
-            CFRelease(fmt); // the sample buffer retains it
             if st != 0 || sample.is_null() {
                 return;
             }
@@ -351,6 +375,9 @@ impl Drop for CameraFeed {
         // SAFETY: ids/queue are valid for the feed's lifetime.
         unsafe {
             CMIODeviceStopStream(self.device_id, self.sink_stream_id);
+            if let Some((_, _, _, desc)) = self.cached_fmt.take() {
+                CFRelease(desc);
+            }
             if !self.queue.is_null() {
                 CFRelease(self.queue);
             }
@@ -378,24 +405,27 @@ unsafe fn get_object_array(object_id: CmioObjectId, selector: u32) -> Result<Vec
     if st != 0 {
         return Err(anyhow!("CMIOObjectGetPropertyDataSize OSStatus {st}"));
     }
-    let count = size as usize / std::mem::size_of::<CmioObjectId>();
-    if count == 0 {
+    if size == 0 || !(size as usize).is_multiple_of(std::mem::size_of::<CmioObjectId>()) {
         return Ok(Vec::new());
     }
+    let count = size as usize / std::mem::size_of::<CmioObjectId>();
     let mut ids = vec![0u32; count];
+    let buf_bytes = (count * std::mem::size_of::<CmioObjectId>()) as u32;
     let mut used: u32 = 0;
     let st = CMIOObjectGetPropertyData(
         object_id,
         &address,
         0,
         ptr::null(),
-        size,
+        buf_bytes,
         &mut used,
         ids.as_mut_ptr() as *mut c_void,
     );
     if st != 0 {
         return Err(anyhow!("CMIOObjectGetPropertyData OSStatus {st}"));
     }
+    let actual = (used as usize / std::mem::size_of::<CmioObjectId>()).min(ids.len());
+    ids.truncate(actual);
     Ok(ids)
 }
 
@@ -412,6 +442,9 @@ unsafe fn stream_direction(stream_id: CmioObjectId) -> Option<u32> {
     if CMIOObjectGetPropertyDataSize(stream_id, &address, 0, ptr::null(), &mut size) != 0 {
         return None;
     }
+    if size as usize != std::mem::size_of::<u32>() {
+        return None;
+    }
     let mut dir: u32 = 0;
     let mut used: u32 = 0;
     if CMIOObjectGetPropertyData(
@@ -419,10 +452,11 @@ unsafe fn stream_direction(stream_id: CmioObjectId) -> Option<u32> {
         &address,
         0,
         ptr::null(),
-        size,
+        std::mem::size_of::<u32>() as u32,
         &mut used,
         &mut dir as *mut u32 as *mut c_void,
     ) != 0
+        || used as usize != std::mem::size_of::<u32>()
     {
         return None;
     }
@@ -443,6 +477,9 @@ unsafe fn cf_string_property(object_id: CmioObjectId, selector: u32) -> Option<S
     if CMIOObjectGetPropertyDataSize(device_id, &address, 0, ptr::null(), &mut size) != 0 {
         return None;
     }
+    if size as usize != std::mem::size_of::<CfTypeRef>() {
+        return None;
+    }
     // The property is a single CFStringRef.
     let mut cfstr: CfTypeRef = ptr::null();
     let mut used: u32 = 0;
@@ -451,10 +488,11 @@ unsafe fn cf_string_property(object_id: CmioObjectId, selector: u32) -> Option<S
         &address,
         0,
         ptr::null(),
-        size,
+        std::mem::size_of::<CfTypeRef>() as u32,
         &mut used,
         &mut cfstr as *mut CfTypeRef as *mut c_void,
     ) != 0
+        || used as usize != std::mem::size_of::<CfTypeRef>()
         || cfstr.is_null()
     {
         return None;

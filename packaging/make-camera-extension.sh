@@ -79,18 +79,34 @@ mkdir -p "$EXT/Contents/MacOS"
 # strictly newer → OSSystemExtensionRequest replaces the installed extension.
 # Overridable via CAMERA_EXT_BUILD for reproducible/release builds.
 BUILD="${CAMERA_EXT_BUILD:-$(date +%s)}"
-sed -e "s/__VERSION__/$VERSION/g" \
-    -e "s/__BUILD__/$BUILD/g" \
-    -e "s#__CAMERA_ID__#$CAMERA_ID#g" \
-    -e "s#__MACH_SVC__#$MACH_SVC#g" \
-    "$PKG_DIR/camera-Info.plist" > "$EXT/Contents/Info.plist"
+python3 - "$PKG_DIR/camera-Info.plist" "$EXT/Contents/Info.plist" \
+    "$VERSION" "$BUILD" "$CAMERA_ID" "$MACH_SVC" <<'PYPLIST'
+import plistlib, sys
+src, dst, version, build, camera_id, mach_svc = sys.argv[1:7]
+with open(src, 'rb') as f:
+    pl = plistlib.load(f)
+pl['CFBundleShortVersionString'] = version
+pl['CFBundleVersion'] = build
+pl['CFBundleIdentifier'] = camera_id
+pl['CMIOExtension']['CMIOExtensionMachServiceName'] = mach_svc
+with open(dst, 'wb') as f:
+    plistlib.dump(pl, f)
+PYPLIST
 echo "    CFBundleVersion (build) = $BUILD"
 cp "$BIN" "$EXT/Contents/MacOS/macrdpcamera"
 chmod +x "$EXT/Contents/MacOS/macrdpcamera"
 
-# Substitute the App Group into the entitlements (temp copy).
+# Substitute the App Group into the entitlements (temp copy) via plistlib.
 ENT="$OUT_DIR/camera-extension.entitlements"
-sed -e "s#__APP_GROUP__#$APP_GROUP#g" "$PKG_DIR/camera-extension.entitlements" > "$ENT"
+python3 - "$PKG_DIR/camera-extension.entitlements" "$ENT" "$APP_GROUP" <<'PYPLIST'
+import plistlib, sys
+src, dst, app_group = sys.argv[1:4]
+with open(src, 'rb') as f:
+    pl = plistlib.load(f)
+pl['com.apple.security.application-groups'] = [app_group]
+with open(dst, 'wb') as f:
+    plistlib.dump(pl, f)
+PYPLIST
 
 # Embed the extension's provisioning profile (Developer-ID system extensions
 # require a profile even outside the App Store).

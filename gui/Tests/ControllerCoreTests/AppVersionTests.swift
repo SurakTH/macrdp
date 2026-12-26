@@ -144,6 +144,34 @@ final class AppVersionTests: XCTestCase {
         XCTAssertEqual(fallback.releaseURL, LatestReleaseInfo.defaultReleasePageURL)
     }
 
+    func testVersionComparisonNormalizesVPrefix() {
+        let ctrl = AppVersionInfo(shortVersion: "v0.10.9.5", displayVersion: "v0.10.9.5", gitCommit: "abc1234")
+        let srv = AppVersionInfo(shortVersion: "0.10.9.5", displayVersion: "0.10.9.5", gitCommit: "abc1234")
+        let cmp = VersionComparison(controller: ctrl, server: srv)
+        XCTAssertFalse(cmp.isMismatch)
+        XCTAssertNil(cmp.mismatchWarning)
+    }
+
+    func testParseGitHubReleaseJSONRejectsTraversalUserinfoAndPort() throws {
+        let cases = [
+            "https://github.com/SurakTH/macrdp/releases/../../other/repo",
+            "https://user@github.com/SurakTH/macrdp/releases/tag/v0.10.9.6",
+            "https://github.com:8443/SurakTH/macrdp/releases/tag/v0.10.9.6",
+        ]
+        for badURL in cases {
+            let json = """
+            {
+              "tag_name": "v0.10.9.6",
+              "html_url": "\(badURL)",
+              "draft": false,
+              "prerelease": false
+            }
+            """.data(using: .utf8)!
+            let parsed = try XCTUnwrap(LatestReleaseInfo.parseGitHubReleaseJSON(json))
+            XCTAssertEqual(parsed.releaseURL, LatestReleaseInfo.defaultReleasePageURL, "Expected fallback for \(badURL)")
+        }
+    }
+
     func testEvaluateReleaseUpdateStatus() {
         let latest = LatestReleaseInfo(
             tagName: "v0.10.9.6",

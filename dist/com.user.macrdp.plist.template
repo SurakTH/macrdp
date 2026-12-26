@@ -25,8 +25,8 @@
     <key>KeepAlive</key>
     <true/>
 
-    <!-- launchd starts the agent without a terminal; --keychain pulls
-         the password from `security find-generic-password -s macrdp`. -->
+    <!-- launchd starts the agent without a terminal; --keychain reads
+         the password from Keychain service "s-macrdp". -->
 
     <key>StandardOutPath</key>
     <string>HOME_PATH/Library/Logs/macrdp.out.log</string>

@@ -333,21 +333,37 @@ impl H264Decoder {
     pub fn decode(&mut self, annexb: &[u8]) {
         // Collect the slice NALs (as AVCC) and update SPS/PPS from this AU.
         let mut avcc: Vec<u8> = Vec::with_capacity(annexb.len() + 8);
+        let mut params_changed = false;
         for nal in AnnexBNals::new(annexb) {
             if nal.is_empty() {
                 continue;
             }
             let nal_type = nal[0] & 0x1f;
             match nal_type {
-                7 => self.sps = Some(nal.to_vec()), // SPS
-                8 => self.pps = Some(nal.to_vec()), // PPS
-                9 => {}                             // AUD — skip
+                7 => {
+                    if self.sps.as_deref() != Some(nal) {
+                        self.sps = Some(nal.to_vec());
+                        params_changed = true;
+                    }
+                }
+                8 => {
+                    if self.pps.as_deref() != Some(nal) {
+                        self.pps = Some(nal.to_vec());
+                        params_changed = true;
+                    }
+                }
+                9 => {} // AUD — skip
                 _ => {
                     // Slice NAL → AVCC: 4-byte big-endian length + NAL.
                     avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                     avcc.extend_from_slice(nal);
                 }
             }
+        }
+
+        if params_changed && !self.session.is_null() {
+            self.teardown_session();
+            self.warned = false;
         }
 
         if self.session.is_null() {
@@ -367,6 +383,20 @@ impl H264Decoder {
             return;
         }
         self.decode_avcc(&avcc);
+    }
+
+    fn teardown_session(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                VTDecompressionSessionInvalidate(self.session);
+                CFRelease(self.session);
+                self.session = ptr::null();
+            }
+            if !self.format_desc.is_null() {
+                CFRelease(self.format_desc);
+                self.format_desc = ptr::null();
+            }
+        }
     }
 
     fn build_session(&mut self) -> Result<()> {
@@ -466,8 +496,8 @@ impl H264Decoder {
             return;
         }
         let mut info_flags: u32 = 0;
-        unsafe {
-            VTDecompressionSessionDecodeFrame(
+        let decode_status = unsafe {
+            let st = VTDecompressionSessionDecodeFrame(
                 self.session,
                 sample,
                 0,
@@ -476,6 +506,15 @@ impl H264Decoder {
             );
             CFRelease(sample);
             CFRelease(block);
+            st
+        };
+        // kVTInvalidSessionErr (-12903): sleep/wake or GPU reset invalidated
+        // the session. Tear it down so the next AU with SPS/PPS rebuilds it.
+        const K_VT_INVALID_SESSION_ERR: i32 = -12903;
+        if decode_status == K_VT_INVALID_SESSION_ERR {
+            tracing::warn!("camera: VTDecompressionSession invalidated (-12903); rebuilding");
+            self.teardown_session();
+            self.warned = false;
         }
     }
 }

@@ -70,8 +70,11 @@ struct ExcludeAppsView: View {
 
 struct RedirectionTab: View {
     @ObservedObject var model: SettingsModel
-    /// Bumped after an install/remove so the driver status is re-read.
-    @State private var micRefresh = 0
+    @State private var cameraBundled = false
+    @State private var micStatus: AppController.MicDriverStatus = .notInstalled
+    @State private var installerAvailable = false
+    @State private var installerBusy = false
+
     var body: some View {
         Form {
             Text("The connecting client must also opt in to each redirection.")
@@ -88,12 +91,17 @@ struct RedirectionTab: View {
             }
             Section("Smart card") {
                 Toggle("Smart-card redirection", isOn: model.boolBinding("ENABLE_SMARTCARD_REDIRECTION"))
-                Button("Install smart-card handler…") { model.controller.installSmartcardHandler() }
+                Button("Install smart-card handler…") {
+                    installerBusy = true
+                    model.controller.installSmartcardHandler {
+                        installerBusy = false
+                    }
+                }
+                .disabled(installerBusy)
                 Text("The handler must be installed once (needs admin + a USB trigger device).")
                     .font(.caption).foregroundColor(.secondary)
             }
             Section("Camera") {
-                let cameraBundled = CameraExtensionManager.shared.isBundled
                 Toggle("Camera redirection", isOn: model.boolBinding("ENABLE_CAMERA_REDIRECTION"))
                     .disabled(!cameraBundled && !model.bool("ENABLE_CAMERA_REDIRECTION"))
                 Button("Enable macrdp Camera…") { model.controller.enableCameraRedirection() }
@@ -104,30 +112,31 @@ struct RedirectionTab: View {
                     .font(.caption).foregroundColor(.secondary)
             }
             Section("Microphone") {
-                let status: AppController.MicDriverStatus = {
-                    _ = micRefresh
-                    return model.controller.micDriverStatus()
-                }()
-                let installerAvailable = model.controller.hasBundledMicInstaller
                 Toggle("Microphone redirection", isOn: model.boolBinding("ENABLE_MICROPHONE_REDIRECTION"))
-                    .disabled(status == .notInstalled && !model.bool("ENABLE_MICROPHONE_REDIRECTION"))
+                    .disabled(micStatus == .notInstalled && !model.bool("ENABLE_MICROPHONE_REDIRECTION"))
                 HStack {
-                    Button(status == .updateAvailable ? "Update macrdp Microphone…"
+                    Button(micStatus == .updateAvailable ? "Update macrdp Microphone…"
                                : "Install macrdp Microphone…") {
-                        model.controller.installMicDriver()
-                        micRefresh += 1
-                    }
-                    .disabled(status == .installed || !installerAvailable)
-                    if status != .notInstalled {
-                        Button("Remove…") {
-                            model.controller.removeMicDriver()
-                            micRefresh += 1
+                        installerBusy = true
+                        model.controller.installMicDriver {
+                            installerBusy = false
+                            refreshDriverStatus()
                         }
-                        .disabled(!installerAvailable)
+                    }
+                    .disabled(installerBusy || micStatus == .installed || !installerAvailable)
+                    if micStatus != .notInstalled {
+                        Button("Remove…") {
+                            installerBusy = true
+                            model.controller.removeMicDriver {
+                                installerBusy = false
+                                refreshDriverStatus()
+                            }
+                        }
+                        .disabled(installerBusy || !installerAvailable)
                     }
                 }
-                Text(status == .notInstalled ? "Driver: not installed"
-                        : status == .updateAvailable ? "Driver: installed — this macrdp bundles a newer one"
+                Text(micStatus == .notInstalled ? "Driver: not installed"
+                        : micStatus == .updateAvailable ? "Driver: installed — this macrdp bundles a newer one"
                         : "Driver: installed")
                     .font(.caption)
                 if !installerAvailable {
@@ -142,6 +151,21 @@ struct RedirectionTab: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear(perform: refreshDriverStatus)
+    }
+
+    private func refreshDriverStatus() {
+        let controller = model.controller
+        DispatchQueue.global(qos: .utility).async {
+            let cam = CameraExtensionManager.shared.isBundled
+            let mic = controller.micDriverStatus()
+            let hasInstaller = controller.hasBundledMicInstaller
+            DispatchQueue.main.async {
+                cameraBundled = cam
+                micStatus = mic
+                installerAvailable = hasInstaller
+            }
+        }
     }
 }
 
@@ -166,10 +190,9 @@ struct AdvancedTab: View {
             }
             Section("Diagnostics") {
                 Toggle("Live statistics endpoint", isOn: model.boolBinding("STATS_ENDPOINT"))
-                TextField("Statistics port", text: model.stringBinding("STATS_PORT"), prompt: Text("40245"))
-                    .disabled(!model.bool("STATS_ENDPOINT"))
-                Text("Lets the Status tab show live video bitrate, link RTT and frame-rate. "
-                    + "Loopback-only (127.0.0.1), read-only, no disk writes. Takes effect after Apply.")
+                Text("Lets the Status and Performance tabs read live video bitrate, link RTT and frame-rate "
+                    + "over a private owner-only Unix socket (stats.sock), read-only with no disk writes. "
+                    + "Takes effect after Apply.")
                     .font(.caption).foregroundColor(.secondary)
             }
             Section("Extra flags") {
@@ -190,13 +213,14 @@ struct PermissionsTab: View {
     @ObservedObject var model: SettingsModel
     @State private var screen: Bool?
     @State private var accessibility: Bool?
+    @State private var serverApp: URL?
 
     var body: some View {
         Form {
             Text("macrdp needs these grants (owned by the server binary, not this controller). "
                 + "Status reflects the server’s last permission check.")
                 .font(.caption).foregroundColor(.secondary)
-            if let server = model.controller.locateServerApp() {
+            if let server = serverApp {
                 Section("Server to authorize") {
                     Text(server.path).textSelection(.enabled)
                         .font(.caption).foregroundColor(.secondary)
@@ -222,9 +246,16 @@ struct PermissionsTab: View {
     }
 
     private func refresh() {
-        let ps = model.controller.permissionStatus()
-        screen = ps.screen
-        accessibility = ps.accessibility
+        let controller = model.controller
+        DispatchQueue.global(qos: .utility).async {
+            let ps = controller.permissionStatus()
+            let app = controller.locateServerApp()
+            DispatchQueue.main.async {
+                screen = ps.screen
+                accessibility = ps.accessibility
+                serverApp = app
+            }
+        }
     }
 
     @ViewBuilder private func permRow(granted: Bool?, open: @escaping () -> Void) -> some View {

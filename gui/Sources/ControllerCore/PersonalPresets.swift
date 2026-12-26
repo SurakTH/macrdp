@@ -31,8 +31,12 @@ public struct PersonalPresetStore {
 
     public func load() throws -> [PersonalPreset] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let data = try Data(contentsOf: url)
-        guard data.count <= 1_048_576 else { throw failure("Preset file is too large.") }
+        let data = try ConfigurationFile.readBoundedData(
+            from: url,
+            maxBytes: 1_048_576,
+            domain: "macrdp.presets",
+            tooLargeMessage: "Preset file is too large."
+        )
         let document = try JSONDecoder().decode(Document.self, from: data)
         guard document.version == 1 else { throw failure("Unsupported preset file version.") }
         let presets = document.presets.map { PersonalPreset(id: $0.id, name: $0.name, settings: $0.settings) }
@@ -46,10 +50,7 @@ public struct PersonalPresetStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(Document(presets: presets))
         guard data.count <= 1_048_576 else { throw failure("Preset file is too large.") }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try data.write(to: url, options: [.atomic])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try ConfigurationFile.writePrivateAtomically(data, to: url)
     }
 
     private func validate(_ presets: [PersonalPreset]) throws {

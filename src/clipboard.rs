@@ -643,6 +643,23 @@ const ADVERTISE_RETRY_DELAYS: [Duration; 3] = [
 /// after the wait). A newer wave supersedes this one, and a pasteboard that
 /// now holds our own write of the client's data, or nothing advertisable,
 /// ends it.
+async fn advertise_attempt(
+    sender: &Sender,
+    paths: &Paths,
+    rich: bool,
+    own: &OwnWrites,
+) -> Advertised {
+    let current = pb::change_count();
+    if own.is_own(current) {
+        debug!(
+            current,
+            "not advertising: the pasteboard holds our own write"
+        );
+        return Advertised::NothingToSend;
+    }
+    advertise_pasteboard_async(sender, paths, rich).await
+}
+
 async fn advertise_wave(
     sender: &Sender,
     paths: &Paths,
@@ -659,18 +676,7 @@ async fn advertise_wave(
     // Mac copy (the poller's next tick announces it) or our own write of the
     // client's data, which must not be advertised back.
     let start_cc = pb::change_count();
-    let attempt = || {
-        let current = pb::change_count();
-        if own.is_own(current) {
-            debug!(
-                current,
-                "not advertising: the pasteboard holds our own write"
-            );
-            return Advertised::NothingToSend;
-        }
-        advertise_pasteboard(sender, paths, rich)
-    };
-    match attempt() {
+    match advertise_attempt(sender, paths, rich, own).await {
         Advertised::SenderGone => return false,
         Advertised::NothingToSend => return true,
         Advertised::Sent => {}
@@ -695,7 +701,7 @@ async fn advertise_wave(
             // Another wave (the connect-time one, or the poller's) took over.
             break;
         }
-        match attempt() {
+        match advertise_attempt(sender, paths, rich, own).await {
             Advertised::SenderGone => return false,
             Advertised::NothingToSend => break,
             Advertised::Sent => {}
@@ -703,6 +709,11 @@ async fn advertise_wave(
     }
     true
 }
+
+/// Cap concurrent blocking file-contents reads spawned per backend so a burst
+/// of 4 MiB RANGE requests cannot saturate the blocking thread pool or RAM.
+const MAX_CONCURRENT_FILE_CONTENTS: usize = 16;
+const MAX_QUEUED_FILE_CONTENTS: usize = 64;
 
 impl CliprdrBackendFactory for MacCliprdr {
     fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
@@ -730,8 +741,13 @@ impl CliprdrBackendFactory for MacCliprdr {
             #[cfg(target_os = "macos")]
             lazy_paste: self.lazy_paste,
             initial_advertise_pending: true,
+            initial_advertise_task: None,
             connect_fetch_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             initial_remote_copy_pending: true,
+            fetch_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            format_req_tx: None,
+            file_contents_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_CONTENTS)),
+            file_contents_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 }
@@ -801,6 +817,9 @@ struct MacCliprdrBackend {
     // silently drop Mac->client sync for that case; caught in review on
     // #173).
     initial_advertise_pending: bool,
+    // Handle to `on_ready`'s deferred connect-time advertise task so `Drop`
+    // can abort it if the session disconnects before it fires.
+    initial_advertise_task: Option<tokio::task::JoinHandle<()>>,
     // Set when the client's connect-time clipboard is being fetched (the
     // connect-time list wasn't skipped and had something we take). The
     // deferred connect-time advertise checks it and stands down: the client's
@@ -816,6 +835,15 @@ struct MacCliprdrBackend {
     // client list arrives (MS-RDPECLIP 1.3.2.1), so a live copy can't be
     // mistaken for it.
     initial_remote_copy_pending: bool,
+    // Monotonic remote-copy generation; prevents an offloaded `dib_to_png`
+    // task from publishing stale pixels after a newer copy or disconnect.
+    fetch_gen: Arc<std::sync::atomic::AtomicU64>,
+    // FIFO queue for offloaded `on_format_data_request` work (preserves reply
+    // order while keeping heavy PNG/TIFF→DIB transcoding off Tokio workers).
+    format_req_tx: Option<mpsc::Sender<FormatDataWork>>,
+    // Concurrency cap + inflight counter for offloaded `on_file_contents_request`.
+    file_contents_sem: Arc<tokio::sync::Semaphore>,
+    file_contents_inflight: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Drop runs when the RDP connection ends and ironrdp_server releases
@@ -839,6 +867,13 @@ struct MacCliprdrBackend {
 /// and we don't want to stall the disconnect path.
 impl Drop for MacCliprdrBackend {
     fn drop(&mut self) {
+        if let Some(task) = self.initial_advertise_task.take() {
+            task.abort();
+        }
+        self.fetch_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Dropping the sender cleanly terminates the FIFO format-data worker.
+        self.format_req_tx.take();
         // Re-park the pasteboard poller if this was the last connected
         // clipboard channel (balances build_cliprdr_backend's increment).
         self.active_backends
@@ -925,83 +960,161 @@ impl MacCliprdrBackend {
     /// MacCliprdr::remote_write_cc for why that distinction is load-bearing.
     fn publish_fetched(&mut self) {
         let got = std::mem::take(&mut self.fetch.got);
-        if got.is_empty() {
-            return;
-        }
-        debug!(
-            text = got.text.as_ref().map(String::len),
-            html = got.html.as_ref().map(String::len),
-            rtf = got.rtf.as_ref().map(Vec::len),
-            image = got.png.as_ref().map(Vec::len),
-            "writing remote clipboard to NSPasteboard"
-        );
         #[cfg(target_os = "macos")]
-        let mark = &*self.remote_write_cc;
+        publish_collected(got, &self.remote_write_cc);
         #[cfg(not(target_os = "macos"))]
-        let mark = &std::sync::atomic::AtomicI64::new(-1);
-        pb::write_items(
-            got.text.as_deref(),
-            got.html.as_deref(),
-            got.rtf.as_deref(),
-            got.png.as_deref(),
-            mark,
-        );
+        publish_collected(got, &std::sync::atomic::AtomicI64::new(-1));
     }
+}
 
-    /// Serve a single FileContentsRequest against the path snapshot built
-    /// during the most recent file-copy advertise. Returns `None` on any
-    /// failure so the caller can synthesize a CB_RESPONSE_FAIL.
-    fn serve_file_contents(
-        &self,
-        request: FileContentsRequest,
-    ) -> Option<FileContentsResponse<'static>> {
-        let idx = usize::try_from(request.index).ok()?;
-        let path = {
-            let guard = self.file_paths.lock().unwrap();
-            guard.get(idx).cloned()?
-        };
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| warn!(?path, "metadata failed: {e}"))
+fn publish_collected(got: Collected, mark: &std::sync::atomic::AtomicI64) {
+    if got.is_empty() {
+        return;
+    }
+    debug!(
+        text = got.text.as_ref().map(String::len),
+        html = got.html.as_ref().map(String::len),
+        rtf = got.rtf.as_ref().map(Vec::len),
+        image = got.png.as_ref().map(Vec::len),
+        "writing remote clipboard to NSPasteboard"
+    );
+    pb::write_items(
+        got.text.as_deref(),
+        got.html.as_deref(),
+        got.rtf.as_deref(),
+        got.png.as_deref(),
+        mark,
+    );
+}
+
+/// Serve a single FileContentsRequest against the path snapshot built
+/// during the most recent file-copy advertise. Returns `None` on any
+/// failure so the caller can synthesize a CB_RESPONSE_FAIL.
+fn serve_file_contents_from(
+    file_paths: &Paths,
+    request: FileContentsRequest,
+) -> Option<FileContentsResponse<'static>> {
+    let idx = usize::try_from(request.index).ok()?;
+    let path = {
+        let guard = file_paths.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(idx).cloned()?
+    };
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| warn!(?path, "metadata failed: {e}"))
+        .ok()?;
+    if meta.file_type().is_symlink() {
+        debug!(?path, "file contents requested on a symlink; refusing");
+        return None;
+    }
+    // Directories appear in FILEGROUPDESCRIPTORW so the client can render
+    // them in the paste UI, but they aren't byte-readable.
+    if meta.is_dir() {
+        debug!(?path, "file contents requested on a directory; refusing");
+        return None;
+    }
+    if request.flags.contains(FileContentsFlags::SIZE) {
+        debug!(
+            stream = request.stream_id,
+            ?path,
+            size = meta.len(),
+            "SIZE response"
+        );
+        return Some(FileContentsResponse::new_size_response(
+            request.stream_id,
+            meta.len(),
+        ));
+    }
+    if request.flags.contains(FileContentsFlags::RANGE) {
+        let bytes = read_file_range(&path, request.position, request.requested_size)
+            .map_err(|e| warn!(?path, "read failed: {e}"))
             .ok()?;
-        // Directories appear in FILEGROUPDESCRIPTORW so the client can render
-        // them in the paste UI, but they aren't byte-readable. Phase 3 (if
-        // we ever do recursive directory copy) would generate per-entry
-        // descriptors with relative_path set instead.
-        if meta.is_dir() {
-            debug!(?path, "file contents requested on a directory; refusing");
-            return None;
+        debug!(
+            stream = request.stream_id,
+            ?path,
+            position = request.position,
+            returned = bytes.len(),
+            "RANGE response",
+        );
+        return Some(FileContentsResponse::new_data_response(
+            request.stream_id,
+            bytes,
+        ));
+    }
+    // Upstream's decode rejects flag combinations other than exactly-
+    // one-of {SIZE, RANGE}, so this is unreachable in practice.
+    None
+}
+
+enum FormatDataWork {
+    Ready(OwnedFormatDataResponse),
+    EncodeDib(Vec<u8>),
+}
+
+fn prepare_format_data_request(request: FormatDataRequest) -> FormatDataWork {
+    if pb::is_remote_clipboard() {
+        // Reading the data would make macOS fetch it from the other
+        // Apple device over Bluetooth/AWDL (with the "Pasting from …"
+        // progress dialog on the Mac's screen) just to relay it to the
+        // RDP client. See the Universal Clipboard quirk note.
+        info!(
+            format = ?request.format,
+            "refusing format data request: the Mac pasteboard holds a Universal \
+             Clipboard promise from another Apple device, not local data"
+        );
+        return FormatDataWork::Ready(OwnedFormatDataResponse::new_error());
+    }
+    match request.format {
+        ClipboardFormatId::CF_UNICODETEXT => match pb::read_string() {
+            Some(s) => {
+                let mut units: Vec<u16> = s.encode_utf16().collect();
+                units.push(0);
+                let mut bytes = Vec::with_capacity(units.len() * 2);
+                for u in units {
+                    bytes.extend_from_slice(&u.to_le_bytes());
+                }
+                FormatDataWork::Ready(OwnedFormatDataResponse::new_data(bytes))
+            }
+            None => FormatDataWork::Ready(OwnedFormatDataResponse::new_error()),
+        },
+        ClipboardFormatId::CF_DIB => match pb::read_image_bytes() {
+            Some((_enc, bytes)) => FormatDataWork::EncodeDib(bytes),
+            None => FormatDataWork::Ready(OwnedFormatDataResponse::new_error()),
+        },
+        f if f.value() == HTML_FORMAT_ID => match pb::read_html() {
+            Some(html) => FormatDataWork::Ready(OwnedFormatDataResponse::new_data(
+                crate::clipboard_rich::encode_cf_html(&html),
+            )),
+            None => FormatDataWork::Ready(OwnedFormatDataResponse::new_error()),
+        },
+        f if f.value() == RTF_FORMAT_ID => match pb::read_rtf() {
+            Some(rtf) => FormatDataWork::Ready(OwnedFormatDataResponse::new_data(
+                crate::clipboard_rich::encode_rtf(&rtf),
+            )),
+            None => FormatDataWork::Ready(OwnedFormatDataResponse::new_error()),
+        },
+        other => {
+            debug!(?other, "unsupported format requested by remote");
+            FormatDataWork::Ready(OwnedFormatDataResponse::new_error())
         }
-        if request.flags.contains(FileContentsFlags::SIZE) {
-            debug!(
-                stream = request.stream_id,
-                ?path,
-                size = meta.len(),
-                "SIZE response"
-            );
-            return Some(FileContentsResponse::new_size_response(
-                request.stream_id,
-                meta.len(),
-            ));
-        }
-        if request.flags.contains(FileContentsFlags::RANGE) {
-            let bytes = read_file_range(&path, request.position, request.requested_size)
-                .map_err(|e| warn!(?path, "read failed: {e}"))
-                .ok()?;
-            debug!(
-                stream = request.stream_id,
-                ?path,
-                position = request.position,
-                returned = bytes.len(),
-                "RANGE response",
-            );
-            return Some(FileContentsResponse::new_data_response(
-                request.stream_id,
-                bytes,
-            ));
-        }
-        // Upstream's decode rejects flag combinations other than exactly-
-        // one-of {SIZE, RANGE}, so this is unreachable in practice.
-        None
+    }
+}
+
+fn finish_format_data_work(work: FormatDataWork) -> OwnedFormatDataResponse {
+    match work {
+        FormatDataWork::Ready(resp) => resp,
+        FormatDataWork::EncodeDib(bytes) => match png_or_tiff_to_dib(&bytes) {
+            Ok(dib) => OwnedFormatDataResponse::new_data(dib),
+            Err(e) => {
+                warn!("DIB encode failed: {e}");
+                OwnedFormatDataResponse::new_error()
+            }
+        },
+    }
+}
+
+fn push_event(sender: &Sender, msg: ClipboardMessage) {
+    if let Some(s) = sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = s.send(ServerEvent::Clipboard(msg));
     }
 }
 
@@ -1036,50 +1149,44 @@ fn skip_connect_time_fetch(mac: &pb::Snapshot, session_end_cc: i64) -> bool {
 /// server populates its `local_file_list` and accepts subsequent
 /// FileContentsRequests instead of short-circuiting them with
 /// CB_RESPONSE_FAIL.
-fn advertise_pasteboard(sender: &Sender, paths: &Paths, rich: bool) -> Advertised {
-    if pb::is_remote_clipboard() {
-        // A Universal Clipboard promise from another Apple device (the
-        // client Mac itself, when its copy comes back that way, or an
-        // iPhone). Don't advertise it: the client's eventual data request
-        // would force a Bluetooth/AWDL transfer on the server side. See the
-        // quirk note.
-        debug!("not advertising pasteboard: Universal Clipboard promise from another device");
-        return Advertised::NothingToSend;
+fn advertise_file_entries(
+    sender: &Sender,
+    paths: &Paths,
+    entries: Vec<pb::FileEntry>,
+) -> Option<Advertised> {
+    if entries.is_empty() {
+        return None;
     }
-    if pb::has_files() {
-        let entries = pb::read_files();
-        if !entries.is_empty() {
-            let mut snapshot = Vec::with_capacity(entries.len());
-            let mut files = Vec::with_capacity(entries.len());
-            for e in entries {
-                let mut fd = FileDescriptor::new(e.name);
-                if let Some(rp) = e.relative_path {
-                    fd = fd.with_relative_path(rp);
-                }
-                if e.is_dir {
-                    fd = fd.with_attributes(ClipboardFileAttributes::DIRECTORY);
-                } else {
-                    fd = fd.with_attributes(ClipboardFileAttributes::NORMAL);
-                    if let Some(sz) = e.size {
-                        fd = fd.with_file_size(sz);
-                    }
-                }
-                files.push(fd);
-                snapshot.push(e.path);
-            }
-            *paths.lock().unwrap() = snapshot;
-            debug!(
-                file_count = files.len(),
-                "advertising file copy to client (recursive)"
-            );
-            return send(
-                sender,
-                ServerEvent::Clipboard(ClipboardMessage::SendInitiateFileCopy(files)),
-            );
+    let mut snapshot = Vec::with_capacity(entries.len());
+    let mut files = Vec::with_capacity(entries.len());
+    for e in entries {
+        let mut fd = FileDescriptor::new(e.name);
+        if let Some(rp) = e.relative_path {
+            fd = fd.with_relative_path(rp);
         }
-        // Files claimed but read empty (race) — fall through to format list.
+        if e.is_dir {
+            fd = fd.with_attributes(ClipboardFileAttributes::DIRECTORY);
+        } else {
+            fd = fd.with_attributes(ClipboardFileAttributes::NORMAL);
+            if let Some(sz) = e.size {
+                fd = fd.with_file_size(sz);
+            }
+        }
+        files.push(fd);
+        snapshot.push(e.path);
     }
+    *paths.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    debug!(
+        file_count = files.len(),
+        "advertising file copy to client (recursive)"
+    );
+    Some(send(
+        sender,
+        ServerEvent::Clipboard(ClipboardMessage::SendInitiateFileCopy(files)),
+    ))
+}
 
+fn advertise_non_file_formats(sender: &Sender, paths: &Paths, rich: bool) -> Advertised {
     let mut formats = Vec::new();
     // Rich formats go first — the list order is our stated preference. They
     // are registered formats, advertised by NAME; see HTML_FORMAT_ID.
@@ -1110,11 +1217,45 @@ fn advertise_pasteboard(sender: &Sender, paths: &Paths, rich: bool) -> Advertise
     }
     // Clear any stale file-paths snapshot so a leftover index can't be
     // exploited by a slow follow-up FileContentsRequest.
-    paths.lock().unwrap().clear();
+    paths.lock().unwrap_or_else(|e| e.into_inner()).clear();
     send(
         sender,
         ServerEvent::Clipboard(ClipboardMessage::SendInitiateCopy(formats)),
     )
+}
+
+fn advertise_pasteboard(sender: &Sender, paths: &Paths, rich: bool) -> Advertised {
+    if pb::is_remote_clipboard() {
+        debug!("not advertising pasteboard: Universal Clipboard promise from another device");
+        return Advertised::NothingToSend;
+    }
+    if pb::has_files() {
+        let entries = pb::read_files();
+        if let Some(res) = advertise_file_entries(sender, paths, entries) {
+            return res;
+        }
+    }
+    advertise_non_file_formats(sender, paths, rich)
+}
+
+/// Async counterpart of [`advertise_pasteboard`]: snapshots pasteboard metadata
+/// on the caller thread, then offloads any recursive directory walk onto
+/// `tokio::task::spawn_blocking` so large Finder selections never stall Tokio.
+async fn advertise_pasteboard_async(sender: &Sender, paths: &Paths, rich: bool) -> Advertised {
+    if pb::is_remote_clipboard() {
+        debug!("not advertising pasteboard: Universal Clipboard promise from another device");
+        return Advertised::NothingToSend;
+    }
+    if pb::has_files() {
+        let top_paths = pb::read_file_urls();
+        let entries = tokio::task::spawn_blocking(move || pb::expand_file_paths(top_paths))
+            .await
+            .unwrap_or_default();
+        if let Some(res) = advertise_file_entries(sender, paths, entries) {
+            return res;
+        }
+    }
+    advertise_non_file_formats(sender, paths, rich)
 }
 
 fn send(sender: &Sender, event: ServerEvent) -> Advertised {
@@ -1135,7 +1276,22 @@ fn read_file_range(
     requested_size: u32,
 ) -> std::io::Result<Vec<u8>> {
     let cap = requested_size.min(MAX_FILE_RANGE_BYTES) as usize;
-    let mut f = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    // Verify via fstat on the open descriptor that it is a regular file
+    // (refuses symlinks, FIFOs, and device nodes even under TOCTOU races).
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     f.seek(SeekFrom::Start(position))?;
     let mut buf = vec![0u8; cap];
     let mut filled = 0usize;
@@ -1196,7 +1352,7 @@ impl CliprdrBackend for MacCliprdrBackend {
             let state = self.advertise_state.clone();
             let own = self.own_writes();
             let fetching_client = self.connect_fetch_started.clone();
-            tokio::spawn(async move {
+            self.initial_advertise_task = Some(tokio::spawn(async move {
                 tokio::time::sleep(CONNECT_ADVERTISE_DELAY).await;
                 if fetching_client.load(std::sync::atomic::Ordering::Relaxed) {
                     debug!(
@@ -1206,13 +1362,57 @@ impl CliprdrBackend for MacCliprdrBackend {
                     return;
                 }
                 advertise_wave(&sender, &file_paths, rich, &state, &own).await;
-            });
+            }));
             return;
+        }
+        if pb::is_remote_clipboard() {
+            debug!("on_ready: pasteboard carries remote paste; skipping re-advertise");
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            if pb::has_files() {
+                let top_paths = pb::read_file_urls();
+                let sender = self.sender.clone();
+                let file_paths = self.file_paths.clone();
+                let rich = self.rich_clipboard;
+                rt.spawn(async move {
+                    let entries =
+                        tokio::task::spawn_blocking(move || pb::expand_file_paths(top_paths))
+                            .await
+                            .unwrap_or_default();
+                    if advertise_file_entries(&sender, &file_paths, entries).is_none() {
+                        advertise_non_file_formats(&sender, &file_paths, rich);
+                    }
+                });
+                return;
+            }
         }
         advertise_pasteboard(&self.sender, &self.file_paths, self.rich_clipboard);
     }
 
     fn on_request_format_list(&mut self) {
+        if pb::is_remote_clipboard() {
+            debug!("on_request_format_list: pasteboard carries remote paste; skipping");
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            if pb::has_files() {
+                let top_paths = pb::read_file_urls();
+                let sender = self.sender.clone();
+                let file_paths = self.file_paths.clone();
+                let rich = self.rich_clipboard;
+                rt.spawn(async move {
+                    let entries =
+                        tokio::task::spawn_blocking(move || pb::expand_file_paths(top_paths))
+                            .await
+                            .unwrap_or_default();
+                    if advertise_file_entries(&sender, &file_paths, entries).is_none() {
+                        advertise_non_file_formats(&sender, &file_paths, rich);
+                    }
+                });
+                return;
+            }
+        }
         advertise_pasteboard(&self.sender, &self.file_paths, self.rich_clipboard);
     }
 
@@ -1305,6 +1505,8 @@ impl CliprdrBackend for MacCliprdrBackend {
                  presuming it lost and fetching the new copy"
             );
         }
+        self.fetch_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.fetch = RemoteFetch {
             awaiting_stale,
             ..RemoteFetch::default()
@@ -1397,66 +1599,45 @@ impl CliprdrBackend for MacCliprdrBackend {
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
-        // FileGroupDescriptorW is handled internally by upstream cliprdr
-        // once we go through `initiate_file_copy` (the
-        // `SendInitiateFileCopy` path) — it answers the FormatData
-        // request from its stored `local_file_list` without ever reaching
-        // us. So we only deal with CF_UNICODETEXT and CF_DIB here.
-        if pb::is_remote_clipboard() {
-            // Reading the data would make macOS fetch it from the other
-            // Apple device over Bluetooth/AWDL (with the "Pasting from …"
-            // progress dialog on the Mac's screen) just to relay it to the
-            // RDP client. See the Universal Clipboard quirk note.
-            info!(
-                format = ?request.format,
-                "refusing format data request: the Mac pasteboard holds a Universal \
-                 Clipboard promise from another Apple device, not local data"
-            );
-            self.push(ClipboardMessage::SendFormatData(
-                OwnedFormatDataResponse::new_error(),
-            ));
-            return;
-        }
-        let response = match request.format {
-            ClipboardFormatId::CF_UNICODETEXT => match pb::read_string() {
-                Some(s) => {
-                    let mut units: Vec<u16> = s.encode_utf16().collect();
-                    units.push(0);
-                    let mut bytes = Vec::with_capacity(units.len() * 2);
-                    for u in units {
-                        bytes.extend_from_slice(&u.to_le_bytes());
-                    }
-                    OwnedFormatDataResponse::new_data(bytes)
+        let work = prepare_format_data_request(request);
+        // Offload heavy PNG/TIFF→CF_DIB transcoding onto a per-backend FIFO
+        // worker + blocking pool so the Tokio RDP event loop never stalls
+        // while preserving strict reply ordering. Lightweight requests only
+        // enqueue behind the worker if one is already active.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let needs_worker =
+                matches!(work, FormatDataWork::EncodeDib(_)) || self.format_req_tx.is_some();
+            if needs_worker {
+                let tx = self.format_req_tx.get_or_insert_with(|| {
+                    // Bounded queue caps concurrent in-flight PNG/TIFF buffers
+                    // against a peer flooding CF_DIB requests.
+                    let (tx, mut rx) = mpsc::channel::<FormatDataWork>(8);
+                    let sender = self.sender.clone();
+                    rt.spawn(async move {
+                        while let Some(item) = rx.recv().await {
+                            let resp = match item {
+                                FormatDataWork::Ready(r) => r,
+                                other => tokio::task::spawn_blocking(move || {
+                                    finish_format_data_work(other)
+                                })
+                                .await
+                                .unwrap_or_else(|_| OwnedFormatDataResponse::new_error()),
+                            };
+                            push_event(&sender, ClipboardMessage::SendFormatData(resp));
+                        }
+                    });
+                    tx
+                });
+                if tx.try_send(work).is_err() {
+                    warn!("clipboard format-data worker queue full; returning error response");
+                    self.push(ClipboardMessage::SendFormatData(
+                        OwnedFormatDataResponse::new_error(),
+                    ));
                 }
-                None => OwnedFormatDataResponse::new_error(),
-            },
-            ClipboardFormatId::CF_DIB => match pb::read_image_bytes() {
-                Some((_enc, bytes)) => match png_or_tiff_to_dib(&bytes) {
-                    Ok(dib) => OwnedFormatDataResponse::new_data(dib),
-                    Err(e) => {
-                        warn!("DIB encode failed: {e}");
-                        OwnedFormatDataResponse::new_error()
-                    }
-                },
-                None => OwnedFormatDataResponse::new_error(),
-            },
-            f if f.value() == HTML_FORMAT_ID => match pb::read_html() {
-                Some(html) => {
-                    OwnedFormatDataResponse::new_data(crate::clipboard_rich::encode_cf_html(&html))
-                }
-                None => OwnedFormatDataResponse::new_error(),
-            },
-            f if f.value() == RTF_FORMAT_ID => match pb::read_rtf() {
-                Some(rtf) => {
-                    OwnedFormatDataResponse::new_data(crate::clipboard_rich::encode_rtf(&rtf))
-                }
-                None => OwnedFormatDataResponse::new_error(),
-            },
-            other => {
-                debug!(?other, "unsupported format requested by remote");
-                OwnedFormatDataResponse::new_error()
+                return;
             }
-        };
+        }
+        let response = finish_format_data_work(work);
         self.push(ClipboardMessage::SendFormatData(response));
     }
 
@@ -1502,8 +1683,10 @@ impl CliprdrBackend for MacCliprdrBackend {
                     warn!(len = data.len(), "odd-length UTF-16 payload");
                 } else {
                     let mut units: Vec<u16> = data
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
                         .collect();
                     // CF_UNICODETEXT ends at its first NUL. Windows apps
                     // (Word) can hand over a buffer with MORE than one
@@ -1518,10 +1701,42 @@ impl CliprdrBackend for MacCliprdrBackend {
                     }
                 }
             }
-            Some(Want::Image(_)) => match dib_to_png(data) {
-                Ok(png) => self.fetch.got.png = Some(png),
-                Err(e) => warn!("DIB decode failed: {e}"),
-            },
+            Some(Want::Image(_)) => {
+                // `plan_remote_fetch` always schedules `Image` last; offload
+                // CPU-heavy `dib_to_png` + pasteboard publish onto the blocking
+                // pool so decoding a large screenshot never freezes Tokio.
+                if self.fetch.queue.is_empty() {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let mut got = std::mem::take(&mut self.fetch.got);
+                        let owned = data.to_vec();
+                        let fetch_gen = self.fetch_gen.clone();
+                        let my_gen = fetch_gen.load(std::sync::atomic::Ordering::SeqCst);
+                        #[cfg(target_os = "macos")]
+                        let mark = self.remote_write_cc.clone();
+                        #[cfg(not(target_os = "macos"))]
+                        let mark = Arc::new(std::sync::atomic::AtomicI64::new(-1));
+                        rt.spawn(async move {
+                            let decoded = tokio::task::spawn_blocking(move || dib_to_png(&owned))
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(anyhow::anyhow!("DIB decode panicked: {e}"))
+                                });
+                            match decoded {
+                                Ok(png) => got.png = Some(png),
+                                Err(e) => warn!("DIB decode failed: {e}"),
+                            }
+                            if fetch_gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                                publish_collected(got, &mark);
+                            }
+                        });
+                        return;
+                    }
+                }
+                match dib_to_png(data) {
+                    Ok(png) => self.fetch.got.png = Some(png),
+                    Err(e) => warn!("DIB decode failed: {e}"),
+                }
+            }
             Some(Want::Html(_)) => match crate::clipboard_rich::decode_cf_html(data) {
                 Some(html) => self.fetch.got.html = Some(html),
                 None => warn!(
@@ -1545,8 +1760,58 @@ impl CliprdrBackend for MacCliprdrBackend {
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
         let stream_id = request.stream_id;
-        let response = self
-            .serve_file_contents(request)
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let prev = self
+                .file_contents_inflight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if prev >= MAX_QUEUED_FILE_CONTENTS {
+                self.file_contents_inflight
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                warn!(
+                    stream_id,
+                    inflight = prev,
+                    "too many queued FileContentsRequests; rejecting"
+                );
+                self.push(ClipboardMessage::SendFileContentsResponse(
+                    FileContentsResponse::new_error(stream_id),
+                ));
+                return;
+            }
+            let file_paths = self.file_paths.clone();
+            let sender = self.sender.clone();
+            let sem = self.file_contents_sem.clone();
+            let inflight = self.file_contents_inflight.clone();
+            rt.spawn(async move {
+                struct InflightGuard(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for InflightGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = InflightGuard(inflight);
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    push_event(
+                        &sender,
+                        ClipboardMessage::SendFileContentsResponse(
+                            FileContentsResponse::new_error(stream_id),
+                        ),
+                    );
+                    return;
+                };
+                let response = tokio::task::spawn_blocking(move || {
+                    serve_file_contents_from(&file_paths, request)
+                        .unwrap_or_else(|| FileContentsResponse::new_error(stream_id))
+                })
+                .await
+                .unwrap_or_else(|_| FileContentsResponse::new_error(stream_id));
+                push_event(
+                    &sender,
+                    ClipboardMessage::SendFileContentsResponse(response),
+                );
+            });
+            return;
+        }
+        let response = serve_file_contents_from(&self.file_paths, request)
             .unwrap_or_else(|| FileContentsResponse::new_error(stream_id));
         self.push(ClipboardMessage::SendFileContentsResponse(response));
     }
@@ -1783,63 +2048,78 @@ mod pb {
     /// walked directory) to avoid following them into unintended paths and
     /// to prevent cycles. Unreadable paths or directories we can't open are
     /// logged but don't abort the rest of the walk.
-    pub fn read_files() -> Vec<FileEntry> {
+    /// Snapshot top-level file URLs from `NSPasteboard` while holding
+    /// `pasteboard_guard()`, releasing the lock immediately before any
+    /// filesystem traversal.
+    pub fn read_file_urls() -> Vec<std::path::PathBuf> {
         let _pb_guard = super::pasteboard_guard();
         autoreleasepool(|_| unsafe {
             let pb = super::pasteboard();
             let Some(items) = pb.pasteboardItems() else {
                 return Vec::new();
             };
-            let mut out: Vec<FileEntry> = Vec::new();
-            'items: for i in 0..items.count() {
+            let mut paths = Vec::new();
+            for i in 0..items.count() {
                 let item = items.objectAtIndex(i);
                 let Some(url_str) = item.stringForType(NSPasteboardTypeFileURL) else {
                     continue;
                 };
-                let Some(path) = resolve_file_url(&url_str) else {
-                    continue;
-                };
-                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
-                else {
-                    continue;
-                };
-                // symlink_metadata so we don't transparently follow a
-                // top-level symlink into someone else's filesystem subtree.
-                let meta = match std::fs::symlink_metadata(&path) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::warn!(?path, "metadata failed for pasteboard item: {e}");
-                        continue;
-                    }
-                };
-                if meta.file_type().is_symlink() {
-                    tracing::debug!(?path, "skipping symlink on pasteboard");
-                    continue;
-                }
-                let is_dir = meta.is_dir();
-                let size = if is_dir { None } else { Some(meta.len()) };
-                out.push(FileEntry {
-                    name: name.clone(),
-                    size,
-                    is_dir,
-                    path: path.clone(),
-                    relative_path: None,
-                });
-                if out.len() >= MAX_FILES_PER_COPY {
-                    break 'items;
-                }
-                if is_dir && !walk_inner(&mut out, &path, name) {
-                    break 'items;
+                if let Some(path) = resolve_file_url(&url_str) {
+                    paths.push(path);
                 }
             }
-            if out.len() >= MAX_FILES_PER_COPY {
-                tracing::warn!(
-                    cap = MAX_FILES_PER_COPY,
-                    "file list truncated at cap; deeper entries omitted from this paste"
-                );
-            }
-            out
+            paths
         })
+    }
+
+    /// Expand top-level file paths into recursive `FileEntry` descriptors
+    /// (without touching `NSPasteboard`, safe to run on `spawn_blocking`).
+    pub fn expand_file_paths(top_paths: Vec<std::path::PathBuf>) -> Vec<FileEntry> {
+        let mut out: Vec<FileEntry> = Vec::new();
+        for path in top_paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            // symlink_metadata so we don't transparently follow a
+            // top-level symlink into someone else's filesystem subtree.
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(?path, "metadata failed for pasteboard item: {e}");
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                tracing::debug!(?path, "skipping symlink on pasteboard");
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            let size = if is_dir { None } else { Some(meta.len()) };
+            out.push(FileEntry {
+                name: name.clone(),
+                size,
+                is_dir,
+                path: path.clone(),
+                relative_path: None,
+            });
+            if out.len() >= MAX_FILES_PER_COPY {
+                break;
+            }
+            if is_dir && !walk_inner(&mut out, &path, name) {
+                break;
+            }
+        }
+        if out.len() >= MAX_FILES_PER_COPY {
+            tracing::warn!(
+                cap = MAX_FILES_PER_COPY,
+                "file list truncated at cap; deeper entries omitted from this paste"
+            );
+        }
+        out
+    }
+
+    pub fn read_files() -> Vec<FileEntry> {
+        expand_file_paths(read_file_urls())
     }
 
     /// Recursively append entries under `dir` to `out`. `relative_prefix`
@@ -1904,10 +2184,10 @@ mod pb {
     fn resolve_file_url(url_str: &NSString) -> Option<std::path::PathBuf> {
         unsafe {
             let url = NSURL::URLWithString(url_str)?;
-            // `URLByResolvingSymlinksInPath` is what turns the file-
-            // reference form into a real `/Users/...` URL; it is a no-op
-            // for already-resolved URLs.
-            let resolved = url.URLByResolvingSymlinksInPath().unwrap_or(url);
+            // `filePathURL` resolves macOS `file:///.file/id=...` file-reference
+            // URLs into `/Users/...` WITHOUT resolving symlinks, so the caller's
+            // `symlink_metadata` check still detects and skips top-level symlinks.
+            let resolved = url.filePathURL().unwrap_or(url);
             let path = resolved.path()?;
             Some(std::path::PathBuf::from(path.to_string()))
         }
@@ -2112,6 +2392,12 @@ mod pb {
     pub fn read_files() -> Vec<FileEntry> {
         Vec::new()
     }
+    pub fn read_file_urls() -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+    pub fn expand_file_paths(_: Vec<std::path::PathBuf>) -> Vec<FileEntry> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -2259,10 +2545,15 @@ mod tests {
             advertise_state: Arc::new(AdvertiseState::default()),
             lazy_paste: true,
             initial_advertise_pending: true,
+            initial_advertise_task: None,
             connect_fetch_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // Existing tests exercise live copies; the connect-time gate has
             // its own tests below.
             initial_remote_copy_pending: false,
+            fetch_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            format_req_tx: None,
+            file_contents_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_CONTENTS)),
+            file_contents_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         (backend, rx)
     }
@@ -2948,11 +3239,17 @@ mod tests {
 
         let shared = live.paste_temp_dir.clone();
         drop(live);
+        assert!(shared.lock().unwrap().is_none());
+        // Disconnect cleanup offloads `remove_dir_all` onto a background thread
+        // so `Drop` never stalls Tokio; wait briefly for it to complete.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while dir.0.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(
             !dir.0.exists(),
             "the backend that served the client must clean up its paste files"
         );
-        assert!(shared.lock().unwrap().is_none());
     }
 
     /// Regression pin for a bug caught in QA: publishing a remote TEXT/rich

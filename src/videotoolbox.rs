@@ -24,7 +24,7 @@
 use std::ffi::c_void;
 use std::sync::mpsc;
 
-use crate::avc444::split_yuv444_to_yuv420_v1;
+use crate::avc444::split_yuv444_to_yuv420_v1_chroma;
 use anyhow::{anyhow, bail, Result};
 
 /// One H.264 sample as emitted by VideoToolbox. The payload is AVCC-
@@ -190,7 +190,6 @@ struct Avc444Scratch {
     y444: Vec<u8>,
     u444: Vec<u8>,
     v444: Vec<u8>,
-    main_y: Vec<u8>,
     main_u: Vec<u8>,
     main_v: Vec<u8>,
     aux_y: Vec<u8>,
@@ -212,7 +211,6 @@ impl Avc444Scratch {
             y444: vec![0; full],
             u444: vec![128; full],
             v444: vec![128; full],
-            main_y: vec![0; full],
             main_u: vec![128; chroma],
             main_v: vec![128; chroma],
             aux_y: vec![128; full],
@@ -222,16 +220,12 @@ impl Avc444Scratch {
     }
 
     fn prepare(&mut self, bgra: &[u8], stride: usize, width: usize, height: usize) -> Result<()> {
-        // Neutral full-range black in the macroblock padding.  The visible
-        // rectangle is overwritten below; padding is encoded but never mapped
-        // to the RDP surface.
-        self.y444.fill(0);
-        self.u444.fill(128);
-        self.v444.fill(128);
-        self.aux_y.fill(128);
-        self.aux_u.fill(128);
-        self.aux_v.fill(128);
-
+        // Padding margins outside the visible rectangle were initialized to
+        // neutral full-range black (Y=0, U/V=128) in `Self::new` and are never
+        // overwritten by the visible conversion below, avoiding ~37 MB/frame of
+        // redundant full-plane fills. `aux_y`/`aux_u`/`aux_v` are completely
+        // overwritten by `split_yuv444_to_yuv420_v1_chroma` for the 16-aligned
+        // encoded dimensions.
         if ffi::bgra_to_yuv444_planar_vimage(
             bgra,
             stride,
@@ -261,17 +255,13 @@ impl Avc444Scratch {
         }
 
         let half_width = self.encoded_width / 2;
-        split_yuv444_to_yuv420_v1(
-            &self.y444,
+        split_yuv444_to_yuv420_v1_chroma(
             &self.u444,
             &self.v444,
             self.encoded_width,
             self.encoded_width,
-            self.encoded_width,
-            &mut self.main_y,
             &mut self.main_u,
             &mut self.main_v,
-            self.encoded_width,
             half_width,
             half_width,
             &mut self.aux_y,
@@ -464,6 +454,12 @@ impl Encoder {
     /// `drain()`. VT calls our output callback on its own thread, so
     /// the channel decouples producer and consumer cleanly.
     pub fn encode_bgra(&mut self, bgra: &[u8], stride: usize, force_keyframe: bool) -> Result<()> {
+        let row_bytes = usize::from(self.width)
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("width*4 overflows usize"))?;
+        if stride < row_bytes {
+            bail!("BGRA stride too small: have {stride}, need {row_bytes}");
+        }
         let expected = stride
             .checked_mul(self.height.into())
             .ok_or_else(|| anyhow!("stride*height overflows usize"))?;
@@ -683,15 +679,17 @@ impl Avc444Encoder {
         self.scratch.prepare(bgra, stride, width, height)?;
         let (main_pts, auxiliary_pts, next_pair_pts) = avc444_pair_pts(self.next_pair_pts);
         self.next_pair_pts = next_pair_pts;
+        let force_keyframe = self.encoder.should_force_keyframe(force_keyframe);
         let (main_keyframe, auxiliary_keyframe) =
             avc444_pair_keyframes(force_keyframe, self.all_intra);
         self.encoder.encode_yuv420_at_pts(
-            &self.scratch.main_y,
+            &self.scratch.y444,
             &self.scratch.main_u,
             &self.scratch.main_v,
             main_pts,
             main_keyframe,
         )?;
+        self.encoder.record_submission(main_keyframe);
         let auxiliary_result = self.encoder.encode_yuv420_at_pts(
             &self.scratch.aux_y,
             &self.scratch.aux_u,
@@ -699,6 +697,7 @@ impl Avc444Encoder {
             auxiliary_pts,
             auxiliary_keyframe,
         );
+        self.encoder.record_submission(auxiliary_keyframe);
         if let Err(error) = auxiliary_result {
             // Main was accepted. Retire this logical submission when the ship
             // loop receives the missing auxiliary outcome.
@@ -747,9 +746,14 @@ pub fn nv12_full_range_to_bgra(
     height: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let dst_stride = width * 4;
-    out.resize(dst_stride * height, 0);
-    ffi::nv12_full_range_to_bgra_vimage(
+    let dst_stride = width
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("NV12->BGRA width*4 overflows usize"))?;
+    let total = dst_stride
+        .checked_mul(height)
+        .ok_or_else(|| anyhow!("NV12->BGRA buffer size overflows usize"))?;
+    out.resize(total, 0);
+    if ffi::nv12_full_range_to_bgra_vimage(
         y_plane,
         y_stride,
         cbcr_plane,
@@ -759,6 +763,20 @@ pub fn nv12_full_range_to_bgra(
         out,
         dst_stride,
     )
+    .is_err()
+    {
+        ffi::nv12_full_range_to_bgra_scalar(
+            y_plane,
+            y_stride,
+            cbcr_plane,
+            cbcr_stride,
+            width,
+            height,
+            out,
+            dst_stride,
+        )?;
+    }
+    Ok(())
 }
 
 mod ffi {
@@ -1227,7 +1245,7 @@ mod ffi {
             set_i32(
                 session,
                 kVTCompressionPropertyKey_AverageBitRate,
-                bitrate_bps as i32,
+                bitrate_bps.clamp(1, i32::MAX as u32) as i32,
             )?;
             // Keyframe (IDR) interval — a heal-vs-smoothness knob. The transport
             // is reliable TLS/TCP, so this isn't for packet loss; it's so a
@@ -1248,7 +1266,7 @@ mod ffi {
             set_i32(
                 session,
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                keyframe_frames.max(1) as i32,
+                keyframe_frames.clamp(1, i32::MAX as u32) as i32,
             )?;
         }
 
@@ -1299,7 +1317,7 @@ mod ffi {
         set_i32(
             session,
             kVTCompressionPropertyKey_AverageBitRate,
-            bitrate_bps.max(1) as i32,
+            bitrate_bps.clamp(1, i32::MAX as u32) as i32,
         )
     }
 
@@ -1379,17 +1397,27 @@ mod ffi {
                 yrow[x] = luma.round().clamp(0.0, 255.0) as u8;
             }
         }
-        // Chroma: average each 2x2 block, store interleaved Cb then Cr.
-        let cw = width / 2;
-        let ch = height / 2;
+        // Chroma: average each 2x2 block, clamping the last row/col on odd
+        // dimensions so recycled pool buffers never retain stale edge chroma.
+        if width == 0 || height == 0 {
+            return;
+        }
+        let cw = width.div_ceil(2);
+        let ch = height.div_ceil(2);
         for cy in 0..ch {
-            let crow = &mut cbcr_plane[cy * cbcr_stride..];
+            let row_start = cy * cbcr_stride;
+            if row_start + cw * 2 > cbcr_plane.len() {
+                break;
+            }
+            let crow = &mut cbcr_plane[row_start..];
             for cx in 0..cw {
                 let (mut rs, mut gs, mut bs) = (0.0f32, 0.0f32, 0.0f32);
                 for dy in 0..2 {
-                    let src = &bgra[(cy * 2 + dy) * src_stride..];
+                    let sy = (cy * 2 + dy).min(height - 1);
+                    let src = &bgra[sy * src_stride..];
                     for dx in 0..2 {
-                        let p = &src[(cx * 2 + dx) * 4..];
+                        let sx = (cx * 2 + dx).min(width - 1);
+                        let p = &src[sx * 4..];
                         bs += f32::from(p[0]);
                         gs += f32::from(p[1]);
                         rs += f32::from(p[2]);
@@ -1525,6 +1553,30 @@ mod ffi {
         cbcr_plane: &mut [u8],
         cbcr_stride: usize,
     ) -> Result<()> {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("vImage BGRA->NV12 requires even dimensions (got {width}x{height})");
+        }
+        let min_src_stride = width
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("BGRA->NV12 width*4 overflow"))?;
+        let src_bytes = src_stride
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("BGRA->NV12 src_stride*height overflow"))?;
+        let y_bytes = y_stride
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("BGRA->NV12 y_stride*height overflow"))?;
+        let cbcr_bytes = cbcr_stride
+            .checked_mul(height / 2)
+            .ok_or_else(|| anyhow!("BGRA->NV12 cbcr_stride*(height/2) overflow"))?;
+        if src_stride < min_src_stride
+            || y_stride < width
+            || cbcr_stride < width
+            || bgra.len() < src_bytes
+            || y_plane.len() < y_bytes
+            || cbcr_plane.len() < cbcr_bytes
+        {
+            bail!("BGRA->NV12: stride or plane too small for {width}x{height}");
+        }
         let info = vimage_conv_info().ok_or_else(|| anyhow!("vImage conv-info unavailable"))?;
         let src = VImageBuffer {
             data: bgra.as_ptr() as *mut c_void,
@@ -1647,11 +1699,29 @@ mod ffi {
         bgra: &mut [u8],
         dst_stride: usize,
     ) -> Result<()> {
-        if y_plane.len() < y_stride * height
-            || cbcr_plane.len() < cbcr_stride * (height / 2)
-            || bgra.len() < dst_stride * height
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("vImage NV12->BGRA requires even dimensions (got {width}x{height})");
+        }
+        let min_dst_stride = width
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("NV12->BGRA width*4 overflow"))?;
+        let y_bytes = y_stride
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("NV12->BGRA y_stride*height overflow"))?;
+        let cbcr_bytes = cbcr_stride
+            .checked_mul(height / 2)
+            .ok_or_else(|| anyhow!("NV12->BGRA cbcr_stride*(height/2) overflow"))?;
+        let dst_bytes = dst_stride
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("NV12->BGRA dst_stride*height overflow"))?;
+        if y_stride < width
+            || cbcr_stride < width
+            || dst_stride < min_dst_stride
+            || y_plane.len() < y_bytes
+            || cbcr_plane.len() < cbcr_bytes
+            || bgra.len() < dst_bytes
         {
-            bail!("NV12->BGRA: plane or destination too small for {width}x{height}");
+            bail!("NV12->BGRA: stride, plane, or destination too small for {width}x{height}");
         }
         let info = vimage_inverse_conv_info()
             .ok_or_else(|| anyhow!("vImage inverse conv-info unavailable"))?;
@@ -1689,6 +1759,64 @@ mod ffi {
         };
         if err != 0 {
             bail!("vImageConvert_420Yp8_CbCr8ToARGB8888 failed: {err}");
+        }
+        Ok(())
+    }
+
+    /// Scalar fallback for full-range BT.709 NV12 -> BGRA (handles odd sizes).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nv12_full_range_to_bgra_scalar(
+        y_plane: &[u8],
+        y_stride: usize,
+        cbcr_plane: &[u8],
+        cbcr_stride: usize,
+        width: usize,
+        height: usize,
+        bgra: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<()> {
+        let min_dst_stride = width
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("NV12->BGRA scalar width*4 overflow"))?;
+        let min_cbcr_stride = width.div_ceil(2) * 2;
+        let ch = height.div_ceil(2);
+        let y_bytes = y_stride
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("NV12->BGRA scalar y_stride*height overflow"))?;
+        let cbcr_bytes = cbcr_stride
+            .checked_mul(ch)
+            .ok_or_else(|| anyhow!("NV12->BGRA scalar cbcr_stride*ch overflow"))?;
+        let dst_bytes = dst_stride
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("NV12->BGRA scalar dst_stride*height overflow"))?;
+        if y_stride < width
+            || cbcr_stride < min_cbcr_stride
+            || dst_stride < min_dst_stride
+            || y_plane.len() < y_bytes
+            || cbcr_plane.len() < cbcr_bytes
+            || bgra.len() < dst_bytes
+        {
+            bail!("NV12->BGRA scalar: stride or plane too small for {width}x{height}");
+        }
+        for y in 0..height {
+            let yrow = &y_plane[y * y_stride..];
+            let crow = &cbcr_plane[(y / 2) * cbcr_stride..];
+            let dst = &mut bgra[y * dst_stride..];
+            for x in 0..width {
+                let luma = f32::from(yrow[x]);
+                let cb = f32::from(crow[(x / 2) * 2]) - 128.0;
+                let cr = f32::from(crow[(x / 2) * 2 + 1]) - 128.0;
+                let r = (luma + 1.5748 * cr).round().clamp(0.0, 255.0) as u8;
+                let g = (luma - 0.187324 * cb - 0.468124 * cr)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (luma + 1.8556 * cb).round().clamp(0.0, 255.0) as u8;
+                let p = x * 4;
+                dst[p] = b;
+                dst[p + 1] = g;
+                dst[p + 2] = r;
+                dst[p + 3] = 255;
+            }
         }
         Ok(())
     }
@@ -1895,17 +2023,16 @@ mod ffi {
                 if y_base.is_null() || cbcr_base.is_null() {
                     bail!("CVPixelBuffer returned a null NV12 plane");
                 }
-                if y_stride < usize::from(width) || cbcr_stride < usize::from(width) {
+                let min_cbcr_stride = usize::from(width).div_ceil(2) * 2;
+                let cbcr_rows = usize::from(height).div_ceil(2);
+                if y_stride < usize::from(width) || cbcr_stride < min_cbcr_stride {
                     bail!(
                         "CVPixelBuffer NV12 stride too small: Y {y_stride}, CbCr {cbcr_stride}, width {width}"
                     );
                 }
                 let y_plane =
                     std::slice::from_raw_parts_mut(y_base, y_stride * usize::from(height));
-                let cbcr_plane = std::slice::from_raw_parts_mut(
-                    cbcr_base,
-                    cbcr_stride * (usize::from(height) / 2),
-                );
+                let cbcr_plane = std::slice::from_raw_parts_mut(cbcr_base, cbcr_stride * cbcr_rows);
                 // Prefer the vImage (SIMD) path; fall back to the scalar
                 // conversion if vImage can't handle this frame (descriptor
                 // generation failed, or odd dimensions). Both produce full-range
@@ -2024,11 +2151,30 @@ mod ffi {
                 );
             }
             for row in 0..half_height {
-                let dst = cbcr_base.add(row * cbcr_stride);
+                let dst = std::slice::from_raw_parts_mut(
+                    cbcr_base.add(row * cbcr_stride),
+                    half_width * 2,
+                );
                 let src_offset = row * half_width;
-                for col in 0..half_width {
-                    *dst.add(col * 2) = u[src_offset + col];
-                    *dst.add(col * 2 + 1) = v[src_offset + col];
+                let u_row = &u[src_offset..src_offset + half_width];
+                let v_row = &v[src_offset..src_offset + half_width];
+                let (u_chunks, u_rem) = u_row.as_chunks::<16>();
+                let (v_chunks, v_rem) = v_row.as_chunks::<16>();
+                let (dst_chunks, _) = dst.as_chunks_mut::<32>();
+                for ((uc, vc), dc) in u_chunks
+                    .iter()
+                    .zip(v_chunks.iter())
+                    .zip(dst_chunks.iter_mut())
+                {
+                    for i in 0..16 {
+                        dc[i * 2] = uc[i];
+                        dc[i * 2 + 1] = vc[i];
+                    }
+                }
+                let tail_start = u_chunks.len() * 32;
+                for (i, (&uv, &vv)) in u_rem.iter().zip(v_rem.iter()).enumerate() {
+                    dst[tail_start + i * 2] = uv;
+                    dst[tail_start + i * 2 + 1] = vv;
                 }
             }
             Ok(())
@@ -2317,7 +2463,7 @@ mod tests {
         let stride = w * 4;
         for c in colors {
             let mut bgra = vec![0u8; stride * h];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&c);
             }
             let (mut y_s, mut cbcr_s) = (vec![0u8; w * h], vec![0u8; w * (h / 2)]);
@@ -2367,7 +2513,7 @@ mod tests {
         let stride = w * 4;
         for c in colors {
             let mut bgra = vec![0u8; stride * h];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&c);
             }
             let (mut y, mut cbcr) = (vec![0u8; w * h], vec![0u8; w * (h / 2)]);
@@ -2376,7 +2522,7 @@ mod tests {
             let mut back = Vec::new();
             nv12_full_range_to_bgra(&y, w, &cbcr, w, w, h, &mut back).expect("inverse conversion");
             assert_eq!(back.len(), stride * h);
-            for px in back.chunks_exact(4) {
+            for px in back.as_chunks::<4>().0 {
                 for ch in 0..3 {
                     let d = (i32::from(px[ch]) - i32::from(c[ch])).abs();
                     assert!(d <= 3, "channel {ch} of {c:?} came back as {px:?}");
@@ -2664,7 +2810,7 @@ mod tests {
         let stride = w * 4;
         for c in colors {
             let mut bgra = vec![0u8; stride * h];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&c);
             }
             let mut y_s = vec![0u8; w * h];
@@ -2708,7 +2854,7 @@ mod tests {
         let h: u16 = 240;
         let stride = usize::from(w) * 4;
         let mut frame = vec![0u8; stride * usize::from(h)];
-        for px in frame.chunks_exact_mut(4) {
+        for px in frame.as_chunks_mut::<4>().0 {
             px[0] = 0x33; // B
             px[1] = 0x77; // G
             px[2] = 0xcc; // R
@@ -2751,7 +2897,7 @@ mod tests {
         let mut out = Vec::new();
         for f in first..first + n {
             let mut frame = vec![0u8; stride * usize::from(h)];
-            for (i, px) in frame.chunks_exact_mut(4).enumerate() {
+            for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px[0] = ((i as u32 + f * 7) % 251) as u8;
                 px[1] = (f * 13 % 255) as u8;
                 px[2] = 0x40;

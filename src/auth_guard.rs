@@ -51,6 +51,10 @@ use std::time::{Duration, Instant};
 /// flood. When exceeded, the entries with the oldest `last_touch` are evicted.
 const MAX_TRACKED_IPS: usize = 50_000;
 
+/// Minimum interval between full-map `evict_stale` sweeps unless the table has
+/// reached [`MAX_TRACKED_IPS`], preventing `O(N)` scans on every TCP accept.
+const EVICT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Interpret an on/off env toggle by *value*, not mere presence. `true` unless
 /// set to a falsey spelling. Mirrors `crate::multitransport::env_truthy`; kept
 /// local so this module stays self-contained and platform-independent.
@@ -183,8 +187,13 @@ pub enum Decision {
 /// The classified result of a finished connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
+    #[allow(dead_code)]
     Success,
     Failure,
+    /// Unauthenticated clean close (e.g. client cancelled before CredSSP):
+    /// neither increments `consecutive_failures` nor resets an existing
+    /// failure streak (preventing slow/clean-close lockout resets).
+    Neutral,
     /// The client authenticated and the server then failed the session: no
     /// lockout strike, and the attempt is refunded from the rate-limit window.
     ServerError,
@@ -198,21 +207,20 @@ pub enum Outcome {
 
 /// Classify a finished connection for lockout accounting.
 ///
-/// A [`Outcome::Failure`] (which accrues toward a lockout) is recorded **only**
-/// when the connection both errored *and* ended within `failfast_window` — i.e.
-/// it never got past the TLS/CredSSP handshake, the brute-force / port-scan
-/// signature. Anything else is a [`Outcome::Success`] that resets the counter:
-/// a clean disconnect, or — crucially — a connection that ran *longer* than the
-/// window before erroring, which is a legitimate client that authenticated and
-/// then hit session trouble (e.g. the mstsc reconnect-blank or a flaky link),
-/// not a login attack. This is what stops a reconnecting real client from being
-/// locked out (the pre-fix heuristic counted any errored connection as a
-/// failure, which locked out legit clients — observed in a soak 2026-07-01).
+/// Once CredSSP accepts the client's credentials (`authenticated == true`),
+/// any later error is [`Outcome::ServerError`] and a clean disconnect is
+/// [`Outcome::Authenticated`] (both reset consecutive failures and refund the
+/// rate-limit attempt).
 ///
-/// `errored` is the error signal from the connection's `on_disconnected`
-/// (`Some(err)` ⇒ the connection ended with an error). `authenticated` is true
-/// once CredSSP accepted the client's credentials: an error after that is the
-/// server's, however fast it came, and is [`Outcome::ServerError`].
+/// Before authentication (`authenticated == false`):
+/// - Fast errored disconnects (`duration < failfast_window`) are [`Outcome::Failure`].
+/// - Slow errored disconnects (without an explicit `on_authenticated(false)` strike,
+///   e.g. TLS-only sessions, user cancelling a cert dialog, or an incumbent whose
+///   `last_peer` slot was overlapped by a preemption probe) and clean closes are
+///   [`Outcome::Neutral`] so they neither falsely lock out benign sessions nor reset
+///   an attacker's consecutive failure streak.
+/// - Explicit CredSSP failures are recorded immediately as [`Outcome::Failure`] in
+///   `AuthGuardHandler::on_authenticated(false, ...)` regardless of duration.
 pub fn classify_outcome(
     errored: bool,
     authenticated: bool,
@@ -228,7 +236,7 @@ pub fn classify_outcome(
     } else if errored && duration < failfast_window {
         Outcome::Failure
     } else {
-        Outcome::Success
+        Outcome::Neutral
     }
 }
 
@@ -236,6 +244,7 @@ pub fn classify_outcome(
 pub struct AuthGuardCore {
     ips: HashMap<IpAddr, PerIp>,
     cfg: GuardConfig,
+    last_evict: Option<Instant>,
 }
 
 impl AuthGuardCore {
@@ -253,6 +262,7 @@ impl AuthGuardCore {
         Self {
             ips: HashMap::new(),
             cfg,
+            last_evict: None,
         }
     }
 
@@ -268,7 +278,14 @@ impl AuthGuardCore {
             return Decision::Accept;
         }
 
-        self.evict_stale(now);
+        if self.ips.len() >= MAX_TRACKED_IPS
+            || self
+                .last_evict
+                .is_none_or(|t| now.saturating_duration_since(t) >= EVICT_INTERVAL)
+        {
+            self.evict_stale(now);
+            self.last_evict = Some(now);
+        }
 
         let window = self.cfg.window;
         let cfg = self.cfg;
@@ -326,6 +343,7 @@ impl AuthGuardCore {
                 entry.consecutive_failures = 0;
                 entry.cooldown_until = None;
             }
+            Outcome::Neutral => {}
             Outcome::ServerError | Outcome::Authenticated => {
                 entry.consecutive_failures = 0;
                 entry.cooldown_until = None;
@@ -515,6 +533,7 @@ pub fn audit_disconnect(ip: IpAddr, port: u16, duration: Duration, outcome: Outc
             duration_ms = duration.as_millis() as u64,
             outcome = match outcome {
                 Outcome::Success | Outcome::Authenticated => "success",
+                Outcome::Neutral => "unauthenticated",
                 Outcome::Failure => "failure",
                 Outcome::ServerError => "server_error",
             },
@@ -645,13 +664,15 @@ pub fn audit_fingerprint(
 pub struct AuthGuardHandler {
     core: Option<AuthGuardCore>,
     allow_ips: std::collections::HashSet<IpAddr>,
-    /// The most recently accepted peer, stashed in `on_accept` so `on_authenticated`
-    /// (whose vendored hook takes no peer) can correlate the auth event. Reliable
-    /// because the single-process accept loop is serial — `on_accept` always runs
-    /// immediately before the connection it belongs to.
+    /// The most recently accepted peer, stashed in `on_accept` (only when
+    /// accepted — never clobbered by rejected IPs) so `on_authenticated`
+    /// (whose vendored hook takes no peer) can correlate the auth event.
     last_peer: Option<std::net::SocketAddr>,
     /// Peers whose CredSSP exchange succeeded, until they disconnect.
     authenticated: std::collections::HashSet<std::net::SocketAddr>,
+    /// Peers that explicitly failed `on_authenticated(false, ...)`, so even a
+    /// clean disconnect afterwards still counts as `Outcome::Failure`.
+    auth_failed: std::collections::HashSet<std::net::SocketAddr>,
 }
 
 /// Bounds `authenticated` against peers that never reach `on_disconnected`.
@@ -669,14 +690,13 @@ impl AuthGuardHandler {
             allow_ips,
             last_peer: None,
             authenticated: Default::default(),
+            auth_failed: Default::default(),
         }))
     }
 }
 
 impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
     fn on_accept(&mut self, peer: std::net::SocketAddr) -> bool {
-        self.last_peer = Some(peer);
-        self.authenticated.remove(&peer);
         let ip = canonical_ip(peer.ip());
         if !self.allow_ips.is_empty() && !ip.is_loopback() && !self.allow_ips.contains(&ip) {
             audit_reject(ip, Decision::RejectNotAllowed);
@@ -688,6 +708,11 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
             .map_or(Decision::Accept, |core| core.decide(Instant::now(), ip))
         {
             Decision::Accept => {
+                // Only update `last_peer` once accepted so a rejected peer
+                // cannot clobber attribution for an in-flight connection.
+                self.last_peer = Some(peer);
+                self.authenticated.remove(&peer);
+                self.auth_failed.remove(&peer);
                 audit_accept(peer.ip(), peer.port());
                 true
             }
@@ -707,6 +732,19 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
                     self.authenticated.clear();
                 }
                 self.authenticated.insert(peer);
+                self.auth_failed.remove(&peer);
+            } else {
+                // Record explicit CredSSP failures immediately so slow auth
+                // failures AND failed preemption probes (which never fire
+                // `on_disconnected`) still accrue lockout strikes without
+                // double-counting when `on_disconnected` later runs.
+                if let Some(core) = self.core.as_mut() {
+                    core.record_outcome(Instant::now(), peer.ip(), Outcome::Failure);
+                }
+                if self.auth_failed.len() >= MAX_AUTHENTICATED_PEERS {
+                    self.auth_failed.clear();
+                }
+                self.auth_failed.insert(peer);
             }
             audit_auth(peer.ip(), peer.port(), success, reason);
         }
@@ -738,16 +776,23 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
         error: Option<&ironrdp_server::ServerError>,
     ) -> ironrdp_server::PostConnectionAction {
         let authenticated = self.authenticated.remove(&peer);
-        if let Some(core) = self.core.as_mut() {
-            let outcome = classify_outcome(
-                error.is_some(),
-                authenticated,
-                duration,
-                core.failfast_window(),
-            );
-            core.record_outcome(Instant::now(), peer.ip(), outcome);
-            audit_disconnect(peer.ip(), peer.port(), duration, outcome);
+        let auth_failed = self.auth_failed.remove(&peer);
+        let window = self
+            .core
+            .as_ref()
+            .map_or(Duration::from_secs(3), |c| c.failfast_window());
+        let already_recorded_failure = auth_failed && !authenticated;
+        let outcome = if already_recorded_failure {
+            Outcome::Failure
+        } else {
+            classify_outcome(error.is_some(), authenticated, duration, window)
+        };
+        if !already_recorded_failure {
+            if let Some(core) = self.core.as_mut() {
+                core.record_outcome(Instant::now(), peer.ip(), outcome);
+            }
         }
+        audit_disconnect(peer.ip(), peer.port(), duration, outcome);
         // The guard must never halt the server.
         ironrdp_server::PostConnectionAction::Continue
     }
@@ -772,7 +817,7 @@ mod tests {
     #[test]
     fn classify_outcome_only_counts_fast_errored_connections() {
         let w = Duration::from_secs(3);
-        // Fast + errored = the brute-force/scan signature → Failure.
+        // Fast unauthenticated errored disconnects count as Failure.
         assert_eq!(
             classify_outcome(true, false, Duration::from_millis(1), w),
             Outcome::Failure
@@ -781,24 +826,25 @@ mod tests {
             classify_outcome(true, false, Duration::from_millis(900), w),
             Outcome::Failure
         );
-        // Errored but ran past the window = a client that authenticated then hit
-        // session trouble (the soak false-lockout case) → Success (resets).
+        // Slow unauthenticated errored disconnects (without an explicit
+        // `on_authenticated(false)` strike) and clean closes are Neutral:
+        // they neither lock out TLS-only / cert-rejected sessions nor reset
+        // an attacker's consecutive failure streak.
         assert_eq!(
             classify_outcome(true, false, Duration::from_secs(7), w),
-            Outcome::Success
+            Outcome::Neutral
         );
         assert_eq!(
             classify_outcome(true, false, Duration::from_millis(3001), w),
-            Outcome::Success
+            Outcome::Neutral
         );
-        // Clean disconnects never count, short or long.
         assert_eq!(
             classify_outcome(false, false, Duration::from_millis(1), w),
-            Outcome::Success
+            Outcome::Neutral
         );
         assert_eq!(
             classify_outcome(false, false, Duration::from_secs(3600), w),
-            Outcome::Success
+            Outcome::Neutral
         );
     }
 
@@ -841,6 +887,7 @@ mod tests {
             allow_ips: Default::default(),
             last_peer: None,
             authenticated: Default::default(),
+            auth_failed: Default::default(),
         };
         let peer = std::net::SocketAddr::from((Ipv4Addr::new(203, 0, 113, 22), 51000));
         let err = ServerError::reason("client loop", "failure");
@@ -875,6 +922,7 @@ mod tests {
             allow_ips: Default::default(),
             last_peer: None,
             authenticated: Default::default(),
+            auth_failed: Default::default(),
         };
         let ip = Ipv4Addr::new(203, 0, 113, 23);
         for k in 0..30u16 {
@@ -905,7 +953,7 @@ mod tests {
     #[test]
     fn reconnecting_client_with_session_errors_is_not_locked_out() {
         // Regression for the 2026-07-01 soak: a legit client whose sessions
-        // establish then error at ~7s must NOT accrue toward a lockout.
+        // authenticate then error at ~7s must NOT accrue toward a lockout.
         let mut c = core();
         let t0 = Instant::now();
         let peer = ip(20);
@@ -915,7 +963,7 @@ mod tests {
             c.record_outcome(
                 t0 + Duration::from_secs(k * 10),
                 peer,
-                classify_outcome(true, false, dur, w),
+                classify_outcome(true, true, dur, w),
             );
             assert_eq!(
                 c.decide(t0 + Duration::from_secs(k * 10 + 1), peer),
@@ -923,6 +971,66 @@ mod tests {
                 "iteration {k}: a reconnecting client must stay accepted"
             );
         }
+    }
+
+    #[test]
+    fn slow_unauthenticated_failure_and_clean_close_cannot_bypass_lockout() {
+        use ironrdp_server::ConnectionHandler;
+        let _audit = AUDIT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handler = AuthGuardHandler {
+            core: Some(AuthGuardCore::with_config(test_cfg())),
+            allow_ips: Default::default(),
+            last_peer: None,
+            authenticated: Default::default(),
+            auth_failed: Default::default(),
+        };
+        let peer_ip = ip(29);
+        // 4 fast failures followed by a clean unauthenticated close (Neutral)
+        // must NOT reset the failure streak.
+        for port in 50000..50004u16 {
+            let addr = std::net::SocketAddr::new(peer_ip, port);
+            assert!(handler.on_accept(addr));
+            handler.on_authenticated(false, Some("bad creds"));
+            handler.on_disconnected(addr, Duration::from_millis(50), None);
+        }
+        let clean_addr = std::net::SocketAddr::new(peer_ip, 50004);
+        assert!(handler.on_accept(clean_addr));
+        handler.on_disconnected(clean_addr, Duration::from_secs(10), None);
+        // 5th explicit auth failure — even held open 10s — must trip lockout!
+        let slow_addr = std::net::SocketAddr::new(peer_ip, 50005);
+        assert!(handler.on_accept(slow_addr));
+        handler.on_authenticated(false, Some("slow bad creds"));
+        handler.on_disconnected(slow_addr, Duration::from_secs(10), None);
+        assert!(
+            !handler.on_accept(std::net::SocketAddr::new(peer_ip, 50006)),
+            "slow auth failure / clean close must not bypass lockout"
+        );
+    }
+
+    #[test]
+    fn rejected_peer_does_not_clobber_last_peer() {
+        use ironrdp_server::ConnectionHandler;
+        let _audit = AUDIT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let allowed_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 40));
+        let denied_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+        let mut allow_ips = std::collections::HashSet::new();
+        allow_ips.insert(allowed_ip);
+        let mut handler = AuthGuardHandler {
+            core: Some(AuthGuardCore::with_config(test_cfg())),
+            allow_ips,
+            last_peer: None,
+            authenticated: Default::default(),
+            auth_failed: Default::default(),
+        };
+        let good = std::net::SocketAddr::new(allowed_ip, 50000);
+        let bad = std::net::SocketAddr::new(denied_ip, 50001);
+        assert!(handler.on_accept(good));
+        assert!(!handler.on_accept(bad));
+        assert_eq!(
+            handler.last_peer,
+            Some(good),
+            "rejected peer must not overwrite last_peer"
+        );
     }
 
     fn core() -> AuthGuardCore {
@@ -1233,6 +1341,7 @@ mod tests {
                 allow_ips: Default::default(),
                 last_peer: None,
                 authenticated: Default::default(),
+                auth_failed: Default::default(),
             };
             // on_accept stashes the peer for on_authenticated to correlate.
             assert!(handler.on_accept(peer));
@@ -1269,6 +1378,7 @@ mod tests {
                 allow_ips: Default::default(),
                 last_peer: None,
                 authenticated: Default::default(),
+                auth_failed: Default::default(),
             };
             assert!(handler.on_accept(peer));
             // A hostile client name with a control char (log-injection attempt)
@@ -1304,6 +1414,7 @@ mod tests {
             allow_ips: Default::default(),
             last_peer: None,
             authenticated: Default::default(),
+            auth_failed: Default::default(),
         };
         // No preceding on_accept → last_peer is None; must be a graceful no-op.
         handler.on_authenticated(true, None);

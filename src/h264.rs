@@ -48,9 +48,9 @@
 
 #![cfg(target_os = "macos")]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -222,8 +222,14 @@ impl VideoEncoder {
 }
 
 struct ConnectionContext {
+    conn_id: u64,
     server_handle: GfxServerHandle,
-    encoder: Option<VideoEncoder>,
+    encoder_worker: Option<EncodeWorker>,
+    /// Tracks recent VideoToolbox setup failure for `(width, height, hevc420)`
+    /// with a retry backoff deadline and consecutive failure count so transient
+    /// init errors recover without a 60 Hz storm, and repeated failures fall
+    /// back to legacy bitmaps instead of permanently blacking out the screen.
+    setup_failed: Option<((u16, u16, bool), Instant, u32)>,
     surface_id: Option<u16>,
     is_ready: bool,
     epoch: Instant,
@@ -267,8 +273,7 @@ struct ConnectionContext {
     /// `shipped`.
     submitted: Arc<AtomicU64>,
     shipped: Arc<AtomicU64>,
-    tcp_dispatch: Option<TcpDispatchPending>,
-    tcp_dispatch_resumed: Arc<tokio::sync::Notify>,
+    tcp_dispatch: Arc<TcpDispatchState>,
     encoder_slot: Arc<EncoderSlotRetry>,
     /// Dimensions the surface + encoder were created with (in
     /// `setup_locked`, from the live `SharedDesktopSize`). `ship_frames`
@@ -1634,6 +1639,7 @@ fn ack_lag_limit(on_udp: bool, udp_limit: u64, tcp_limit: u64, flush: bool) -> u
 pub struct Gfx {
     sender: Arc<Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>>,
     ctx: Arc<Mutex<Option<ConnectionContext>>>,
+    next_conn_id: Arc<AtomicU64>,
     /// Live session desktop size, shared with `CaptureDisplay` /
     /// `MacInputHandler`. Read in `setup_locked` when the per-connection
     /// surface + encoder are created, so the H.264 pipeline tracks the
@@ -1815,6 +1821,163 @@ enum FrameInput<'a> {
     Nv12(&'a screencapturekit::cv::CVPixelBuffer),
 }
 
+/// Owned frame handed across the 1-slot encode mailbox to the dedicated OS
+/// encode worker thread (cheap `CFRetain` of the ScreenCaptureKit surface).
+enum OwnedFrameInput {
+    Bgra(screencapturekit::cv::CVPixelBuffer),
+    Nv12(screencapturekit::cv::CVPixelBuffer),
+}
+
+struct EncodeJob {
+    frame: OwnedFrameInput,
+    force_keyframe: bool,
+    bitrate_bps: Option<u32>,
+    keyframe_frames: Option<u32>,
+}
+
+struct EncodeMailboxState {
+    pending: Option<EncodeJob>,
+    closed: bool,
+}
+
+/// Dedicated OS encode worker (`QOS_CLASS_USER_INTERACTIVE`) with a 1-slot
+/// latest-frame mailbox. Keeps full-frame BGRA→NV12/AVC444 conversion and
+/// `VTCompressionSessionEncodeFrame` off both `ctx.lock()` and Tokio's
+/// `client_loop` task.
+struct EncodeWorker {
+    mailbox: Arc<(Mutex<EncodeMailboxState>, Condvar)>,
+    is_avc420: bool,
+}
+
+impl EncodeWorker {
+    fn spawn(
+        mut encoder: VideoEncoder,
+        ctx: Arc<Mutex<Option<ConnectionContext>>>,
+        shipped: Arc<AtomicU64>,
+        encoder_slot: Arc<EncoderSlotRetry>,
+    ) -> Result<Self> {
+        let is_avc420 = matches!(encoder, VideoEncoder::Avc420(_));
+        let mailbox = Arc::new((
+            Mutex::new(EncodeMailboxState {
+                pending: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_mailbox = Arc::clone(&mailbox);
+        std::thread::Builder::new()
+            .name("egfx-encode".into())
+            .spawn(move || {
+                // SAFETY: `pthread_set_qos_class_self_np` is a standard macOS
+                // libpthread API that applies to the current thread.
+                unsafe {
+                    extern "C" {
+                        fn pthread_set_qos_class_self_np(
+                            qos_class: libc::c_uint,
+                            relative_priority: libc::c_int,
+                        ) -> libc::c_int;
+                    }
+                    // QOS_CLASS_USER_INTERACTIVE = 0x21
+                    let _ = pthread_set_qos_class_self_np(0x21, 0);
+                }
+                loop {
+                    let job = {
+                        let (lock, cv) = &*worker_mailbox;
+                        let mut state = lock.lock().unwrap();
+                        while state.pending.is_none() && !state.closed {
+                            state = cv.wait(state).unwrap();
+                        }
+                        if state.closed {
+                            break;
+                        }
+                        state.pending.take()
+                    };
+                    let Some(job) = job else { continue };
+                    if let Some(bps) = job.bitrate_bps {
+                        if let Err(e) = encoder.set_bitrate(bps) {
+                            trace!(error = ?e, bps, "adaptive set_bitrate failed");
+                        }
+                    }
+                    if let Some(frames) = job.keyframe_frames {
+                        encoder.set_keyframe_interval(frames);
+                    }
+                    let frame_ref = match &job.frame {
+                        OwnedFrameInput::Bgra(pb) => FrameInput::Bgra(pb),
+                        OwnedFrameInput::Nv12(pb) => FrameInput::Nv12(pb),
+                    };
+                    if let Err(error) = encoder.submit(frame_ref, job.force_keyframe) {
+                        if let Some(stats) = crate::stats::global() {
+                            stats.encode_submit_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        warn!(
+                            ?error,
+                            "EGFX capture submit failed on encode worker; arming IDR and releasing slot"
+                        );
+                        if let Some(active) = ctx
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .filter(|c| Arc::ptr_eq(&c.shipped, &shipped))
+                        {
+                            active.need_keyframe = true;
+                        }
+                        encoder_slot.retire(&shipped);
+                    }
+                }
+                drop(encoder);
+                debug!("EGFX encode worker exiting");
+            })
+            .map_err(|e| anyhow!("EGFX: failed to spawn encode thread: {e}"))?;
+        Ok(Self { mailbox, is_avc420 })
+    }
+
+    fn mailbox_handle(&self) -> Arc<(Mutex<EncodeMailboxState>, Condvar)> {
+        Arc::clone(&self.mailbox)
+    }
+
+    /// Enqueue a job outside `ctx.lock()`. If an unstarted job is still
+    /// sitting in the 1-slot mailbox, coalesce into it (preserving any armed
+    /// keyframe or adaptive update) without double-counting `submitted`.
+    /// Returns `true` when accepted, `false` if the worker was already closed.
+    fn enqueue_on(
+        mailbox: &(Mutex<EncodeMailboxState>, Condvar),
+        job: EncodeJob,
+        submitted: &AtomicU64,
+    ) -> bool {
+        let (lock, cv) = mailbox;
+        let mut state = lock.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        if let Some(prev) = state.pending.take() {
+            state.pending = Some(EncodeJob {
+                frame: job.frame,
+                force_keyframe: job.force_keyframe || prev.force_keyframe,
+                bitrate_bps: job.bitrate_bps.or(prev.bitrate_bps),
+                keyframe_frames: job.keyframe_frames.or(prev.keyframe_frames),
+            });
+        } else {
+            state.pending = Some(job);
+            // Bump `submitted` while holding the mailbox mutex so the worker
+            // cannot observe/retire this frame before `submitted` advances.
+            submitted.fetch_add(1, Ordering::Release);
+        }
+        cv.notify_one();
+        true
+    }
+}
+
+impl Drop for EncodeWorker {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.mailbox;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            state.pending = None;
+            cv.notify_all();
+        }
+    }
+}
+
 /// A deferred capture still belongs to EGFX, but must not spend a trailing
 /// flush slot until the encoder actually accepts it.
 pub(crate) enum FrameSubmission {
@@ -1860,7 +2023,7 @@ impl Gfx {
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|ctx| ctx.is_ready && ctx.encoder.is_some())
+            .filter(|ctx| ctx.is_ready && ctx.encoder_worker.is_some())
             .map(|ctx| Arc::clone(&ctx.encoder_slot));
         if let Some(slot) = slot {
             slot.ready.notified().await;
@@ -1873,15 +2036,15 @@ impl Gfx {
         if self.tcp_max_frame_lag == 0 || self.egfx_on_udp.load(Ordering::Relaxed) {
             return std::future::pending().await;
         }
-        let wake = self
+        let state = self
             .ctx
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|ctx| matches!(ctx.encoder, Some(VideoEncoder::Avc420(_))))
-            .map(|ctx| Arc::clone(&ctx.tcp_dispatch_resumed));
-        if let Some(wake) = wake {
-            wake.notified().await;
+            .filter(|ctx| ctx.encoder_worker.as_ref().is_some_and(|w| w.is_avc420))
+            .map(|ctx| Arc::clone(&ctx.tcp_dispatch));
+        if let Some(state) = state {
+            state.resumed.notified().await;
         } else {
             std::future::pending::<()>().await;
         }
@@ -2125,6 +2288,7 @@ impl Gfx {
         Self {
             sender: Arc::new(Mutex::new(None)),
             ctx: Arc::new(Mutex::new(None)),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
             desktop_size,
             fps,
             bitrate_bps,
@@ -2273,22 +2437,20 @@ impl Gfx {
         use FrameSubmission::{Deferred, Inactive, Submitted};
 
         let frame = if nv12 {
-            FrameInput::Nv12(pixel_buffer)
+            OwnedFrameInput::Nv12(pixel_buffer.clone())
         } else {
-            FrameInput::Bgra(pixel_buffer)
+            OwnedFrameInput::Bgra(pixel_buffer.clone())
         };
-        // Push pipeline: this (capture) thread only converts + submits to VT and
-        // returns immediately; a dedicated ship thread (spawned in setup_locked)
-        // pulls each encoded frame off VT's output channel and ships it the
-        // instant it's ready. The capture thread never blocks on the encoder, so
-        // it keeps pace with ScreenCaptureKit instead of falling behind under
-        // heavy frames (which would queue stale frames → growing latency).
+        // Push pipeline: capture deposits the retained CVPixelBuffer into a
+        // 1-slot mailbox owned by the dedicated OS encode thread (`egfx-encode`),
+        // returning immediately without holding `ctx.lock()` across pixel
+        // conversion or VideoToolbox submission.
         // Blank-presentation recovery: when the detector fires inside the ctx
         // guard below, the action itself must run OUTSIDE it (the remap locks
         // `server_handle`, which is never taken while holding ctx — the ship/ack
         // lock-order invariant). The decision extracts what the action needs here.
         let mut blank_recovery: Option<(BlankAction, GfxServerHandle, u16, u16, u32)> = None;
-        {
+        let encode_dispatch = {
             let mut guard = self.ctx.lock().unwrap();
             let Some(ctx) = guard.as_mut() else {
                 return Ok(Inactive); // no active connection
@@ -2367,9 +2529,43 @@ impl Gfx {
                 }
             }
             // Lazy one-time setup on the first ready frame (creates the encoder
-            // and spawns the ship thread).
-            if (ctx.surface_id.is_none() || ctx.encoder.is_none()) && !self.setup_locked(ctx)? {
-                return Ok(Deferred);
+            // outside `ctx.lock()`, then creates the EGFX surface and spawns
+            // the encode + ship threads).
+            if ctx.surface_id.is_none() || ctx.encoder_worker.is_none() {
+                let (width, height) = if ctx.surface_id.is_some() {
+                    ctx.dims
+                } else {
+                    self.desktop_size.get()
+                };
+                let setup_key = (width, height, ctx.hevc420);
+                if let Some((failed_key, retry_at, failures)) = ctx.setup_failed {
+                    if failed_key == setup_key {
+                        if failures >= 3 {
+                            // Repeated VideoToolbox setup failures for this
+                            // mode: fall back to legacy bitmaps rather than
+                            // leaving the session permanently black.
+                            return Ok(Inactive);
+                        }
+                        if Instant::now() < retry_at {
+                            return Ok(Deferred);
+                        }
+                    }
+                }
+                let conn_id = ctx.conn_id;
+                let hevc420 = ctx.hevc420;
+                let use_avc444 = !hevc420 && self.avc444_enabled && ctx.client_supports_avc444;
+                let target_bps = ctx.adaptive_target_bps;
+                drop(guard);
+                if !self.setup_unlocked(conn_id, width, height, hevc420, use_avc444, target_bps)? {
+                    return Ok(Deferred);
+                }
+                guard = self.ctx.lock().unwrap();
+            }
+            let Some(ctx) = guard.as_mut() else {
+                return Ok(Inactive);
+            };
+            if !ctx.is_ready {
+                return Ok(Inactive);
             }
             // Blank-presentation detector (the mstsc reconnect-blank): the client
             // is decoding + acking every frame (QoE reports flowing) but its
@@ -2637,15 +2833,10 @@ impl Gfx {
             // A local write stall cannot be drained by submitting more
             // pictures. Apply this gate to retained pictures too. The capture
             // loop keeps the latest pixels and retries once the writer clears.
-            let watch_tcp = matches!(ctx.encoder, Some(VideoEncoder::Avc420(_)))
+            let watch_tcp = ctx.encoder_worker.as_ref().is_some_and(|w| w.is_avc420)
                 && self.tcp_max_frame_lag > 0
                 && !self.egfx_on_udp.load(Ordering::Relaxed);
-            if let Some(pending) = ctx
-                .tcp_dispatch
-                .as_mut()
-                .filter(|pending| watch_tcp && pending.started.elapsed() >= TCP_DISPATCH_STALL)
-            {
-                pending.capture_deferred = true;
+            if watch_tcp && ctx.tcp_dispatch.defer_if_stalled(TCP_DISPATCH_STALL) {
                 if let Some(stats) = crate::stats::global() {
                     stats.encode_tcp_write_stall.fetch_add(1, Ordering::Relaxed);
                     stats
@@ -2736,47 +2927,45 @@ impl Gfx {
                     // fall through: ship this one to keep the client presenting/acking
                 }
             }
-            // Submit to VideoToolbox while this context is still current.
-            // A resize must not feed the old capture into the new encoder.
-            // Congestion-responsive control (P1 bitrate + P2a IDR backoff): compute
-            // the adjustments (mutates ctx adaptive state, may set need_keyframe)
-            // BEFORE borrowing the encoder, then apply them live. No-op unless
-            // adaptive is enabled AND EGFX is on a UDP tunnel.
+            // Hand the retained frame to the dedicated OS encode worker AFTER
+            // dropping `ctx.lock()` so conversion and VT submission never block
+            // `egfx-ship`, inbound ACKs, or Tokio's `client_loop`.
             let adaptive = self.adaptive_bitrate_step(ctx);
-            let Some(encoder) = ctx.encoder.as_mut() else {
+            let Some(worker) = ctx.encoder_worker.as_ref() else {
                 return Ok(Deferred);
             };
-            if let Some(bps) = adaptive.bitrate_bps {
-                if let Err(e) = encoder.set_bitrate(bps) {
-                    trace!(error = ?e, bps, "adaptive set_bitrate failed");
-                }
-            }
-            if let Some(frames) = adaptive.keyframe_frames {
-                encoder.set_keyframe_interval(frames);
-            }
-            // Recovery can arm an IDR in adaptive_bitrate_step above. Consume
-            // it only when submitting, including on the final capture before idle.
+            let mailbox = worker.mailbox_handle();
+            let submitted = Arc::clone(&ctx.submitted);
             let force_keyframe = std::mem::take(&mut ctx.need_keyframe);
-            if let Err(error) = encoder.submit(frame, force_keyframe) {
-                ctx.need_keyframe = true;
-                if let Some(stats) = crate::stats::global() {
-                    stats.encode_submit_errors.fetch_add(1, Ordering::Relaxed);
+            (mailbox, submitted, force_keyframe, adaptive)
+        };
+        let (mailbox, submitted, force_keyframe, adaptive) = encode_dispatch;
+        let accepted = EncodeWorker::enqueue_on(
+            &mailbox,
+            EncodeJob {
+                frame,
+                force_keyframe,
+                bitrate_bps: adaptive.bitrate_bps,
+                keyframe_frames: adaptive.keyframe_frames,
+            },
+            &submitted,
+        );
+        if !accepted {
+            // Worker tore down between releasing ctx and enqueueing.
+            if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+                if force_keyframe {
+                    ctx.need_keyframe = true;
                 }
-                warn!(
-                    ?error,
-                    "EGFX capture submit failed; retaining the frame for retry"
-                );
-                return Ok(Deferred);
             }
-            if let Some(stats) = crate::stats::global() {
-                stats.encode_submitted.fetch_add(1, Ordering::Relaxed);
-                if flush {
-                    stats
-                        .encode_retained_submitted
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+            return Ok(Deferred);
+        }
+        if let Some(stats) = crate::stats::global() {
+            stats.encode_submitted.fetch_add(1, Ordering::Relaxed);
+            if flush {
+                stats
+                    .encode_retained_submitted
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            ctx.submitted.fetch_add(1, Ordering::Relaxed);
         }
         Ok(Submitted)
     }
@@ -3086,21 +3275,37 @@ impl Gfx {
         mut tcp_probe: Option<TcpDispatchProbe>,
     ) {
         let mut needs_idr = true;
-        let mut main_view = None;
+        let mut avc444_pairs: HashMap<i64, (Option<EncodeOutput>, Option<EncodeOutput>)> =
+            HashMap::new();
         while let Ok(output) = rx.recv() {
-            // AVC444 uses an even/odd PTS pair in one H.264 stream.
+            // AVC444 uses an even/odd PTS pair in one H.264 stream. Pair by
+            // `pts >> 1` so an auxiliary synchronous Drop arriving before VT's
+            // main callback still retires `encoder_slot` exactly once.
             let (main, auxiliary) = if avc444 {
+                let pair_id = output.pts() >> 1;
+                let entry = avc444_pairs.entry(pair_id).or_insert((None, None));
                 if output.pts() & 1 == 0 {
-                    if main_view.replace(output).is_some() {
-                        encoder_slot.retire(&shipped);
+                    entry.0 = Some(output);
+                } else {
+                    entry.1 = Some(output);
+                }
+                if entry.0.is_none() || entry.1.is_none() {
+                    // Evict any abandoned older incomplete pair so the map
+                    // stays bounded; each abandoned pair retires its 1 slot.
+                    let stale_ids: Vec<i64> = avc444_pairs
+                        .keys()
+                        .copied()
+                        .filter(|&k| pair_id.saturating_sub(k) > 4)
+                        .collect();
+                    for stale in stale_ids {
+                        avc444_pairs.remove(&stale);
                         needs_idr = true;
+                        encoder_slot.retire(&shipped);
                     }
                     continue;
                 }
-                let main = main_view
-                    .take()
-                    .filter(|main| main.pts().wrapping_add(1) == output.pts());
-                (main, Some(output))
+                let (m, a) = avc444_pairs.remove(&pair_id).unwrap();
+                (m, a)
             } else {
                 (Some(output), None)
             };
@@ -3146,11 +3351,89 @@ impl Gfx {
         debug!("EGFX ship loop exiting (output channel closed)");
     }
 
-    /// One-time per-connection surface + encoder setup. Caller holds `ctx`.
-    fn setup_locked(&self, ctx: &mut ConnectionContext) -> Result<bool> {
-        // Read the live session size once and pin it for this connection's
-        // surface + encoder + ship-side regions.
-        let (width, height) = self.desktop_size.get();
+    /// One-time per-connection encoder + surface setup. Creates the
+    /// VideoToolbox session OUTSIDE `ctx.lock()` so cold encoder init never
+    /// blocks `egfx-ship` or inbound ACKs, and creates the EGFX surface only
+    /// after encoder creation succeeds (preventing a 60 Hz retry storm if VT
+    /// init fails).
+    fn setup_unlocked(
+        &self,
+        conn_id: u64,
+        width: u16,
+        height: u16,
+        hevc420: bool,
+        use_avc444: bool,
+        target_bps: u32,
+    ) -> Result<bool> {
+        // Build VideoToolbox encoder first, outside `ctx.lock()`.
+        let encoder_res = if use_avc444 {
+            Avc444Encoder::new(width, height, self.fps, target_bps, self.keyframe_secs).map(
+                |encoder| {
+                    info!(
+                        all_intra = encoder.all_intra(),
+                        "EGFX AVC444 encoder initialized"
+                    );
+                    VideoEncoder::Avc444(Box::new(encoder))
+                },
+            )
+        } else {
+            Encoder::new_with_codec(
+                width,
+                height,
+                self.fps,
+                target_bps,
+                self.keyframe_secs,
+                if hevc420 {
+                    crate::videotoolbox::PictureCodec::Hevc420
+                } else {
+                    crate::videotoolbox::PictureCodec::Avc420
+                },
+            )
+            .map(VideoEncoder::Avc420)
+        };
+        let mut encoder = match encoder_res {
+            Ok(enc) => enc,
+            Err(error) => {
+                if let Some(ctx) = self
+                    .ctx
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .filter(|c| c.conn_id == conn_id)
+                {
+                    let setup_key = (width, height, hevc420);
+                    let prev_failures = ctx
+                        .setup_failed
+                        .filter(|(k, _, _)| *k == setup_key)
+                        .map_or(0, |(_, _, n)| n);
+                    ctx.setup_failed = Some((
+                        setup_key,
+                        Instant::now() + Duration::from_secs(3),
+                        prev_failures.saturating_add(1),
+                    ));
+                }
+                return Err(error);
+            }
+        };
+
+        let mut guard = self.ctx.lock().unwrap();
+        let Some(ctx) = guard.as_mut().filter(|c| {
+            let expected_dims = if c.surface_id.is_some() {
+                c.dims
+            } else {
+                self.desktop_size.get()
+            };
+            let current_avc444 = !hevc420 && self.avc444_enabled && c.client_supports_avc444;
+            c.conn_id == conn_id
+                && c.is_ready
+                && c.hevc420 == hevc420
+                && current_avc444 == use_avc444
+                && expected_dims == (width, height)
+                && (c.surface_id.is_none() || c.encoder_worker.is_none())
+        }) else {
+            return Ok(false);
+        };
+
         if ctx.surface_id.is_none() {
             ctx.dims = (width, height);
             // Inbound EGFX callbacks hold the server mutex before taking ctx.
@@ -3161,15 +3444,6 @@ impl Gfx {
                 Err(error) => return Err(anyhow!("EGFX setup lock: {error}")),
             };
             server.set_output_dimensions(width, height);
-            // Emit RESET_GRAPHICS with an explicit single-monitor layout
-            // covering the full desktop, BEFORE create_surface. The auto-reset
-            // path inside create_surface sends an EMPTY monitor array; mstsc
-            // tolerates that on the first GFX session (it falls back to the
-            // demand-active desktop region) but NOT on reconnect — with no
-            // monitor defining the graphics output region, a correctly decoded
-            // + acked surface has nowhere to composite and the screen stays
-            // blank. resize_with_monitors sets reset_graphics_sent=true so the
-            // empty-monitor reset never fires. (reconnect-blank fix 2026-05-20.)
             let monitor = Monitor {
                 left: 0,
                 top: 0,
@@ -3178,16 +3452,6 @@ impl Gfx {
                 flags: MonitorFlags::PRIMARY,
             };
             server.resize_with_monitors(width, height, vec![monitor]);
-            // Create the surface with upstream's auto-allocated id. mstsc retains
-            // EGFX surfaces by id for its whole process lifetime and no-ops a
-            // CreateSurface for an id it already holds, so a reconnect to the
-            // same mstsc process can land on a stale surface and paint blank.
-            // A fresh per-session id (the old vendored `create_surface_with_id`)
-            // only mitigated this *unreliably* on mstsc — sometimes the desktop
-            // drew, sometimes it didn't — for the cost of a permanent upstream
-            // divergence. Since the reliable recovery is the same either way
-            // (close + reopen mstsc, which clears its surface cache), we use the
-            // stock API and document the quirk instead. See [[h264-reconnect-blank]].
             let sid = server
                 .create_surface_with_format(width, height, PixelFormat::XRgb)
                 .ok_or_else(|| anyhow!("EGFX: create_surface failed (not ready?)"))?;
@@ -3202,83 +3466,59 @@ impl Gfx {
                 "EGFX surface created + mapped"
             );
         }
-        // Encoder dims always follow the surface's creation dims, so an
-        // encoder (re)build can never disagree with an existing surface.
-        let (width, height) = ctx.dims;
-        if ctx.encoder.is_none() {
-            // Pass actual dims; VideoToolbox pads to 16-px macroblocks
-            // internally and encodes the crop in the SPS, so the client
-            // decodes back to actual dims.
-            // Start at the connection's current adaptive target, not the raw
-            // ceiling: equal to the ceiling unless the RTT seed lowered it
-            // (slow link) or the controller already adjusted it (encoder
-            // rebuild mid-connection).
-            let use_avc444 = !ctx.hevc420 && self.avc444_enabled && ctx.client_supports_avc444;
-            let mut encoder = if use_avc444 {
-                let encoder = Avc444Encoder::new(
-                    width,
-                    height,
-                    self.fps,
-                    ctx.adaptive_target_bps,
-                    self.keyframe_secs,
-                )?;
-                info!(
-                    all_intra = encoder.all_intra(),
-                    "EGFX AVC444 encoder initialized"
-                );
-                VideoEncoder::Avc444(Box::new(encoder))
-            } else {
-                VideoEncoder::Avc420(Encoder::new_with_codec(
-                    width,
-                    height,
-                    self.fps,
-                    ctx.adaptive_target_bps,
-                    self.keyframe_secs,
-                    if ctx.hevc420 {
-                        crate::videotoolbox::PictureCodec::Hevc420
-                    } else {
-                        crate::videotoolbox::PictureCodec::Avc420
-                    },
-                )?)
-            };
-            // Hand VT's output channel to a dedicated ship thread (push model),
-            // so encoded frames are sent the instant they're ready, off the
-            // capture thread. The thread exits when the encoder is dropped (on
-            // connection teardown) and its sender closes.
-            let rx = encoder
-                .take_receiver()
-                .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
-            ctx.encoder = Some(encoder);
-            // Fresh throttle counters for this connection.
-            ctx.submitted.store(0, Ordering::Relaxed);
-            ctx.shipped = Arc::new(AtomicU64::new(0));
-            ctx.tcp_dispatch = None;
-            ctx.tcp_dispatch_resumed = Arc::default();
-            ctx.encoder_slot = Arc::default();
-            let gfx = self.clone();
-            let shipped = ctx.shipped.clone();
-            let encoder_slot = ctx.encoder_slot.clone();
-            let stats = crate::stats::global().cloned();
-            let watch_tcp = !use_avc444 && self.tcp_max_frame_lag > 0;
-            let tcp_probe = (stats.is_some() || watch_tcp)
-                .then(tokio::runtime::Handle::try_current)
-                .and_then(Result::ok)
-                .map(|runtime| TcpDispatchProbe::new(runtime, stats, watch_tcp));
-            std::thread::Builder::new()
-                .name("egfx-ship".into())
-                .spawn(move || gfx.ship_loop(rx, shipped, encoder_slot, use_avc444, tcp_probe))
-                .map_err(|e| anyhow!("EGFX: failed to spawn ship thread: {e}"))?;
-            info!("EGFX VideoToolbox encoder initialized + ship thread started");
-        }
+
+        let rx = encoder
+            .take_receiver()
+            .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
+        ctx.setup_failed = None;
+        ctx.submitted.store(0, Ordering::Relaxed);
+        ctx.shipped = Arc::new(AtomicU64::new(0));
+        ctx.tcp_dispatch.retire();
+        ctx.tcp_dispatch = Arc::new(TcpDispatchState::new());
+        ctx.encoder_slot = Arc::default();
+        let is_avc420 = matches!(encoder, VideoEncoder::Avc420(_));
+        let worker = EncodeWorker::spawn(
+            encoder,
+            Arc::clone(&self.ctx),
+            Arc::clone(&ctx.shipped),
+            Arc::clone(&ctx.encoder_slot),
+        )?;
+        ctx.encoder_worker = Some(worker);
+
+        let gfx = self.clone();
+        let shipped = ctx.shipped.clone();
+        let encoder_slot = ctx.encoder_slot.clone();
+        let tcp_state = Arc::clone(&ctx.tcp_dispatch);
+        let stats = crate::stats::global().cloned();
+        let watch_tcp = !use_avc444 && self.tcp_max_frame_lag > 0;
+        let tcp_probe = (stats.is_some() || watch_tcp)
+            .then(tokio::runtime::Handle::try_current)
+            .and_then(Result::ok)
+            .map(|runtime| {
+                TcpDispatchProbe::new(
+                    runtime,
+                    stats,
+                    watch_tcp,
+                    tcp_state,
+                    Arc::clone(&self.egfx_on_udp),
+                )
+            });
+        std::thread::Builder::new()
+            .name("egfx-ship".into())
+            .spawn(move || gfx.ship_loop(rx, shipped, encoder_slot, use_avc444, tcp_probe))
+            .map_err(|e| anyhow!("EGFX: failed to spawn ship thread: {e}"))?;
+        info!("EGFX VideoToolbox encoder + encode/ship threads started");
+
         // stats: publish the per-connection baseline (no-op unless --stats-endpoint).
         if let Some(s) = crate::stats::global() {
             let (w, h) = ctx.dims;
             use crate::stats::VideoCodec;
-            let codec = match ctx.encoder.as_ref() {
-                Some(VideoEncoder::Avc444(_)) => VideoCodec::Avc444,
-                Some(VideoEncoder::Avc420(_)) if ctx.hevc420 => VideoCodec::Hevc420,
-                Some(VideoEncoder::Avc420(_)) => VideoCodec::Avc420,
-                None => VideoCodec::None,
+            let codec = if !is_avc420 {
+                VideoCodec::Avc444
+            } else if ctx.hevc420 {
+                VideoCodec::Hevc420
+            } else {
+                VideoCodec::Avc420
             };
             s.set_video_codec(codec);
             s.ack_samples.store(0, Ordering::Relaxed);
@@ -3417,16 +3657,18 @@ impl Gfx {
     /// a graphics reset — the same position it occupies on every fresh
     /// connection.
     pub(crate) fn reset_for_live_resize(&self) {
+        self.reactivate_request.store(0, Ordering::Relaxed);
         let mut guard = self.ctx.lock().unwrap();
         if let Some(ctx) = guard.as_mut() {
             // Order matters only in that both must be cleared before the
-            // post-reactivation submit: encoder drop tears down the old VT
-            // session + ship thread now; surface_id=None makes the next
-            // `submit_pixel_buffer` run `setup_locked` (which also rebuilds the
-            // encoder and resets the throttle counters).
+            // post-reactivation submit: encoder worker drop tears down the old
+            // VT session + ship thread asynchronously; surface_id=None makes
+            // the next `submit_pixel_buffer` rebuild at the new size.
             ctx.shipped = Arc::new(AtomicU64::new(0));
-            ctx.tcp_dispatch = None;
-            ctx.encoder = None;
+            ctx.tcp_dispatch.retire();
+            ctx.tcp_dispatch = Arc::new(TcpDispatchState::new());
+            ctx.encoder_worker = None;
+            ctx.setup_failed = None;
             ctx.surface_id = None;
             ctx.need_keyframe = true;
             if let Some(stats) = crate::stats::global() {
@@ -3616,10 +3858,37 @@ impl Gfx {
             };
 
             let regions = [Avc420Region::full_frame(width, height, 22)];
-            // Prepare AVC420 outside the graphics lock, which also handles
-            // ACKs. Copy the encoded slices directly into the final bitmap.
-            let avc420 = (auxiliary.is_none() && !hevc420)
-                .then(|| avc420_bitmap_payload(f, &regions, self.wire_format));
+            // Prepare ALL wire payloads (AVC420, AVC444, HEVC420) outside the
+            // graphics lock so inbound ACKs are never blocked by framing work.
+            enum PreparedFrame {
+                Avc420 { bitmap: Vec<u8>, payload_len: usize },
+                Avc444 { main: Vec<u8>, chroma: Vec<u8> },
+                Hevc420 { stream: Vec<u8>, payload_len: usize },
+            }
+            let prepared = match auxiliary {
+                Some(aux) => PreparedFrame::Avc444 {
+                    main: self.frame_payload_avc444(f),
+                    chroma: self.frame_payload_avc444(aux),
+                },
+                None if hevc420 => {
+                    let metadata = encode_avc420_bitmap_stream(&regions, &[]);
+                    let metadata_len = metadata.len();
+                    let stream = hevc_v112_payload(f, metadata)?;
+                    let payload_len = stream.len() - metadata_len;
+                    PreparedFrame::Hevc420 {
+                        stream,
+                        payload_len,
+                    }
+                }
+                None => {
+                    let (bitmap, payload_len) =
+                        avc420_bitmap_payload(f, &regions, self.wire_format);
+                    PreparedFrame::Avc420 {
+                        bitmap,
+                        payload_len,
+                    }
+                }
+            };
 
             // Phase 2: lock `server_handle` ALONE (ctx already released).
             let mut server = server_handle.lock().unwrap();
@@ -3639,38 +3908,32 @@ impl Gfx {
                 // the surface stays blank.
                 let ps_count = f.parameter_sets.len();
                 let ps_bytes: usize = f.parameter_sets.iter().map(Vec::len).sum();
-                let (sent, payload_len) = match auxiliary {
-                    Some(aux) => {
-                        let payload = self.frame_payload_avc444(f);
-                        let chroma = self.frame_payload_avc444(aux);
+                let (sent, payload_len) = match prepared {
+                    PreparedFrame::Avc444 { main, chroma } => {
                         let sent = server.send_avc444_frame(
                             surface_id,
-                            &payload,
+                            &main,
                             &regions,
                             Some(&chroma),
                             Some(&regions),
                             ts_ms,
                         );
-                        (sent, payload.len() + chroma.len())
+                        (sent, main.len() + chroma.len())
                     }
-                    None if hevc420 => {
-                        let metadata = encode_avc420_bitmap_stream(&regions, &[]);
-                        let metadata_len = metadata.len();
-                        let stream = hevc_v112_payload(f, metadata)?;
-                        let payload_len = stream.len() - metadata_len;
-                        (
-                            server.send_hevc420_frame(surface_id, stream, &regions, ts_ms),
-                            payload_len,
-                        )
-                    }
-                    None => {
-                        let (bitmap, payload_len) =
-                            avc420.ok_or_else(|| anyhow!("EGFX AVC420 bitmap missing"))?;
-                        (
-                            server.send_prepared_avc420_frame(surface_id, bitmap, &regions, ts_ms),
-                            payload_len,
-                        )
-                    }
+                    PreparedFrame::Hevc420 {
+                        stream,
+                        payload_len,
+                    } => (
+                        server.send_hevc420_frame(surface_id, stream, &regions, ts_ms),
+                        payload_len,
+                    ),
+                    PreparedFrame::Avc420 {
+                        bitmap,
+                        payload_len,
+                    } => (
+                        server.send_prepared_avc420_frame(surface_id, bitmap, &regions, ts_ms),
+                        payload_len,
+                    ),
                 };
                 // Record the newest shipped frame id for the UDP frame-ack-lag
                 // backpressure gate (`submit_pixel_buffer`), and stamp the ship time
@@ -3733,7 +3996,7 @@ impl Gfx {
             }))
             .map_err(|_| anyhow!("EGFX: ServerEvent send failed (event loop closed)"))?;
         if let (Some(probe), Some(start)) = (tcp_probe, sample_at) {
-            probe.enqueue(&sender, self.clone(), shipped.clone(), start);
+            probe.enqueue(&sender, start);
         }
         if let Some(stats) = stats {
             stats.record_video_queued(1, payload_len);
@@ -3756,20 +4019,112 @@ impl Gfx {
     }
 }
 
-/// Sample the RDP event queue and TCP writer using a local-only FIFO marker.
-/// In the pinned server, EGFX and GetLocalAddr share the same priority tier;
-/// the event dispatcher awaits EGFX writes before answering the next marker.
-struct TcpDispatchProbe {
-    runtime: tokio::runtime::Handle,
-    stats: Option<Arc<crate::stats::SessionStats>>,
-    watch_tcp: bool,
-    next_sample: Option<Instant>,
-    pending: Option<tokio::task::JoinHandle<()>>,
+/// Lock-free TCP dispatch probe state shared between the capture hot path,
+/// the `egfx-ship` thread, and the single persistent probe worker task.
+struct TcpDispatchInner {
+    pending_started: Option<Instant>,
+    capture_deferred: bool,
+    retired: bool,
 }
 
-struct TcpDispatchPending {
-    started: Instant,
-    capture_deferred: bool,
+/// Leaf-locked TCP dispatch probe state (never nested with `ctx.lock()`).
+/// Holding `pending_started` and `capture_deferred` under one tiny leaf mutex
+/// makes stall-detection + defer-marking atomic against probe completion, so
+/// `resumed.notify_one()` can never be lost and timestamps before any epoch
+/// are never clamped.
+struct TcpDispatchState {
+    inner: Mutex<TcpDispatchInner>,
+    resumed: tokio::sync::Notify,
+}
+
+impl TcpDispatchState {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(TcpDispatchInner {
+                pending_started: None,
+                capture_deferred: false,
+                retired: false,
+            }),
+            resumed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn mark_started(&self, start: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.capture_deferred = false;
+        inner.pending_started = Some(start);
+    }
+
+    fn clear_pending(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_started = None;
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_started
+            .is_some()
+    }
+
+    fn defer_if_stalled(&self, threshold: Duration) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .pending_started
+            .is_some_and(|started| started.elapsed() >= threshold)
+        {
+            inner.capture_deferred = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retire(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retired = true;
+        inner.pending_started = None;
+        if inner.capture_deferred {
+            inner.capture_deferred = false;
+            drop(inner);
+            self.resumed.notify_one();
+        }
+    }
+
+    fn finish(&self, dispatched: bool, on_udp: &AtomicBool) -> bool {
+        let (active, should_notify) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending_started = None;
+            let active = dispatched && !inner.retired && !on_udp.load(Ordering::Relaxed);
+            let should_notify = active && inner.capture_deferred;
+            if should_notify {
+                inner.capture_deferred = false;
+            }
+            (active, should_notify)
+        };
+        if should_notify {
+            self.resumed.notify_one();
+        }
+        active
+    }
+}
+
+type TcpProbeItem = (
+    Instant,
+    tokio::sync::oneshot::Receiver<Option<std::net::SocketAddr>>,
+);
+
+/// Sample the RDP event queue and TCP writer using a local-only FIFO marker
+/// driven by one persistent Tokio task (zero per-frame spawns, zero `ctx.lock()`).
+struct TcpDispatchProbe {
+    tx: mpsc::Sender<TcpProbeItem>,
+    state: Arc<TcpDispatchState>,
+    in_flight: Arc<AtomicBool>,
+    watch_tcp: bool,
+    next_sample: Option<Instant>,
+    worker: tokio::task::JoinHandle<()>,
 }
 
 impl TcpDispatchProbe {
@@ -3777,23 +4132,38 @@ impl TcpDispatchProbe {
         runtime: tokio::runtime::Handle,
         stats: Option<Arc<crate::stats::SessionStats>>,
         watch_tcp: bool,
+        state: Arc<TcpDispatchState>,
+        on_udp: Arc<AtomicBool>,
     ) -> Self {
+        let (tx, mut rx) = mpsc::channel::<TcpProbeItem>(1);
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let worker_state = Arc::clone(&state);
+        let worker_in_flight = Arc::clone(&in_flight);
+        let worker = runtime.spawn(async move {
+            while let Some((start, response)) = rx.recv().await {
+                let dispatched = response.await.is_ok();
+                let elapsed = start.elapsed();
+                let active = worker_state.finish(dispatched, &on_udp);
+                worker_in_flight.store(false, Ordering::Release);
+                if active {
+                    if let Some(stats) = stats.as_ref() {
+                        stats.tcp_dispatch.record(elapsed);
+                    }
+                }
+            }
+        });
         Self {
-            runtime,
-            stats,
+            tx,
+            state,
+            in_flight,
             watch_tcp,
             next_sample: None,
-            pending: None,
+            worker,
         }
     }
 
     fn sample_start(&self, on_udp: &AtomicBool) -> Option<Instant> {
-        if on_udp.load(Ordering::Relaxed)
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
-        {
+        if on_udp.load(Ordering::Relaxed) || self.in_flight.load(Ordering::Acquire) {
             return None;
         }
         let now = Instant::now();
@@ -3802,59 +4172,24 @@ impl TcpDispatchProbe {
         (self.watch_tcp || self.next_sample.is_none_or(|deadline| now >= deadline)).then_some(now)
     }
 
-    fn enqueue(
-        &mut self,
-        sender: &mpsc::UnboundedSender<ServerEvent>,
-        gfx: Gfx,
-        shipped: Arc<AtomicU64>,
-        start: Instant,
-    ) {
+    fn enqueue(&mut self, sender: &mpsc::UnboundedSender<ServerEvent>, start: Instant) {
         self.next_sample = Some(start + Duration::from_millis(100));
         let (reply, response) = tokio::sync::oneshot::channel();
         if sender.send(ServerEvent::GetLocalAddr(reply)).is_err() {
             return;
         }
-        {
-            let mut guard = gfx.ctx.lock().unwrap();
-            if let Some(ctx) = guard
-                .as_mut()
-                .filter(|ctx| Arc::ptr_eq(&ctx.shipped, &shipped))
-            {
-                ctx.tcp_dispatch = Some(TcpDispatchPending {
-                    started: start,
-                    capture_deferred: false,
-                });
-            }
+        self.in_flight.store(true, Ordering::Release);
+        self.state.mark_started(start);
+        if self.tx.try_send((start, response)).is_err() {
+            self.state.clear_pending();
+            self.in_flight.store(false, Ordering::Release);
         }
-        let stats = self.stats.clone();
-        self.pending = Some(self.runtime.spawn(async move {
-            let dispatched = response.await.is_ok();
-            let elapsed = start.elapsed();
-            let mut guard = gfx.ctx.lock().unwrap();
-            let Some(ctx) = guard
-                .as_mut()
-                .filter(|ctx| Arc::ptr_eq(&ctx.shipped, &shipped))
-            else {
-                return;
-            };
-            let pending = ctx.tcp_dispatch.take();
-            if dispatched && ctx.is_ready && !gfx.egfx_on_udp.load(Ordering::Relaxed) {
-                if let Some(stats) = stats {
-                    stats.tcp_dispatch.record(elapsed);
-                }
-                if pending.is_some_and(|pending| pending.capture_deferred) {
-                    ctx.tcp_dispatch_resumed.notify_one();
-                }
-            }
-        }));
     }
 }
 
 impl Drop for TcpDispatchProbe {
     fn drop(&mut self) {
-        if let Some(pending) = &self.pending {
-            pending.abort();
-        }
+        self.worker.abort();
     }
 }
 
@@ -3924,9 +4259,14 @@ impl GfxServerFactory for Gfx {
     }
 
     fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let handler = Box::new(GfxHandler {
             ctx: self.ctx.clone(),
+            conn_id,
         });
+        // Clear any stale reactivation request left over by a prior connection
+        // before it disconnected.
+        self.reactivate_request.store(0, Ordering::Relaxed);
         // A fresh `GraphicsPipelineServer` per connection — its surface-id
         // allocator resets to 0, so every (re)connect creates surface id 0. This
         // marker brackets each connection in the log; on an mstsc reconnect to a
@@ -3967,9 +4307,15 @@ impl GfxServerFactory for Gfx {
         } else {
             self.bitrate_bps
         };
-        *self.ctx.lock().unwrap() = Some(ConnectionContext {
+        let mut guard = self.ctx.lock().unwrap();
+        if let Some(old) = guard.as_ref() {
+            old.tcp_dispatch.retire();
+        }
+        *guard = Some(ConnectionContext {
+            conn_id,
             server_handle: handle.clone(),
-            encoder: None,
+            encoder_worker: None,
+            setup_failed: None,
             surface_id: None,
             is_ready: false,
             epoch: Instant::now(),
@@ -3981,8 +4327,7 @@ impl GfxServerFactory for Gfx {
             egfx_declined: egfx_declined.clone(),
             submitted: Arc::new(AtomicU64::new(0)),
             shipped: Arc::new(AtomicU64::new(0)),
-            tcp_dispatch: None,
-            tcp_dispatch_resumed: Arc::default(),
+            tcp_dispatch: Arc::new(TcpDispatchState::new()),
             encoder_slot: Arc::default(),
             dims: (0, 0),
             last_ack_at: Instant::now(),
@@ -4100,6 +4445,7 @@ fn caps_indicate_avc444(caps: &[CapabilitySet]) -> bool {
 /// MUST NOT lock `server_handle` from these — the server mutex is already held.
 struct GfxHandler {
     ctx: Arc<Mutex<Option<ConnectionContext>>>,
+    conn_id: u64,
 }
 
 impl GraphicsPipelineHandler for GfxHandler {
@@ -4155,7 +4501,13 @@ impl GraphicsPipelineHandler for GfxHandler {
         );
         let newer_egfx_client =
             advertises_egfx_beyond_mac_client(pdu.0.iter().map(|raw| raw.version.0));
-        if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+        if let Some(ctx) = self
+            .ctx
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|c| c.conn_id == self.conn_id)
+        {
             ctx.client_supports_avc = supports_avc;
             ctx.client_supports_avc444 = caps_indicate_avc444(&typed);
             ctx.newer_egfx_client = newer_egfx_client;
@@ -4163,18 +4515,29 @@ impl GraphicsPipelineHandler for GfxHandler {
     }
 
     fn on_ready(&mut self, negotiated: &CapabilitySet) {
-        if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+        if let Some(ctx) = self
+            .ctx
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|c| c.conn_id == self.conn_id)
+        {
             // Only drive the H.264 path if the client advertised AVC420 decode
             // support. Otherwise leave is_ready false → submit_pixel_buffer returns
             // Ok(false) → capture.rs uses legacy BitmapUpdate. Shipping AVC420
             // to a non-AVC client gets it rejected (ERROR_NOT_SUPPORTED) and
             // kills the graphics channel.
             let hevc420 = matches!(negotiated, CapabilitySet::Hevc420V112);
-            // A new CapsAdvertise clears the client's EGFX surfaces even if
-            // it still wants HEVC. Recreate and start with a new keyframe.
-            if (ctx.hevc420 || hevc420) && ctx.surface_id.is_some() {
-                ctx.encoder = None;
+            // Any mid-session CapsAdvertise clears `GraphicsPipelineServer`'s
+            // surface table (for H.264, AVC444, and HEVC alike). Unconditionally
+            // tear down the old encoder/surface so the next capture cleanly
+            // emits ResetGraphics + CreateSurface + MapSurfaceToOutput + IDR.
+            if ctx.surface_id.is_some() {
+                ctx.encoder_worker = None;
+                ctx.setup_failed = None;
                 ctx.surface_id = None;
+                ctx.tcp_dispatch.retire();
+                ctx.tcp_dispatch = Arc::new(TcpDispatchState::new());
                 ctx.shipped = Arc::new(AtomicU64::new(0));
             }
             ctx.hevc420 = hevc420;
@@ -4220,19 +4583,29 @@ impl GraphicsPipelineHandler for GfxHandler {
         // Feed ack-driven IDR recovery (EGFX-on-lossy): record liveness, and note
         // whether the client suspended acks (queueDepth == SUSPEND_FRAME_
         // ACKNOWLEDGEMENT 0xFFFFFFFF) — with acks off, loss can't be inferred.
-        if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+        if let Some(ctx) = self
+            .ctx
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|c| c.conn_id == self.conn_id)
+        {
             ctx.last_ack_at = Instant::now();
             ctx.acks_suspended = queue_depth == 0xFFFF_FFFF;
-            // Record decode progress for the UDP frame-ack-lag backpressure gate.
-            // The client sends FrameAcknowledge after it DECODES a frame, so this
-            // is the floor of its decode backlog. Only advance on a real ack (not
-            // the suspend sentinel), and mark that we've seen at least one ack so
-            // `submit_pixel_buffer` doesn't false-drop during cold start.
+            // Record decode progress for the UDP/TCP frame-ack-lag backpressure
+            // gate. Advance monotonically and only within shipped bounds so
+            // duplicate, reordered, or forged future IDs cannot corrupt lag.
             if !ctx.acks_suspended {
-                ctx.last_acked_frame_id
-                    .store(u64::from(frame_id), Ordering::Relaxed);
-                ctx.egfx_acks_seen = true;
-                ctx.last_ack_advance_at = Instant::now();
+                let fid = u64::from(frame_id);
+                let prev_acked = ctx.last_acked_frame_id.load(Ordering::Relaxed);
+                let last_shipped = ctx.last_shipped_frame_id.load(Ordering::Relaxed);
+                if (!ctx.egfx_acks_seen || fid > prev_acked) && fid <= last_shipped {
+                    ctx.last_acked_frame_id.store(fid, Ordering::Relaxed);
+                    ctx.egfx_acks_seen = true;
+                    ctx.last_ack_advance_at = Instant::now();
+                } else {
+                    return;
+                }
                 // Ack-RTT sample for the adaptive controller's queue-delay
                 // signal: time since this exact frame left send_avc420_frame.
                 let (slot_id, shipped_at) =
@@ -4319,7 +4692,13 @@ impl GraphicsPipelineHandler for GfxHandler {
     /// (like `on_frame_ack`), so it only touches ctx — never `server_handle`.
     fn on_qoe_metrics(&mut self, metrics: QoeMetrics) {
         trace!(?metrics, "EGFX on_qoe_metrics");
-        if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+        if let Some(ctx) = self
+            .ctx
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|c| c.conn_id == self.conn_id)
+        {
             let was = ctx.qoe;
             ctx.qoe.record(metrics.time_diff_dr);
             if metrics.time_diff_dr > 0 {
@@ -4395,7 +4774,13 @@ impl GraphicsPipelineHandler for GfxHandler {
         // We can only log our own per-connection view here: the
         // `GraphicsPipelineServer` mutex is held while this callback runs, so we
         // must not lock `server_handle`.
-        if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
+        if let Some(ctx) = self
+            .ctx
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|c| c.conn_id == self.conn_id)
+        {
             debug!(
                 surface_id = ?ctx.surface_id,
                 dims = ?ctx.dims,
@@ -4408,12 +4793,14 @@ impl GraphicsPipelineHandler for GfxHandler {
                 stats.end_video_session();
             }
             ctx.shipped = Arc::new(AtomicU64::new(0));
-            ctx.tcp_dispatch = None;
-            ctx.encoder = None;
+            ctx.tcp_dispatch.retire();
+            ctx.tcp_dispatch = Arc::new(TcpDispatchState::new());
+            ctx.encoder_worker = None;
+            ctx.setup_failed = None;
             ctx.surface_id = None;
             ctx.need_keyframe = true;
         } else {
-            debug!("EGFX on_close: graphics channel closed (no active context)");
+            debug!("EGFX on_close: graphics channel closed (stale or no active context)");
         }
     }
 }
@@ -4625,8 +5012,8 @@ mod tests {
         let table_len = u32::from_le_bytes(payload[..4].try_into()?) as usize;
         let mut remaining = &payload[4 + table_len..];
         let mut types = Vec::new();
-        for entry in payload[4..4 + table_len].chunks_exact(4) {
-            let size = u32::from_le_bytes(entry.try_into()?) as usize;
+        for entry in payload[4..4 + table_len].as_chunks::<4>().0 {
+            let size = u32::from_le_bytes(*entry) as usize;
             let (nal, rest) = remaining.split_at(size);
             assert_eq!(&nal[..4], &[0, 0, 0, 1]);
             types.push((nal[4] >> 1) & 63);
@@ -7393,54 +7780,49 @@ mod tests {
     async fn tcp_dispatch_probe_waits_for_reply_and_ignores_retired_surface() {
         use super::TcpDispatchProbe;
         let gfx = gfx_with_context();
-        let shipped = {
-            let mut guard = gfx.ctx.lock().unwrap();
-            let ctx = guard.as_mut().unwrap();
-            ctx.is_ready = true;
-            ctx.shipped.clone()
-        };
         let stats = Arc::new(crate::stats::SessionStats::default());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         for retire_surface in [false, true] {
-            let mut probe =
-                TcpDispatchProbe::new(tokio::runtime::Handle::current(), Some(stats.clone()), true);
+            let tcp_state = {
+                let mut guard = gfx.ctx.lock().unwrap();
+                let ctx = guard.as_mut().unwrap();
+                ctx.is_ready = true;
+                Arc::clone(&ctx.tcp_dispatch)
+            };
+            let mut probe = TcpDispatchProbe::new(
+                tokio::runtime::Handle::current(),
+                Some(stats.clone()),
+                true,
+                Arc::clone(&tcp_state),
+                Arc::clone(&gfx.egfx_on_udp),
+            );
             let start = probe.sample_start(&gfx.egfx_on_udp).unwrap();
-            probe.enqueue(&tx, gfx.clone(), shipped.clone(), start);
+            probe.enqueue(&tx, start);
             let Some(ironrdp_server::ServerEvent::GetLocalAddr(reply)) = rx.recv().await else {
                 panic!("expected local dispatch marker");
             };
             assert_eq!(stats.tcp_dispatch.sample_count(), u64::from(retire_surface));
             assert!(probe.sample_start(&gfx.egfx_on_udp).is_none());
-            assert_eq!(
-                gfx.ctx
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .tcp_dispatch
-                    .as_ref()
-                    .map(|pending| pending.started),
-                Some(start)
-            );
+            assert!(tcp_state.is_pending());
             if retire_surface {
                 gfx.reset_for_live_resize();
             }
             reply.send(None).unwrap();
-            probe.pending.take().unwrap().await.unwrap();
+            // Wait for the persistent probe worker to drain the reply.
+            for _ in 0..50 {
+                if !probe.in_flight.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(!probe.in_flight.load(Ordering::Acquire));
             assert_eq!(stats.tcp_dispatch.sample_count(), 1);
             if !retire_surface {
                 probe.next_sample = Some(Instant::now() + Duration::from_secs(1));
                 assert!(probe.sample_start(&gfx.egfx_on_udp).is_some());
                 probe.watch_tcp = false;
                 assert!(probe.sample_start(&gfx.egfx_on_udp).is_none());
-                assert!(gfx
-                    .ctx
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .tcp_dispatch
-                    .is_none());
+                assert!(!tcp_state.is_pending());
             }
         }
     }
@@ -7460,13 +7842,16 @@ mod tests {
     async fn assert_stalled_tcp_resumes_capture(
         codec: crate::videotoolbox::PictureCodec,
     ) -> anyhow::Result<()> {
-        use super::{FrameSubmission, TcpDispatchProbe, VideoEncoder, TCP_DISPATCH_STALL};
+        use super::{
+            EncodeWorker, FrameSubmission, TcpDispatchProbe, VideoEncoder, TCP_DISPATCH_STALL,
+        };
         use screencapturekit::cv::CVPixelBuffer;
 
         let mut gfx = gfx_with_context();
         gfx.tcp_max_frame_lag = 2;
-        let encoder = super::Encoder::new_with_codec(320, 240, 60, 4_000_000, 2.0, codec)?;
-        let shipped = {
+        let mut encoder = super::Encoder::new_with_codec(320, 240, 60, 4_000_000, 2.0, codec)?;
+        let out_rx = encoder.take_receiver().expect("encoder receiver");
+        let tcp_state = {
             let mut guard = gfx.ctx.lock().unwrap();
             let ctx = guard.as_mut().unwrap();
             ctx.is_ready = true;
@@ -7474,8 +7859,14 @@ mod tests {
             ctx.need_keyframe = false;
             ctx.surface_id = Some(0);
             ctx.dims = (320, 240);
-            ctx.encoder = Some(VideoEncoder::Avc420(encoder));
-            ctx.shipped.clone()
+            let worker = EncodeWorker::spawn(
+                VideoEncoder::Avc420(encoder),
+                Arc::clone(&gfx.ctx),
+                Arc::clone(&ctx.shipped),
+                Arc::clone(&ctx.encoder_slot),
+            )?;
+            ctx.encoder_worker = Some(worker);
+            Arc::clone(&ctx.tcp_dispatch)
         };
         let pixel = CVPixelBuffer::create(320, 240, u32::from_be_bytes(*b"BGRA"))
             .map_err(|status| anyhow::anyhow!("create BGRA pixel buffer: {status}"))?;
@@ -7486,14 +7877,16 @@ mod tests {
             .expect("writable BGRA pixels")
             .fill(127);
 
-        let mut probe = TcpDispatchProbe::new(tokio::runtime::Handle::current(), None, true);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        probe.enqueue(
-            &tx,
-            gfx.clone(),
-            shipped,
-            Instant::now() - TCP_DISPATCH_STALL,
+        let mut probe = TcpDispatchProbe::new(
+            tokio::runtime::Handle::current(),
+            None,
+            true,
+            Arc::clone(&tcp_state),
+            Arc::clone(&gfx.egfx_on_udp),
         );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Start a probe with an already-elapsed timestamp to trigger the stall gate.
+        probe.enqueue(&tx, Instant::now() - TCP_DISPATCH_STALL);
         let Some(ironrdp_server::ServerEvent::GetLocalAddr(reply)) = rx.recv().await else {
             panic!("expected local dispatch marker");
         };
@@ -7512,9 +7905,8 @@ mod tests {
             assert!(ctx.need_keyframe);
         }
         reply.send(None).unwrap();
-        probe.pending.take().unwrap().await?;
         tokio::time::timeout(
-            Duration::from_millis(50),
+            Duration::from_millis(200),
             gfx.wait_for_tcp_dispatch_resume(),
         )
         .await?;
@@ -7522,16 +7914,19 @@ mod tests {
             gfx.submit_pixel_buffer(&pixel, false, false, true)?,
             FrameSubmission::Submitted
         ));
-        let mut guard = gfx.ctx.lock().unwrap();
-        let ctx = guard.as_mut().unwrap();
-        assert_eq!(ctx.submitted.load(Ordering::Relaxed), 1);
-        assert!(!ctx.need_keyframe);
-        let Some(VideoEncoder::Avc420(encoder)) = ctx.encoder.as_mut() else {
-            panic!("expected 4:2:0 encoder");
+        {
+            let guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_ref().unwrap();
+            assert_eq!(ctx.submitted.load(Ordering::Relaxed), 1);
+            assert!(!ctx.need_keyframe);
+        }
+        let encoded =
+            tokio::task::spawn_blocking(move || out_rx.recv_timeout(Duration::from_secs(2)))
+                .await??;
+        let super::EncodeOutput::Picture(frame) = encoded else {
+            panic!("expected encoded keyframe picture");
         };
-        let frames = encoder.flush()?;
-        assert_eq!(frames.len(), 1);
-        assert!(frames[0].is_keyframe);
+        assert!(frame.is_keyframe);
         Ok(())
     }
 
@@ -7576,6 +7971,14 @@ mod tests {
         }
     }
 
+    fn handler_for(gfx: &Gfx) -> GfxHandler {
+        let conn_id = gfx.ctx.lock().unwrap().as_ref().unwrap().conn_id;
+        GfxHandler {
+            ctx: gfx.ctx.clone(),
+            conn_id,
+        }
+    }
+
     /// The bug (live, 2026-10-01): a Windows App login took 7-11 s between
     /// accept and authentication, all counted as connected time, so blank
     /// recovery ran a reactivation ~0.3 s after the first frame. A slow login
@@ -7591,10 +7994,7 @@ mod tests {
             ctx.client_supports_avc = true;
         }
         let ready_at = Instant::now();
-        GfxHandler {
-            ctx: gfx.ctx.clone(),
-        }
-        .on_ready(&avc_ready());
+        handler_for(&gfx).on_ready(&avc_ready());
 
         let guard = gfx.ctx.lock().unwrap();
         let ctx = guard.as_ref().unwrap();
@@ -7606,9 +8006,10 @@ mod tests {
     }
 
     /// A capabilities re-advertise on a live connection is not a new start:
-    /// restarting the clocks then would push detection back by an arm delay.
+    /// restarting the clocks then would push detection back by an arm delay,
+    /// while the cleared EGFX surface MUST also be reset for H.264 (not only HEVC).
     #[test]
-    fn a_mid_session_ready_keeps_the_connection_clocks() {
+    fn a_mid_session_ready_keeps_the_connection_clocks_and_resets_h264_surface() {
         let gfx = gfx_with_context();
         let started = Instant::now() - Duration::from_secs(10);
         {
@@ -7617,14 +8018,66 @@ mod tests {
             ctx.start_clocks(started);
             ctx.client_supports_avc = true;
             ctx.is_ready = true;
+            ctx.surface_id = Some(0);
+            ctx.need_keyframe = false;
         }
-        GfxHandler {
-            ctx: gfx.ctx.clone(),
-        }
-        .on_ready(&avc_ready());
+        handler_for(&gfx).on_ready(&avc_ready());
 
         let guard = gfx.ctx.lock().unwrap();
-        assert_eq!(clocks(guard.as_ref().unwrap()), [started; 11]);
+        let ctx = guard.as_ref().unwrap();
+        assert_eq!(clocks(ctx), [started; 11]);
+        assert_eq!(
+            ctx.surface_id, None,
+            "H.264 surface must reset on re-advertise"
+        );
+        assert!(ctx.need_keyframe);
+    }
+
+    #[test]
+    fn stale_handler_on_close_does_not_destroy_newer_connection() {
+        let gfx = gfx_with_context();
+        let mut stale = handler_for(&gfx);
+        // Second connection replaces the active context.
+        assert!(gfx.build_server_with_handle().is_some());
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            ctx.is_ready = true;
+            ctx.surface_id = Some(0);
+        }
+        // Old connection's on_close must be ignored.
+        stale.on_close();
+        let guard = gfx.ctx.lock().unwrap();
+        let ctx = guard.as_ref().unwrap();
+        assert!(ctx.is_ready);
+        assert_eq!(ctx.surface_id, Some(0));
+    }
+
+    #[test]
+    fn on_frame_ack_rejects_regressive_and_future_ids() {
+        let gfx = gfx_with_context();
+        let mut handler = handler_for(&gfx);
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            ctx.is_ready = true;
+            ctx.last_shipped_frame_id.store(5, Ordering::Relaxed);
+        }
+        // Forged future id (> last_shipped) must be ignored.
+        handler.on_frame_ack(99, 0, 1);
+        {
+            let guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_ref().unwrap();
+            assert!(!ctx.egfx_acks_seen);
+            assert_eq!(ctx.last_acked_frame_id.load(Ordering::Relaxed), 0);
+        }
+        // Valid ack advances; regressive/duplicate ack does not regress.
+        handler.on_frame_ack(4, 0, 4);
+        handler.on_frame_ack(2, 0, 2);
+        let guard = gfx.ctx.lock().unwrap();
+        let ctx = guard.as_ref().unwrap();
+        assert!(ctx.egfx_acks_seen);
+        assert_eq!(ctx.last_acked_frame_id.load(Ordering::Relaxed), 4);
     }
 
     /// A declined (no-AVC) client never goes ready, so its clocks are left alone.
@@ -7638,10 +8091,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .start_clocks(built);
-        GfxHandler {
-            ctx: gfx.ctx.clone(),
-        }
-        .on_ready(&avc_ready()); // client_supports_avc is false: declined
+        handler_for(&gfx).on_ready(&avc_ready()); // client_supports_avc is false: declined
 
         let guard = gfx.ctx.lock().unwrap();
         let ctx = guard.as_ref().unwrap();
@@ -7664,18 +8114,12 @@ mod tests {
             .as_mut()
             .unwrap()
             .client_supports_avc = true;
-        GfxHandler {
-            ctx: gfx.ctx.clone(),
-        }
-        .on_ready(&avc_ready());
+        handler_for(&gfx).on_ready(&avc_ready());
         assert!(gfx.pipeline_ready());
         assert!(!gfx.pipeline_pending());
 
         let declined = gfx_with_context();
-        GfxHandler {
-            ctx: declined.ctx.clone(),
-        }
-        .on_ready(&avc_ready()); // no AVC
+        handler_for(&declined).on_ready(&avc_ready()); // no AVC
         assert!(!declined.pipeline_ready());
         assert!(!declined.pipeline_pending());
 

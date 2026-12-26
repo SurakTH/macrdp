@@ -70,6 +70,18 @@ static inline uint64_t macrdp_now_ns(void) {
     return mach_absolute_time() * tb.numer / tb.denom;
 }
 
+// Opt-in verbose per-transfer tracing (`MACRDP_USB_TRACE=1`). Cached once so
+// bulk/isoch hot paths avoid thousands of synchronous NSLog writes per second.
+static BOOL macrdp_usb_trace_enabled(void) {
+    static BOOL enabled = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const char *v = getenv("MACRDP_USB_TRACE");
+        enabled = (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0);
+    });
+    return enabled;
+}
+
 // USB standard request / descriptor-type constants.
 enum {
     kUsbDirDeviceToHost   = 0x80,
@@ -170,7 +182,8 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
 // -----------------------------------------------------------------------------
 
 @interface MacrdpUsbController : NSObject
-@property(nonatomic, strong) IOUSBHostControllerInterface *interface;
+@property(atomic, strong) IOUSBHostControllerInterface *interface;
+@property(atomic, strong) dispatch_queue_t interfaceQueue;
 // deviceAddress -> device state machine
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, IOUSBHostCIDeviceStateMachine *> *devices;
 // (deviceAddress<<8 | endpointAddress) -> endpoint state machine
@@ -211,6 +224,7 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *pendingOutData;
 @property(nonatomic, assign) void *cbCtx;
 @property(nonatomic, assign) BOOL portConnected;
+@property(nonatomic, assign) BOOL stopped;
 @end
 
 @implementation MacrdpUsbController
@@ -447,6 +461,9 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
 }
 
 - (void)handleCommand:(const IOUSBHostCIMessage *)command {
+    if (self.stopped) {
+        return;
+    }
     uint32_t type = msg_type(command);
     if (type >= IOUSBHostCIMessageTypeControllerPowerOn && type <= IOUSBHostCIMessageTypeControllerFrameNumber) {
         [self handleControllerCommand:command type:type];
@@ -618,14 +635,18 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
         return;
     }
     if (isIn) {
-        NSLog(@"[usb2] bulk IN forwarded token=%llu ep=0x%02lx len=%lu",
-              token, (unsigned long)epAddr, (unsigned long)bufLen);
+        if (macrdp_usb_trace_enabled()) {
+            NSLog(@"[usb2] bulk IN forwarded token=%llu ep=0x%02lx len=%lu",
+                  token, (unsigned long)epAddr, (unsigned long)bufLen);
+        }
         self.bulkCb(self.cbCtx, token, (uint32_t)epAddr, 1, NULL, (uint32_t)bufLen);
     } else {
         const void *buf = (const void *)(uintptr_t)msg->data1;
         NSData *data = (buf != NULL && bufLen > 0) ? [NSData dataWithBytes:buf length:bufLen] : [NSData data];
-        NSLog(@"[usb2] bulk OUT forwarded token=%llu ep=0x%02lx len=%lu",
-              token, (unsigned long)epAddr, (unsigned long)bufLen);
+        if (macrdp_usb_trace_enabled()) {
+            NSLog(@"[usb2] bulk OUT forwarded token=%llu ep=0x%02lx len=%lu",
+                  token, (unsigned long)epAddr, (unsigned long)bufLen);
+        }
         self.bulkCb(self.cbCtx, token, (uint32_t)epAddr, 0, data.bytes, (uint32_t)data.length);
     }
 }
@@ -639,12 +660,15 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
                        status:(IOUSBHostCIMessageStatus)status {
     // Copy the answer now — the caller's buffer may be transient.
     NSData *data = (bytes != NULL && len > 0) ? [NSData dataWithBytes:bytes length:len] : nil;
-    dispatch_queue_t queue = self.interface.queue;
+    dispatch_queue_t queue = self.interfaceQueue;
     if (queue == nil) {
         NSLog(@"[usb2] completion token=%llu: no interface queue (torn down?)", token);
         return;
     }
     dispatch_async(queue, ^{
+        if (self.stopped) {
+            return;
+        }
         // Read-ahead prefetch completion? Route it ahead of the tied tokenMap —
         // these reads are not bound to a specific ring TRB; their bytes are
         // buffered in sequence order and fed to ring TRBs as they present.
@@ -717,8 +741,10 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
             NSLog(@"[usb2] async enqueueTransferCompletion token=%llu failed: %@", token, e);
             return;
         }
-        NSLog(@"[usb2] transfer completed token=%llu moved=%lu status=%ld",
-              token, (unsigned long)moved, (long)status);
+        if (macrdp_usb_trace_enabled()) {
+            NSLog(@"[usb2] transfer completed token=%llu moved=%lu status=%ld",
+                  token, (unsigned long)moved, (long)status);
+        }
         // Drain the STATUS stage + any further transfers now that the ring advanced.
         [self walkEndpoint:p.endpointKey];
     });
@@ -799,7 +825,7 @@ static const uint32_t kStreamMinReadLen = 512;
         return;
     }
     NSUInteger epAddr = [key unsignedIntegerValue] & 0xff;
-    while (s.inFlight + (NSInteger)s.fifo.count < self.prefetchDepth) {
+    while (s.inFlight + (NSInteger)s.fifo.count + (NSInteger)s.reorder.count < self.prefetchDepth) {
         uint64_t token = ++self.nextToken;
         MacrdpPrefetchRead *pr = [MacrdpPrefetchRead new];
         pr.endpointKey = key;
@@ -1187,6 +1213,9 @@ static const uint32_t kStreamMinReadLen = 512;
 }
 
 - (void)handleDoorbell:(IOUSBHostCIDoorbell)doorbell {
+    if (self.stopped) {
+        return;
+    }
     NSUInteger addr = (doorbell & IOUSBHostCIDoorbellDeviceAddress) >> IOUSBHostCIDoorbellDeviceAddressPhase;
     NSUInteger epAddr = (doorbell & IOUSBHostCIDoorbellEndpointAddress) >> IOUSBHostCIDoorbellEndpointAddressPhase;
     NSNumber *key = [self endpointKeyForDevice:addr endpoint:epAddr];
@@ -1248,18 +1277,45 @@ static const uint32_t kStreamMinReadLen = 512;
     if (iface == nil) {
         return NO;
     }
+    self.interfaceQueue = iface.queue;
     self.interface = iface;
     [self startStreamWatchdog];   // recovers a bulk-IN stream whose completions go silent
     return YES;
 }
 
 - (void)stop {
-    if (self.streamWatchdog != nil) {
-        dispatch_source_cancel(self.streamWatchdog);
-        self.streamWatchdog = nil;
+    IOUSBHostControllerInterface *iface = self.interface;
+    dispatch_queue_t queue = self.interfaceQueue;
+    if (queue != nil) {
+        // Mark stopped and tear down state on the interface's serial queue so
+        // any in-flight completion, watchdog tick, command, or doorbell handler
+        // finishes before `[iface destroy]` invalidates ring buffers.
+        dispatch_sync(queue, ^{
+            self.stopped = YES;
+            if (self.streamWatchdog != nil) {
+                dispatch_source_cancel(self.streamWatchdog);
+                self.streamWatchdog = nil;
+            }
+            self.controlInCb = NULL;
+            self.controlOutCb = NULL;
+            self.bulkCb = NULL;
+            self.cbCtx = NULL;
+            [self.bulkStreams removeAllObjects];
+            [self.prefetchReads removeAllObjects];
+            [self.tokenMap removeAllObjects];
+            [self.pendingByEndpoint removeAllObjects];
+            [self.endpoints removeAllObjects];
+        });
+    } else {
+        self.stopped = YES;
+        if (self.streamWatchdog != nil) {
+            dispatch_source_cancel(self.streamWatchdog);
+            self.streamWatchdog = nil;
+        }
     }
-    [self.interface destroy];
+    [iface destroy];
     self.interface = nil;
+    self.interfaceQueue = nil;
 }
 
 // Safety net: a resumed dispatch source released without a prior cancel crashes.

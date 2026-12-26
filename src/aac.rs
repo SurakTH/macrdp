@@ -54,6 +54,7 @@ pub struct AacEncoder {
     converter: ffi::AudioConverterRef,
     channels: u16,
     sample_rate: u32,
+    scratch: Vec<u8>,
 }
 
 impl AacEncoder {
@@ -106,6 +107,7 @@ impl AacEncoder {
             converter,
             channels,
             sample_rate,
+            scratch: vec![0u8; 4096],
         };
 
         // Set the target bitrate. Non-fatal if it's rejected — the converter
@@ -162,9 +164,9 @@ impl AacEncoder {
         };
 
         let mut packets: Vec<Vec<u8>> = Vec::new();
-        // AAC-LC stereo at our bitrates is well under 1 KiB/packet; 4 KiB is a
-        // generous ceiling reused for every pull.
-        let mut out = vec![0u8; 4096];
+        // AAC-LC stereo at our bitrates is well under 1 KiB/packet; reuse the
+        // preallocated 4 KiB scratch buffer on every pull (zero per-10ms alloc).
+        let out = &mut self.scratch;
 
         loop {
             let mut num_packets: u32 = 1;
@@ -206,16 +208,36 @@ impl AacEncoder {
             if num_packets == 0 {
                 break;
             }
+            let Ok(start) = usize::try_from(pkt_desc.m_start_offset) else {
+                bail!(
+                    "AudioConverter returned negative start offset ({})",
+                    pkt_desc.m_start_offset
+                );
+            };
             let size = pkt_desc.m_data_byte_size as usize;
             let size = if size == 0 {
                 buffer_list.m_buffers[0].m_data_byte_size as usize
             } else {
                 size
             };
-            packets.push(out[..size].to_vec());
+            let Some(end) = start.checked_add(size).filter(|&end| end <= out.len()) else {
+                bail!("AudioConverter returned out-of-bounds packet ({start}..+{size})");
+            };
+            packets.push(out[start..end].to_vec());
         }
 
         Ok(packets)
+    }
+
+    /// Clear any buffered pre-gap PCM inside `AudioConverter` across stream
+    /// restarts or manual A/V resync so pre-gap audio cannot stitch onto fresh
+    /// samples and cause clicks.
+    pub fn reset(&mut self) {
+        if !self.converter.is_null() {
+            unsafe {
+                let _ = ffi::AudioConverterReset(self.converter);
+            }
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -352,6 +374,8 @@ mod ffi {
         ) -> c_int;
 
         pub fn AudioConverterDispose(in_audio_converter: AudioConverterRef) -> c_int;
+
+        pub fn AudioConverterReset(in_audio_converter: AudioConverterRef) -> c_int;
 
         pub fn AudioConverterSetProperty(
             in_audio_converter: AudioConverterRef,

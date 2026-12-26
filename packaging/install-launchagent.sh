@@ -31,10 +31,25 @@ else
     echo "==> keeping existing $CONFIG"
 fi
 
-# 2. Render the LaunchAgent plist from the template.
+# 2. Render the LaunchAgent plist from the template via plistlib so XML
+#    metacharacters in paths ($HOME, $APP_DIR, $LABEL) are escaped safely.
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-sed -e "s#__LABEL__#$LABEL#g" -e "s#__APP_DIR__#$APP_DIR#g" -e "s#__HOME__#$HOME#g" \
-    "$PKG_DIR/launchagent.plist.template" > "$PLIST"
+python3 - "$PKG_DIR/launchagent.plist.template" "$PLIST" "$LABEL" "$APP_DIR" "$HOME" <<'PYPLIST'
+import plistlib, sys
+template_path, out_path, label, app_dir, home = sys.argv[1:6]
+with open(template_path, 'rb') as f:
+    spec = plistlib.load(f)
+def replace_strings(obj):
+    if isinstance(obj, str):
+        return obj.replace('__LABEL__', label).replace('__APP_DIR__', app_dir).replace('__HOME__', home)
+    if isinstance(obj, list):
+        return [replace_strings(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: replace_strings(v) for k, v in obj.items()}
+    return obj
+with open(out_path, 'wb') as f:
+    plistlib.dump(replace_strings(spec), f)
+PYPLIST
 echo "==> wrote $PLIST"
 
 # 3. (Re)bootstrap the agent. `bootstrap` immediately after `bootout` can fail

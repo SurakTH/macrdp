@@ -46,17 +46,27 @@
 // and is written up in docs/macos-gotchas.md.
 
 import Cocoa
+import Darwin
 
-let SHIELD_PORT: UInt16 = {
-    if let s = ProcessInfo.processInfo.environment["MACRDP_SHIELD_PORT"],
-       let v = UInt16(s) {
-        return v
+let SHIELD_SOCKET_PATH: String = {
+    if let s = ProcessInfo.processInfo.environment["MACRDP_SHIELD_SOCKET"], !s.isEmpty {
+        return s
     }
-    return 40244
+    FileHandle.standardError.write("macrdpshield: MACRDP_SHIELD_SOCKET is not set — exiting\n".data(using: .utf8)!)
+    exit(1)
 }()
 
 let PARENT_PID: Int32? = ProcessInfo.processInfo.environment["MACRDP_SHIELD_PARENT"]
     .flatMap { Int32($0) }
+
+let MAX_EXCLUDE_COUNT = 32
+let COMMAND_DEADLINE_SECS: Double = 5.0
+
+func monotonicNow() -> Double {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return Double(ts.tv_sec) + Double(ts.tv_nsec) / 1_000_000_000.0
+}
 
 func logLine(_ s: String) {
     FileHandle.standardError.write("macrdpshield: \(s)\n".data(using: .utf8)!)
@@ -186,66 +196,93 @@ final class IpcServer {
     }
 
     private func run() {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        signal(SIGPIPE, SIG_IGN)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            logLine("socket() failed — exiting")
+            logLine("socket(AF_UNIX) failed — exiting")
             exit(1)
         }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = SHIELD_PORT.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(SHIELD_SOCKET_PATH.utf8)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        guard !pathBytes.isEmpty && pathBytes.count <= maxPathLen else {
+            logLine("socket path too long (\(pathBytes.count) > \(maxPathLen)) — exiting")
+            close(fd)
+            exit(1)
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for i in 0..<pathBytes.count {
+                raw[i] = pathBytes[i]
+            }
+        }
+        _ = unlink(SHIELD_SOCKET_PATH)
 
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        // EXIT, don't limp on. A helper that stays alive with no listener is
-        // worse than no helper at all: macrdp's connect would land on whatever
-        // process DID get the port (a stale helper from a previous run, or a
-        // squatter), its write would succeed, and macrdp would report a
-        // successfully shielded desktop that is in fact fully visible. Exiting
-        // makes the failure loud — macrdp's connect then fails outright.
         guard bound == 0 else {
-            logLine("bind(127.0.0.1:\(SHIELD_PORT)) failed — port already in use? exiting")
+            logLine("bind(\(SHIELD_SOCKET_PATH)) failed: \(String(cString: strerror(errno))) — exiting")
+            close(fd)
+            exit(1)
+        }
+        guard chmod(SHIELD_SOCKET_PATH, 0o600) == 0 else {
+            logLine("chmod 0600 on \(SHIELD_SOCKET_PATH) failed — exiting")
+            _ = unlink(SHIELD_SOCKET_PATH)
             close(fd)
             exit(1)
         }
         guard listen(fd, 4) == 0 else {
             logLine("listen() failed — exiting")
+            _ = unlink(SHIELD_SOCKET_PATH)
             close(fd)
             exit(1)
         }
-        logLine("listening on 127.0.0.1:\(SHIELD_PORT)")
+        logLine("listening on \(SHIELD_SOCKET_PATH)")
 
+        let myUid = geteuid()
         while true {
             let conn = accept(fd, nil, nil)
-            if conn < 0 { continue }
-            // Bound every blocking recv on this connection. Without it, ONE
-            // peer that connects and never writes (a port scanner, a stray nc,
-            // or macrdp SIGKILLed between connect and write) wedges this
-            // single-threaded accept loop forever — and because the kernel
-            // still completes handshakes into the backlog, macrdp's later
-            // SHOW/HIDE would appear to succeed while nothing ever applied.
-            var tv = timeval(tv_sec: 5, tv_usec: 0)
-            setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            if conn < 0 {
+                if errno == EBADF || errno == EINVAL {
+                    logLine("listen fd closed/invalid — exiting")
+                    exit(1)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+                continue
+            }
+            var peerUid: uid_t = 0
+            var peerGid: gid_t = 0
+            guard getpeereid(conn, &peerUid, &peerGid) == 0 && peerUid == myUid else {
+                logLine("rejected peer with mismatched UID")
+                close(conn)
+                continue
+            }
+            var one: Int32 = 1
+            setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var rtv = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+            var stv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &stv, socklen_t(MemoryLayout<timeval>.size))
             serve(conn)
             close(conn)
         }
     }
 
-    private func readFull(_ fd: Int32, _ count: Int) -> [UInt8]? {
+    private func readFull(_ fd: Int32, _ count: Int, deadline: Double) -> [UInt8]? {
+        if count == 0 { return [] }
         var buf = [UInt8](repeating: 0, count: count)
         var got = 0
         while got < count {
+            if monotonicNow() > deadline { return nil }
             let n = buf.withUnsafeMutableBytes { raw -> Int in
                 recv(fd, raw.baseAddress!.advanced(by: got), count - got, 0)
             }
-            if n <= 0 { return nil }  // EOF, error, or the recv timeout above
+            if n <= 0 { return nil }
             got += n
         }
         return buf
@@ -267,14 +304,19 @@ final class IpcServer {
 
     private func serve(_ conn: Int32) {
         while true {
-            guard let op = readFull(conn, 1) else { return }
+            let deadline = monotonicNow() + COMMAND_DEADLINE_SECS
+            guard let op = readFull(conn, 1, deadline: deadline) else { return }
             switch op[0] {
             case 1:  // SHOW
-                guard let head = readFull(conn, 2) else { return }
+                guard let head = readFull(conn, 2, deadline: deadline) else { return }
                 let count = Int(be16(head, 0))
+                guard count <= MAX_EXCLUDE_COUNT else {
+                    logLine("SHOW rejected: exclude_count \(count) exceeds \(MAX_EXCLUDE_COUNT)")
+                    return
+                }
                 var ids = Set<CGDirectDisplayID>()
                 for _ in 0..<count {
-                    guard let raw = readFull(conn, 4) else { return }
+                    guard let raw = readFull(conn, 4, deadline: deadline) else { return }
                     ids.insert(CGDirectDisplayID(be32(raw, 0)))
                 }
                 reply(conn, count: emit(.show(ids)))
@@ -308,6 +350,7 @@ func watchParent(_ pid: Int32) {
         while true {
             if kill(pid, 0) != 0 {
                 logLine("parent \(pid) is gone — exiting")
+                _ = unlink(SHIELD_SOCKET_PATH)
                 exit(0)
             }
             Thread.sleep(forTimeInterval: 1.0)

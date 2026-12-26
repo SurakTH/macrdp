@@ -15,6 +15,7 @@ mod auth;
 mod auth_guard;
 mod auth_status;
 mod avc444;
+mod bitmap_damage;
 mod camera;
 mod capture;
 #[cfg(any(target_os = "macos", test))]
@@ -961,7 +962,7 @@ struct Args {
 #[cfg(target_os = "macos")]
 fn prevent_sleep() {
     let pid = std::process::id().to_string();
-    let res = std::process::Command::new("caffeinate")
+    let res = std::process::Command::new("/usr/bin/caffeinate")
         .args(["-dimsu", "-w", &pid])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1026,6 +1027,54 @@ fn locate_shield_helper() -> Option<std::path::PathBuf> {
     dev.filter(|p| p.is_file())
 }
 
+/// Ensure the per-process private `0700` IPC directory exists (non-symlink,
+/// owned by `geteuid()`) for local `AF_UNIX` helper sockets (`macrdpshield`,
+/// `macrdphud`), staying well under macOS's 104-byte `sun_path` limit.
+#[cfg(target_os = "macos")]
+fn private_helper_ipc_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let pid = std::process::id();
+    let candidate = std::env::temp_dir().join(format!("macrdp-ipc-{pid}"));
+    // Reserve ~24 bytes for `/shield-9999.sock` within the 104-byte sun_path cap.
+    let dir = if candidate.as_os_str().len() <= 76 {
+        candidate
+    } else {
+        // SAFETY: geteuid cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/macrdp-ipc-{uid}-{pid}"))
+    };
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(anyhow!("IPC dir {} is not a real directory", dir.display()));
+            }
+            // SAFETY: geteuid cannot fail.
+            let my_uid = unsafe { libc::geteuid() };
+            if meta.uid() != my_uid {
+                return Err(anyhow!(
+                    "IPC dir {} is not owned by current user",
+                    dir.display()
+                ));
+            }
+            if meta.permissions().mode() & 0o777 != 0o700 {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(dir)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_helper_ipc_dir() {
+    let pid = std::process::id();
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("macrdp-ipc-{pid}")));
+    let uid = unsafe { libc::geteuid() };
+    let _ = std::fs::remove_dir_all(format!("/tmp/macrdp-ipc-{uid}-{pid}"));
+}
+
 /// Spawn the shield helper. Unlike the HUD helper (cosmetic, so a miss is a
 /// warning), this one is **required** for `--shield-primary`: without it there is
 /// nothing to blank the panel with, so a miss is a hard error and the server
@@ -1033,6 +1082,9 @@ fn locate_shield_helper() -> Option<std::path::PathBuf> {
 /// desktop.
 #[cfg(target_os = "macos")]
 fn spawn_shield_helper() -> Result<std::process::Child> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SHIELD_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let path = locate_shield_helper().ok_or_else(|| {
         anyhow!(
             "--shield-primary needs the macrdpshield helper, which was not found. \
@@ -1041,11 +1093,14 @@ fn spawn_shield_helper() -> Result<std::process::Child> {
              fully visible while the session claims to be headless."
         )
     })?;
+    let ipc_dir = private_helper_ipc_dir()?;
+    let seq = SHIELD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sock_path = ipc_dir.join(format!("shield-{seq}.sock"));
+    shield::set_socket_path(sock_path.clone());
+
     let mut cmd = std::process::Command::new(&path);
     cmd.env("MACRDP_SHIELD_PARENT", std::process::id().to_string());
-    if let Some(port) = std::env::var_os("MACRDP_SHIELD_PORT") {
-        cmd.env("MACRDP_SHIELD_PORT", port);
-    }
+    cmd.env("MACRDP_SHIELD_SOCKET", &sock_path);
     // stderr is INHERITED, not nulled (the HUD helper nulls all three). Every
     // helper-side diagnostic — bind failure, a display it could not shield, the
     // achieved count — goes to stderr, and nulling it made macrdp structurally
@@ -1060,13 +1115,15 @@ fn spawn_shield_helper() -> Result<std::process::Child> {
     info!(
         shield_pid = child.id(),
         helper = %path.display(),
+        socket = %sock_path.display(),
         "shield helper spawned"
     );
     Ok(child)
 }
 
-/// Spawn the app-switcher HUD helper. Passes the loopback port and our pid (so it
-/// self-exits if we die). Returns the child handle to hold for our lifetime.
+/// Spawn the app-switcher HUD helper. Passes a private `AF_UNIX` socket path
+/// and our pid (so it self-exits if we die). Returns the child handle to hold
+/// for our lifetime.
 #[cfg(target_os = "macos")]
 fn spawn_hud_helper() -> Option<std::process::Child> {
     let Some(path) = locate_hud_helper() else {
@@ -1077,17 +1134,30 @@ fn spawn_hud_helper() -> Option<std::process::Child> {
         );
         return None;
     };
+    let ipc_dir = match private_helper_ipc_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            warn!("could not create private IPC dir for macrdphud: {e}");
+            return None;
+        }
+    };
+    let sock_path = ipc_dir.join("hud.sock");
+    switcher_hud::set_socket_path(sock_path.clone());
+
     let mut cmd = std::process::Command::new(&path);
     cmd.env("MACRDP_HUD_PARENT", std::process::id().to_string());
-    if let Some(port) = std::env::var_os("MACRDP_HUD_PORT") {
-        cmd.env("MACRDP_HUD_PORT", port);
-    }
+    cmd.env("MACRDP_HUD_SOCKET", &sock_path);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     match cmd.spawn() {
         Ok(child) => {
-            info!(hud_pid = child.id(), helper = %path.display(), "app-switcher HUD helper spawned");
+            info!(
+                hud_pid = child.id(),
+                helper = %path.display(),
+                socket = %sock_path.display(),
+                "app-switcher HUD helper spawned"
+            );
             Some(child)
         }
         Err(e) => {
@@ -1440,14 +1510,28 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     // if any character can't be produced on this Mac's active layout, bail
     // without typing rather than submit a partial/wrong password (which
     // would shake the field and burn one of macOS's 3 free PAM attempts).
+    // Store the keystroke sequence in a Zeroize-on-drop buffer so password
+    // keycodes don't linger in heap memory after unlock.
+    struct ZeroizedKeyPlan(Vec<(u16, u8, u8)>);
+    impl Drop for ZeroizedKeyPlan {
+        fn drop(&mut self) {
+            use zeroize::Zeroize;
+            for (vk, shift, opt) in &mut self.0 {
+                vk.zeroize();
+                shift.zeroize();
+                opt.zeroize();
+            }
+        }
+    }
+
     let Some(mut layout) = keyboard_layout::KeyboardLayout::current() else {
         warn!("auto-unlock: could not read the Mac's active keyboard layout — skipping");
         return AutoUnlockOutcome::SkippedUnsafe;
     };
     let map = layout.reverse_map();
-    let mut plan: Vec<(u16, bool, bool)> = Vec::with_capacity(password.len());
+    let mut plan = ZeroizedKeyPlan(Vec::with_capacity(password.len()));
     for ch in password.chars() {
-        let Some(&keystroke) = map.get(&ch) else {
+        let Some(&(vk, shift, opt)) = map.get(&ch) else {
             // Deliberately does NOT log the character — it's password material.
             warn!(
                 "auto-unlock: a password character has no keystroke on the Mac's \
@@ -1456,7 +1540,7 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
             );
             return AutoUnlockOutcome::SkippedUnsafe;
         };
-        plan.push(keystroke);
+        plan.0.push((vk, u8::from(shift), u8::from(opt)));
     }
 
     // Wake/focus the field BEFORE typing. LIVE-TESTED 2026-08-28 (round 5):
@@ -1478,16 +1562,40 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
             }
         }
     };
+    let check_still_locked = || -> Option<AutoUnlockOutcome> {
+        match virtual_display::screen_is_locked() {
+            Some(true) => None,
+            Some(false) => {
+                use std::sync::atomic::Ordering as AtomicOrdering;
+                AUTO_UNLOCK_SUBMISSIONS.store(0, AtomicOrdering::SeqCst);
+                AUTO_UNLOCK_GAVE_UP.store(false, AtomicOrdering::SeqCst);
+                warn!("auto-unlock: screen unlocked mid-sequence — aborting synthetic typing");
+                Some(AutoUnlockOutcome::Unlocked)
+            }
+            None => {
+                warn!(
+                    "auto-unlock: lost lock-state signal mid-sequence — aborting synthetic typing"
+                );
+                Some(AutoUnlockOutcome::SkippedUnsafe)
+            }
+        }
+    };
     post_flags(CGEventFlags::CGEventFlagShift);
     post_flags(CGEventFlags::empty());
     std::thread::sleep(std::time::Duration::from_millis(250));
+    if let Some(outcome) = check_still_locked() {
+        return outcome;
+    }
 
     // Clear anything the wake (or a previous rejected attempt) may have left
     // behind, so a stray character can't corrupt the password we're about to
     // type. Backspace on an empty field is a harmless no-op, which is why
     // this is safe to do unconditionally.
     const VK_DELETE: u16 = 0x33;
-    for _ in 0..(plan.len() + 4).min(64) {
+    for _ in 0..(plan.0.len() + 4).min(64) {
+        if let Some(outcome) = check_still_locked() {
+            return outcome;
+        }
         if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), VK_DELETE, true) {
             down.post(CGEventTapLocation::HID);
         }
@@ -1497,6 +1605,9 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     std::thread::sleep(std::time::Duration::from_millis(150));
+    if let Some(outcome) = check_still_locked() {
+        return outcome;
+    }
 
     // Type it as real per-character keycode events. LIVE-TESTED 2026-08-28:
     // a single bulk `set_string_from_utf16_unchecked` event fills the field
@@ -1519,8 +1630,15 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
         }
         f
     };
-    for (vk, shift, option) in &plan {
-        let (shift, option) = (*shift, *option);
+    for &(vk, shift_b, option_b) in &plan.0 {
+        let shift = shift_b != 0;
+        let option = option_b != 0;
+        if let Some(outcome) = check_still_locked() {
+            if shift_held || option_held {
+                post_flags(CGEventFlags::empty());
+            }
+            return outcome;
+        }
         if shift != shift_held || option != option_held {
             post_flags(flags_for(shift, option));
             shift_held = shift;
@@ -1528,11 +1646,11 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         let flags = flags_for(shift, option);
-        if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), *vk, true) {
+        if let Ok(down) = CGEvent::new_keyboard_event(source.clone(), vk, true) {
             down.set_flags(flags);
             down.post(CGEventTapLocation::HID);
         }
-        if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), *vk, false) {
+        if let Ok(up) = CGEvent::new_keyboard_event(source.clone(), vk, false) {
             up.set_flags(flags);
             up.post(CGEventTapLocation::HID);
         }
@@ -1580,6 +1698,9 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     const RETURN_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
     const UNLOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
     loop {
+        if let Some(outcome) = check_still_locked() {
+            return outcome;
+        }
         if !try_reserve_submission(&AUTO_UNLOCK_SUBMISSIONS, AUTO_UNLOCK_MAX_SUBMISSIONS) {
             tracing::debug!(
                 "auto-unlock: submission budget exhausted — stopping without a \
@@ -1694,8 +1815,8 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         was_zero = true;
                         continue;
                     }
-                    match install(vd_id) {
-                        Ok(ovr) => {
+                    match tokio::task::spawn_blocking(move || install(vd_id)).await {
+                        Ok(Ok(ovr)) => {
                             installed_at = Some(Instant::now());
                             if label == "primary" {
                                 info!(
@@ -1710,7 +1831,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                                      virtual display"
                                 );
                             }
-                            *slot.lock().expect("overlay mutex poisoned") = Some(ovr);
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ovr);
                             // (--restore-windows-on-disconnect) Auto-gather any
                             // windows stranded on the built-in panel (e.g. swept
                             // there by a previous disconnect) onto the virtual
@@ -1779,10 +1900,11 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                                 });
                             }
                         }
-                        Err(e) => warn!(
+                        Ok(Err(e)) => warn!(
                             label,
                             "could not engage headless overlay on client connect: {e:#}"
                         ),
+                        Err(e) => warn!(label, "headless overlay install task panicked: {e}"),
                     }
                 }
                 (false, true) => {
@@ -1828,10 +1950,13 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                     if tracker.count.load(Ordering::SeqCst) > 0 {
                         continue;
                     }
-                    if let Some(ovr) = slot.lock().expect("overlay mutex poisoned").take() {
+                    let ovr = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(ovr) = ovr {
                         // Drop runs the actual restore + emits its own
-                        // success/warn logs; don't claim a result here.
-                        drop(ovr);
+                        // success/warn logs; offload off the Tokio runtime so
+                        // display reconfiguration / shield teardown never stalls
+                        // the async reactor.
+                        let _ = tokio::task::spawn_blocking(move || drop(ovr)).await;
                         installed_at = None;
                         info!(label, "last RDP client disconnected");
 
@@ -2030,6 +2155,36 @@ fn main() -> Result<()> {
             std::process::exit(virtual_display::run_select_mode_helper(&spec));
         }
     }
+
+    // Parse CLI + `--config` and apply all process environment overrides
+    // strictly BEFORE building the multi-threaded Tokio runtime so
+    // `std::env::set_var` is guaranteed single-threaded (no POSIX getenv UB).
+    let mut args = Args::parse();
+    let status_dir: Option<PathBuf> = args
+        .config
+        .as_deref()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| default_cert_dir().ok());
+    if let Some(cfg_path) = args.config.clone() {
+        let (parsed, env_overrides) = args_from_config_with_env(&cfg_path)?;
+        for (env_var, val) in env_overrides {
+            std::env::set_var(env_var, val);
+        }
+        args = parsed;
+    }
+    if args.enable_lossy_audio {
+        std::env::set_var("MACRDP_UDP_OFFER_FECL", "1");
+        std::env::set_var("MACRDP_UDP_LOSSY_DELIVERY", "1");
+        std::env::set_var("MACRDP_UDP_LOSSY_AUDIO_DUP", "1");
+    }
+
+    // Research spike (Phase-1b USB-redirection go/no-go): run the UserHCI probe
+    // and exit before any server/auth/capture setup. Requires the signed+
+    // provisioned entitled build; see src/usb_redirect/.
+    if args.usb_spike {
+        std::process::exit(usb_redirect::run_spike());
+    }
+
     // Build the tokio runtime explicitly so every worker thread starts
     // at boosted QoS (see `boost_thread_qos`). `#[tokio::main]`'s
     // generated runtime gives us no hook for this. Crucially: the main
@@ -2042,7 +2197,7 @@ fn main() -> Result<()> {
             boost_thread_qos();
         })
         .build()?;
-    rt.block_on(async_main())
+    rt.block_on(async_main(args, status_dir))
 }
 
 /// Translate a `config.env` (plain `key=value`, the format the menu-bar
@@ -2077,7 +2232,12 @@ fn parse_max_client_size(spec: &str) -> Result<(u16, u16), String> {
     Ok((parse_dim(w, "width")?, parse_dim(h, "height")?))
 }
 
+#[cfg(test)]
 fn args_from_config(path: &Path) -> Result<Args> {
+    args_from_config_with_env(path).map(|(args, _)| args)
+}
+
+fn args_from_config_with_env(path: &Path) -> Result<(Args, Vec<(&'static str, String)>)> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
 
@@ -2380,6 +2540,7 @@ fn args_from_config(path: &Path) -> Result<Args> {
     // friendly config.env keys to their MACRDP_* env vars here so menu-bar /
     // LaunchAgent users can tune them via config.env without editing the
     // plist's EnvironmentVariables. Unset keys keep the on-by-default defaults.
+    let mut env_overrides: Vec<(&'static str, String)> = Vec::new();
     for (cfg_key, env_var) in [
         ("CONN_GUARD", "MACRDP_CONN_GUARD"),
         ("AUDIT_LOG", "MACRDP_AUDIT_LOG"),
@@ -2496,12 +2657,13 @@ fn args_from_config(path: &Path) -> Result<Args> {
         ("HEVC_HIGH_SPEED", "MACRDP_HEVC_HIGH_SPEED"),
         ("H264_MAIN_PROFILE", "MACRDP_H264_MAIN_PROFILE"),
         ("RESPONSIVE_CAPTURE", "MACRDP_RESPONSIVE_CAPTURE"),
+        ("STATS_SOCKET", "MACRDP_STATS_SOCKET"),
         ("STATS_PORT", "MACRDP_STATS_PORT"),
         ("AVC444_ALL_INTRA", "MACRDP_AVC444_ALL_INTRA"),
     ] {
         if let Some(val) = cfg.get(cfg_key) {
             if !val.is_empty() {
-                std::env::set_var(env_var, val);
+                env_overrides.push((env_var, val.clone()));
             }
         }
     }
@@ -2543,8 +2705,9 @@ fn args_from_config(path: &Path) -> Result<Args> {
 
     // Re-parse through clap so every value is validated exactly as a CLI arg
     // would be (SocketAddr, numeric ranges, mutually-exclusive checks).
-    Args::try_parse_from(&argv)
-        .with_context(|| format!("config file {} produced invalid settings", path.display()))
+    let parsed = Args::try_parse_from(&argv)
+        .with_context(|| format!("config file {} produced invalid settings", path.display()))?;
+    Ok((parsed, env_overrides))
 }
 
 /// Log a startup credential failure once and write the auth-status file the
@@ -2610,28 +2773,7 @@ fn supports_restore_windows_on_disconnect(args: &Args) -> bool {
     supports_headless_session_lock(args) || args.primary_on_connect
 }
 
-async fn async_main() -> Result<()> {
-    let mut args = Args::parse();
-    // Where the auth-status file goes for the controller (#266): beside the
-    // config file when there is one, else the default config directory.
-    let status_dir: Option<PathBuf> = args
-        .config
-        .as_deref()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .or_else(|| default_cert_dir().ok());
-    // If launched with `--config <file>` (the LaunchAgent path), the file is the
-    // sole source of truth — rebuild Args from it.
-    if let Some(cfg_path) = args.config.clone() {
-        args = args_from_config(&cfg_path)?;
-    }
-
-    // Research spike (Phase-1b USB-redirection go/no-go): run the UserHCI probe
-    // and exit before any server/auth/capture setup. Requires the signed+
-    // provisioned entitled build; see src/usb_redirect/.
-    if args.usb_spike {
-        std::process::exit(usb_redirect::run_spike());
-    }
-
+async fn async_main(mut args: Args, status_dir: Option<PathBuf>) -> Result<()> {
     // RUST_LOG (if set) always wins. Otherwise: --verbose turns on debug
     // everywhere; without it we apply a targeted filter that quiets known
     // noisy modules:
@@ -2709,8 +2851,8 @@ async fn async_main() -> Result<()> {
         stats
             .aac
             .store(args.enable_aac, std::sync::atomic::Ordering::Relaxed);
-        let port = crate::stats::default_port();
-        tokio::spawn(crate::stats::serve(port, stats));
+        let sock_path = crate::stats::default_socket_path();
+        tokio::spawn(crate::stats::serve(sock_path, stats));
     }
 
     if args.virtual_display_hidpi.is_some() && !args.virtual_display {
@@ -2861,24 +3003,28 @@ async fn async_main() -> Result<()> {
         info!("shutdown signal received — exiting");
         if let Some(ovr) = cleanup_capture
             .lock()
-            .expect("capture mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             drop(ovr); // releases captured displays
         }
-        if let Some(ovr) = cleanup_shield.lock().expect("shield mutex poisoned").take() {
+        if let Some(ovr) = cleanup_shield
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             drop(ovr); // lowers the shield windows
         }
         if let Some(ovr) = cleanup_session_primary
             .lock()
-            .expect("session primary mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             drop(ovr); // restores display arrangement
         }
         if let Some(ovr) = cleanup_primary
             .lock()
-            .expect("primary mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             drop(ovr); // restores display arrangement
@@ -2893,6 +3039,12 @@ async fn async_main() -> Result<()> {
         // process::exit (below) skips Drop — so unmount any still-mounted ones
         // here, or a signal stop strands them pointing at the dead server.
         rdpdr::shutdown_cleanup();
+        stats::shutdown_cleanup();
+        #[cfg(target_os = "macos")]
+        cleanup_helper_ipc_dir();
+        // Drain the background log writer synchronously before forced exit so
+        // shutdown diagnostics are persisted to disk.
+        logging::flush_sync();
         std::process::exit(0);
     });
 
@@ -3782,27 +3934,22 @@ async fn async_main() -> Result<()> {
     // env here (single-threaded, before the listener task spawns + before any
     // connection reads the provider) is the minimal bridge — no vendored signature
     // change. The env gates still work standalone as a fallback.
-    if args.enable_lossy_audio {
-        std::env::set_var("MACRDP_UDP_OFFER_FECL", "1");
-        std::env::set_var("MACRDP_UDP_LOSSY_DELIVERY", "1");
-        std::env::set_var("MACRDP_UDP_LOSSY_AUDIO_DUP", "1");
-        if !args.enable_aac || !args.enable_h264 {
-            warn!(
-                enable_aac = args.enable_aac,
-                enable_h264 = args.enable_h264,
-                "--enable-lossy-audio needs --enable-aac (MS-RDPEA requires AAC for the lossy DVC) \
-                 AND --enable-h264 (the lossy-audio Soft-Sync rides the EGFX dispatch path); without \
-                 both, audio stays on TCP"
-            );
-        }
+    if args.enable_lossy_audio && (!args.enable_aac || !args.enable_h264) {
+        warn!(
+            enable_aac = args.enable_aac,
+            enable_h264 = args.enable_h264,
+            "--enable-lossy-audio needs --enable-aac (MS-RDPEA requires AAC for the lossy DVC) \
+             AND --enable-h264 (the lossy-audio Soft-Sync rides the EGFX dispatch path); without \
+             both, audio stays on TCP"
+        );
     }
     let _udp_listener = if args.enable_udp_multitransport || args.enable_lossy_audio {
-        // The server ISN isn't client-validated; seed it from the clock to avoid a
-        // new RNG dependency (the security-relevant value is the cookie, not this).
-        let isn_seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
+        // Seed the RDPEUDP initial sequence number cryptographically rather
+        // than from a predictable wall-clock sub-second timestamp.
+        let mut seed_bytes = [0u8; 4];
+        getrandom::getrandom(&mut seed_bytes)
+            .map_err(|e| anyhow!("getrandom for server_isn_seed: {e}"))?;
+        let isn_seed = u32::from_ne_bytes(seed_bytes);
         let cfg = ironrdp_server::ListenerConfig {
             server_isn_seed: isn_seed,
             ..Default::default()

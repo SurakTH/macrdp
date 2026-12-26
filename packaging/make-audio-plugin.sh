@@ -48,7 +48,7 @@ echo "==> clang -bundle"
 clang -bundle "${ARCH_FLAGS[@]}" \
     -mmacosx-version-min=12.3 \
     -O2 -fobjc-arc -Wall -Wextra \
-    -framework CoreAudio -framework CoreFoundation \
+    -framework CoreAudio -framework CoreFoundation -framework SystemConfiguration \
     -o "$DRIVER/Contents/MacOS/macrdp-mic" \
     "$SRC"
 

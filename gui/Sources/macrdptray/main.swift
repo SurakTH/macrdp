@@ -112,6 +112,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var activeServerAction: ServerAction?
     private var cachedAgentState: (loaded: Bool, pid: Int?) = (false, nil)
     private var cachedHasKeychainPassword = true
+    private var cachedVersionComparison = VersionComparison(controller: .unknown, server: nil)
+    private var cachedCredentialStatus: CredentialStatus?
+    private var cachedLastServerError: String?
+    private let targetCacheLock = NSLock()
+    private var cachedConnectionTarget: (key: String, value: String, expiresAt: TimeInterval)?
+    private var installerInFlight = false
     private var glyphRefreshInFlight = false
     private var updateCheckInFlight = false
     private var quitStopsServer = true
@@ -132,6 +138,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self          // menuNeedsUpdate rebuilds on every open
         statusItem.menu = menu
+        cachedVersionComparison = VersionComparison(controller: controllerVersionInfo(), server: nil)
         rebuildMenu()
         refreshGlyph()
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
@@ -147,59 +154,109 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Wait for an in-flight stopServerNow() instead of letting a second
-        // Cmd+Q exit prematurely while the server LaunchAgent is still running.
+        // Wait for an in-flight termination check or stopServerNow() instead of
+        // letting a second Cmd+Q exit prematurely while the server is running.
         if terminating { return .terminateLater }
         let hasUnsavedChanges = settingsWindowController?.model.isDirty == true
-        let serverActive = cachedAgentState.loaded || cachedServerRunning
-        if quitStopsServer && serverActive {
-            let conn = cachedServerRunning ? currentConnection() : .none
-            let a = NSAlert()
-            a.alertStyle = .warning
-            a.messageText = "Quit S' MacRDP and stop the server?"
-            var info: String
-            if conn.connected {
-                let clientDesc = conn.name ?? conn.ip ?? "an RDP client"
-                info = "Currently connected: \(clientDesc). Quitting will stop the macrdp server and immediately disconnect your RDP session."
-            } else {
-                info = "Quitting will also stop the macrdp server, disconnecting any active RDP session and preventing new RDP connections until you open S' MacRDP Controller again."
-            }
+        if !quitStopsServer {
             if hasUnsavedChanges {
-                info += "\n\nUnsaved settings changes will also be discarded."
+                let a = NSAlert()
+                a.messageText = "Discard unsaved changes?"
+                a.informativeText = "Some settings haven't been applied yet. Quit and discard them?"
+                a.addButton(withTitle: "Discard & Quit")
+                a.addButton(withTitle: "Cancel")
+                NSApp.activate(ignoringOtherApps: true)
+                if a.runModal() != .alertFirstButtonReturn {
+                    quitStopsServer = true
+                    return .terminateCancel
+                }
             }
-            a.informativeText = info
-            a.addButton(withTitle: "Quit & Stop Server")
-            a.addButton(withTitle: "Quit Controller Only")
-            a.addButton(withTitle: "Cancel")
-            NSApp.activate(ignoringOtherApps: true)
-            switch a.runModal() {
-            case .alertFirstButtonReturn:
-                break
-            case .alertSecondButtonReturn:
-                quitStopsServer = false
-                return .terminateNow
-            default:
-                quitStopsServer = true
-                return .terminateCancel
-            }
-        } else if hasUnsavedChanges {
-            let a = NSAlert()
-            a.messageText = "Discard unsaved changes?"
-            a.informativeText = "Some settings haven't been applied yet. Quit and discard them?"
-            a.addButton(withTitle: "Discard & Quit")
-            a.addButton(withTitle: "Cancel")
-            NSApp.activate(ignoringOtherApps: true)
-            if a.runModal() != .alertFirstButtonReturn {
-                quitStopsServer = true
-                return .terminateCancel
-            }
+            return .terminateNow
         }
-        guard quitStopsServer else { return .terminateNow }
+
+        // Inspect live LaunchAgent and active RDP session state off the main
+        // thread so a quick Cmd+Q never blocks AppKit and never misses a
+        // running server before the first glyph refresh finishes.
         terminating = true
         lifecycleQueue.async { [weak self] in
-            _ = self?.stopServerNow()
-            DispatchQueue.main.async {
-                NSApp.reply(toApplicationShouldTerminate: true)
+            guard let self else {
+                DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+                return
+            }
+            let st = self.agentState()
+            let serverActive = st.loaded || st.pid != nil
+            let conn: ConnectionInfo
+            if let pid = st.pid {
+                let cfg = self.readConfig()
+                let logs = self.logTail()
+                conn = self.currentConnection(pid: pid, config: cfg, logLines: logs)
+            } else {
+                conn = .none
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                self.cachedAgentState = st
+                if serverActive {
+                    let a = NSAlert()
+                    a.alertStyle = .warning
+                    a.messageText = "Quit S' MacRDP and stop the server?"
+                    var info: String
+                    if conn.connected {
+                        let clientDesc = conn.name ?? conn.ip ?? "an RDP client"
+                        info = "Currently connected: \(clientDesc). Quitting will stop the macrdp server and immediately disconnect your RDP session."
+                    } else {
+                        info = "Quitting will also stop the macrdp server, disconnecting any active RDP session and preventing new RDP connections until you open S' MacRDP Controller again."
+                    }
+                    if hasUnsavedChanges {
+                        info += "\n\nUnsaved settings changes will also be discarded."
+                    }
+                    a.informativeText = info
+                    a.addButton(withTitle: "Quit & Stop Server")
+                    a.addButton(withTitle: "Quit Controller Only")
+                    a.addButton(withTitle: "Cancel")
+                    NSApp.activate(ignoringOtherApps: true)
+                    switch a.runModal() {
+                    case .alertFirstButtonReturn:
+                        break
+                    case .alertSecondButtonReturn:
+                        self.quitStopsServer = false
+                        self.terminating = false
+                        NSApp.reply(toApplicationShouldTerminate: true)
+                        return
+                    default:
+                        self.quitStopsServer = true
+                        self.terminating = false
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                        return
+                    }
+                } else if hasUnsavedChanges {
+                    let a = NSAlert()
+                    a.messageText = "Discard unsaved changes?"
+                    a.informativeText = "Some settings haven't been applied yet. Quit and discard them?"
+                    a.addButton(withTitle: "Discard & Quit")
+                    a.addButton(withTitle: "Cancel")
+                    NSApp.activate(ignoringOtherApps: true)
+                    if a.runModal() != .alertFirstButtonReturn {
+                        self.quitStopsServer = true
+                        self.terminating = false
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                        return
+                    }
+                }
+
+                if serverActive {
+                    self.lifecycleQueue.async { [weak self] in
+                        _ = self?.stopServerNow()
+                        DispatchQueue.main.async {
+                            NSApp.reply(toApplicationShouldTerminate: true)
+                        }
+                    }
+                } else {
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
             }
         }
         return .terminateLater
@@ -239,10 +296,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             let st = self.agentState()
             let hasPassword = self.hasKeychainPassword()
-            DispatchQueue.main.async {
+            let logs = self.logTail()
+            let config = self.readConfig()
+            let credentialStatus = st.pid.flatMap { CredentialStatus.latest(for: $0, in: logs) }
+            let serverError = st.pid == nil ? self.lastServerError(logLines: logs, config: config) : nil
+            let version = self.versionComparison()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
                 self.cachedAgentState = st
                 self.cachedHasKeychainPassword = hasPassword
+                self.cachedCredentialStatus = credentialStatus
+                self.cachedLastServerError = serverError
+                self.cachedVersionComparison = version
                 self.settingsWindowController?.model.updateKeychainPasswordPresent(hasPassword)
+                self.settingsWindowController?.model.updateServerRunning(st.pid != nil)
                 self.glyphRefreshInFlight = false
                 let running = st.pid != nil
                 // Dim the menu-bar icon when the server isn't running so state
@@ -273,10 +340,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Latest TCC grant state the server logged (nil = not seen in recent log).
     /// The server logs "<X> permission already granted" / "<X> permission NOT
     /// granted" at startup; we can't query another process's TCC directly.
-    func permissionStatus() -> (screen: Bool?, accessibility: Bool?) {
+    func permissionStatus(logLines: [String]? = nil) -> (screen: Bool?, accessibility: Bool?) {
         var screen: Bool?
         var ax: Bool?
-        for line in logTail() { // later lines win → most recent startup
+        for line in logLines ?? logTail() { // later lines win → most recent startup
             if line.contains("Screen Recording permission already granted") { screen = true } else if line
                 .contains("Screen Recording permission NOT granted") { screen = false }
             if line.contains("Accessibility permission already granted") { ax = true } else if line
@@ -286,13 +353,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Most recent error worth surfacing (auth failure / port in use / panic).
-    func lastServerError() -> String? {
-        for raw in logTail().reversed() {
+    func lastServerError(logLines: [String]? = nil, config: [String: String]? = nil) -> String? {
+        for raw in (logLines ?? logTail()).reversed() {
             let line = raw.replacingOccurrences(
                 of: "\u{1b}\\[[0-9;]*m", with: "", options: .regularExpression)
             if line.contains("authentication failed") { return "Login failed — check the account password" }
             if line.contains("Address already in use") {
-                let bind = readConfig()["BIND"] ?? "127.0.0.1:3390"
+                let bind = (config ?? readConfig())["BIND"] ?? "127.0.0.1:3390"
                 let port = RDPListener.port(fromBind: bind).map(String.init) ?? "3390"
                 return "Port in use — another server is bound to :\(port)"
             }
@@ -321,14 +388,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let menu = statusItem.menu else { return }
         menu.removeAllItems()
 
+        // Use only background-refreshed snapshots so opening the status-bar menu
+        // never performs synchronous disk I/O or subprocess spawns on main.
         let st = cachedAgentState
-        let version = versionComparison()
+        let version = cachedVersionComparison
         let verSuffix = version.controller.displayVersion == "?" ? "" : " \(version.controller.formatted)"
         let header: String
         if let action = activeServerAction { header = "S' MacRDP Controller\(verSuffix) — \(action.progressTitle)" }
         else if !st.loaded { header = "S' MacRDP Controller\(verSuffix) — not installed" }
         else if let pid = st.pid {
-            header = CredentialStatus.latest(for: pid, in: logTail()) == .waiting
+            header = cachedCredentialStatus == .waiting
                 ? "S' MacRDP Controller\(verSuffix) — waiting for account password"
                 : "S' MacRDP Controller\(verSuffix) — running (pid \(pid))"
         }
@@ -341,7 +410,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !cachedHasKeychainPassword {
             menu.addItem(item("⚠️ Account password not set — Set Password…", #selector(setPassword)))
         }
-        if st.pid == nil, let err = lastServerError() {
+        if st.pid == nil, let err = cachedLastServerError {
             let e = NSMenuItem(title: "⚠️ \(err)", action: nil, keyEquivalent: "")
             e.isEnabled = false
             menu.addItem(e)
@@ -649,19 +718,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// bundles, via its embedded installer — one admin prompt, then Core Audio
     /// restarts so the device appears.
     @objc func installMicDriver() {
-        runMicInstaller(args: [], done: "“macrdp Microphone” is installed",
-                        info: "Turn on Microphone redirection and apply, then have the client redirect "
-                            + "its mic (mstsc: Local Resources → Remote audio → Settings → Record from "
-                            + "this computer; FreeRDP: /microphone).")
+        installMicDriver(completion: nil)
+    }
+
+    func installMicDriver(completion: (() -> Void)?) {
+        runMicInstaller(
+            args: [],
+            done: "“macrdp Microphone” is installed",
+            info: "Turn on Microphone redirection and apply, then have the client redirect "
+                + "its mic (mstsc: Local Resources → Remote audio → Settings → Record from "
+                + "this computer; FreeRDP: /microphone).",
+            completion: completion)
     }
 
     /// Remove the driver — one admin prompt; Core Audio restarts.
     @objc func removeMicDriver() {
-        runMicInstaller(args: ["--uninstall"], done: "“macrdp Microphone” is removed",
-                        info: "It no longer appears as an input device.")
+        removeMicDriver(completion: nil)
     }
 
-    private func runMicInstaller(args: [String], done: String, info: String) {
+    func removeMicDriver(completion: (() -> Void)?) {
+        runMicInstaller(
+            args: ["--uninstall"],
+            done: "“macrdp Microphone” is removed",
+            info: "It no longer appears as an input device.",
+            completion: completion)
+    }
+
+    private func runMicInstaller(
+        args: [String],
+        done: String,
+        info: String,
+        completion: (() -> Void)?
+    ) {
         func say(_ msg: String, _ info: String) {
             let a = NSAlert()
             a.messageText = msg
@@ -670,23 +758,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.activate(ignoringOtherApps: true)
             _ = a.runModal()
         }
+        guard !installerInFlight else {
+            say("Installer already running", "Finish the active installer prompt before starting another.")
+            completion?()
+            return
+        }
         guard let app = locateServerApp() else {
             say("S MacRDP.app not found", "Install S MacRDP.app first, then run this again.")
+            completion?()
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-audio-plugin.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
             say("Installer not found",
                 "This S MacRDP.app build doesn't bundle the macrdp Microphone driver.")
+            completion?()
             return
         }
-        let out = run("/bin/bash", [installer] + args)
-        if out.code == 0 {
-            say(done, info)
-        } else {
-            say("That didn’t work",
-                out.stdout.isEmpty
-                    ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+        installerInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            // Admin password dialog can take longer than 15 s while the user authenticates.
+            let out = self.run("/bin/bash", [installer] + args, timeout: 180)
+            DispatchQueue.main.async {
+                self.installerInFlight = false
+                if out.code == 0 {
+                    say(done, info)
+                } else {
+                    say("That didn’t work",
+                        out.stdout.isEmpty
+                            ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+                }
+                completion?()
+            }
         }
     }
 
@@ -874,8 +978,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func unloadAgent() -> String? {
         guard agentState().loaded else { return nil }
         let result = run("/bin/launchctl", ["bootout", service], timeout: 8)
-        let deadline = Date().addingTimeInterval(4)
-        while Date() < deadline {
+        let deadline = ProcessInfo.processInfo.systemUptime + 4
+        while ProcessInfo.processInfo.systemUptime < deadline {
             if !agentState().loaded { return nil }
             Thread.sleep(forTimeInterval: 0.2)
         }
@@ -1031,7 +1135,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 field.stringValue = ""
                 return false
             }
-            let result = AccountPassword.verifyAndSave(account: NSUserName(), password: field.stringValue)
+            let serverBinPath = locateServerApp()?
+                .appendingPathComponent("Contents/MacOS/macrdp").path
+            let result = AccountPassword.verifyAndSave(
+                account: NSUserName(),
+                password: field.stringValue,
+                save: { account, pw in
+                    PasswordKeychain.save(
+                        account: account,
+                        password: pw,
+                        serverAppPath: serverBinPath,
+                        replaceACL: true
+                    )
+                }
+            )
             field.stringValue = ""
             switch result {
             case .saved:
@@ -1129,8 +1246,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// trigger (macOS loads the IFD driver only on a USB hotplug whose VID/PID
     /// match the bundle). Returns the user's choice; "Keep default" leaves the
     /// trigger unchanged, a device rebinds it via IFD_VID/IFD_PID.
-    func pickUsbTrigger() -> TriggerChoice {
-        let devices = usbDevices()
+    func pickUsbTrigger(devices: [UsbDevice]? = nil) -> TriggerChoice {
+        let devices = devices ?? usbDevices()
         let a = NSAlert()
         a.messageText = "Choose the USB trigger device"
         a.informativeText = "macOS loads the smart-card driver only while a USB device with a "
@@ -1159,6 +1276,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// installer as IFD_VID/IFD_PID, then runs it (it prompts for admin via its
     /// own GUI dialog).
     @objc func installSmartcardHandler() {
+        installSmartcardHandler(completion: nil)
+    }
+
+    func installSmartcardHandler(completion: (() -> Void)?) {
         func say(_ msg: String, _ info: String) {
             let a = NSAlert()
             a.messageText = msg
@@ -1167,36 +1288,61 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSApp.activate(ignoringOtherApps: true)
             _ = a.runModal()
         }
+        guard !installerInFlight else {
+            say("Installer already running", "Finish the active installer prompt before starting another.")
+            completion?()
+            return
+        }
         guard let app = locateServerApp() else {
             say("S MacRDP.app not found", "Install S MacRDP.app first, then run this again.")
+            completion?()
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-ifd-handler.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
             say("Installer not found",
                 "This S MacRDP.app build doesn't bundle the smart-card handler installer.")
+            completion?()
             return
         }
-        var env: [String: String] = [:]
-        var picked: String?
-        switch pickUsbTrigger() {
-        case .cancel: return
-        case .keepDefault: break
-        case let .device(vid, pid):
-            env["IFD_VID"] = vid
-            env["IFD_PID"] = pid
-            picked = "\(vid):\(pid)"
-        }
-        let out = run("/bin/bash", [installer], env: env)
-        if out.code == 0 {
-            let trigger = picked.map { "the chosen trigger device (\($0))" } ?? "the USB trigger device"
-            say("Smart-card handler installed",
-                "Unplug/replug \(trigger) so macOS loads the driver, and make sure "
-                    + "the connecting client redirects its smart card.")
-        } else {
-            say("Install failed",
-                out.stdout.isEmpty
-                    ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+        installerInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let devices = self.usbDevices()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                var env: [String: String] = [:]
+                var picked: String?
+                switch self.pickUsbTrigger(devices: devices) {
+                case .cancel:
+                    self.installerInFlight = false
+                    completion?()
+                    return
+                case .keepDefault: break
+                case let .device(vid, pid):
+                    env["IFD_VID"] = vid
+                    env["IFD_PID"] = pid
+                    picked = "\(vid):\(pid)"
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    let out = self.run("/bin/bash", [installer], env: env, timeout: 180)
+                    DispatchQueue.main.async {
+                        self.installerInFlight = false
+                        if out.code == 0 {
+                            let trigger = picked.map { "the chosen trigger device (\($0))" } ?? "the USB trigger device"
+                            say("Smart-card handler installed",
+                                "Unplug/replug \(trigger) so macOS loads the driver, and make sure "
+                                    + "the connecting client redirects its smart card.")
+                        } else {
+                            say("Install failed",
+                                out.stdout.isEmpty
+                                    ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+                        }
+                        completion?()
+                    }
+                }
+            }
         }
     }
 
@@ -1309,6 +1455,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func readCachedConnectionTarget(forKey key: String) -> String? {
+        targetCacheLock.lock()
+        defer { targetCacheLock.unlock() }
+        guard let cached = cachedConnectionTarget,
+              cached.key == key,
+              ProcessInfo.processInfo.systemUptime < cached.expiresAt else {
+            return nil
+        }
+        return cached.value
+    }
+
+    func storeCachedConnectionTarget(_ value: String, forKey key: String, ttl: TimeInterval = 30) {
+        targetCacheLock.lock()
+        cachedConnectionTarget = (key: key, value: value, expiresAt: ProcessInfo.processInfo.systemUptime + ttl)
+        targetCacheLock.unlock()
+    }
+
     // MARK: - Process helper
 
     func run(
@@ -1329,29 +1492,86 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        do { try p.run() } catch { return (-1, "") }
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        do { try p.run() } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+            return (-1, "")
+        }
+        // Close parent's write end immediately so EOF arrives cleanly once the
+        // child (and any inherited subprocesses) exit.
+        try? pipe.fileHandleForWriting.close()
 
-        // Drain concurrently so a verbose child can't fill the pipe and
-        // deadlock. The deadline also prevents a wedged launchctl/security
-        // invocation from leaving the Controller in a permanent busy state.
+        // Drain concurrently with a single-owner POSIX poll/read loop so:
+        // (1) verbose children never deadlock on a full pipe buffer,
+        // (2) we never call deprecated `readDataToEndOfFile()` or close the
+        //     same FileHandle from two threads (which throws an uncaught ObjC
+        //     `NSFileHandleOperationException` / SIGABRT), and
+        // (3) a grandchild holding stdout open past child exit cannot leak the
+        //     reader thread past the 1 s drain window.
+        final class StopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() {
+                lock.lock(); value = true; lock.unlock()
+            }
+            func get() -> Bool {
+                lock.lock(); defer { lock.unlock() }; return value
+            }
+        }
         let output = ProcessOutputBuffer()
         let readerDone = DispatchSemaphore(value: 0)
+        let stopFlag = StopFlag()
+        let readHandle = pipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async {
-            output.store(pipe.fileHandleForReading.readDataToEndOfFile())
-            readerDone.signal()
+            defer {
+                try? readHandle.close()
+                readerDone.signal()
+            }
+            let fd = readHandle.fileDescriptor
+            var collected = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            while true {
+                let pr = Darwin.poll(&pfd, 1, 100)
+                if pr > 0 {
+                    let n = chunk.withUnsafeMutableBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return 0 }
+                        return Darwin.read(fd, base, raw.count)
+                    }
+                    if n > 0 {
+                        collected.append(chunk, count: n)
+                        continue
+                    }
+                    if n == 0 { break }
+                    if errno == EINTR { continue }
+                    break
+                } else if pr < 0 {
+                    if errno == EINTR { continue }
+                    break
+                } else if stopFlag.get() {
+                    break
+                }
+            }
+            output.store(collected)
         }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning, Date() < deadline { usleep(50_000) }
-        let timedOut = p.isRunning
+        let timedOut = exited.wait(timeout: .now() + timeout) == .timedOut
         if timedOut {
             p.terminate()
-            let terminateDeadline = Date().addingTimeInterval(0.5)
-            while p.isRunning, Date() < terminateDeadline { usleep(25_000) }
-            if p.isRunning { Darwin.kill(p.processIdentifier, SIGKILL) }
+            if exited.wait(timeout: .now() + 0.5) == .timedOut {
+                if p.isRunning, p.processIdentifier > 0 {
+                    Darwin.kill(p.processIdentifier, SIGKILL)
+                }
+                _ = exited.wait(timeout: .now() + 0.5)
+            }
         }
         p.waitUntilExit()
-        _ = readerDone.wait(timeout: .now() + 1)
+        if readerDone.wait(timeout: .now() + 1) == .timedOut {
+            stopFlag.set()
+            _ = readerDone.wait(timeout: .now() + 0.3)
+        }
         return (timedOut ? 124 : p.terminationStatus, output.string())
     }
 }

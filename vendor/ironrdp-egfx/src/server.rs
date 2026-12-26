@@ -58,7 +58,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use ironrdp_core::{Encode, EncodeResult, WriteCursor, cast_length, decode, ensure_size, impl_as_any};
+use ironrdp_core::{Decode, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_size, impl_as_any};
 use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_graphics::zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx, wrap_uncompressed};
 use ironrdp_pdu::gcc::Monitor;
@@ -579,6 +579,11 @@ impl Default for FrameTracker {
     }
 }
 
+/// Upper bound on tracked unacknowledged frames when the handler configures a
+/// very large `max_frames_in_flight` (e.g. `u32::MAX`) and a client withholds
+/// or coalesces `FrameAcknowledge` PDUs.
+const MAX_TRACKED_UNACKNOWLEDGED: usize = 1024;
+
 impl FrameTracker {
     /// Create a new frame tracker
     pub fn new() -> Self {
@@ -654,6 +659,11 @@ impl FrameTracker {
         // ([MS-RDPEGFX] 2.2.2.13), so nothing would take this frame back out.
         // Backpressure is off while suspended, so the entry has no work to do.
         if !self.ack_suspended {
+            if self.unacknowledged.len() >= MAX_TRACKED_UNACKNOWLEDGED {
+                let keep_window = u32::try_from(MAX_TRACKED_UNACKNOWLEDGED / 2).unwrap_or(512);
+                self.unacknowledged
+                    .retain(|&id, _| frame_id.wrapping_sub(id) < keep_window);
+            }
             self.unacknowledged.insert(
                 frame_id,
                 FrameInfo {
@@ -697,6 +707,11 @@ impl FrameTracker {
         if info.is_some() {
             self.total_acked += 1;
         }
+        // Clients (notably mstsc) may coalesce or skip intermediate
+        // FrameAcknowledge PDUs while advancing in decode order. Prune older
+        // tracked entries so `unacknowledged` never leaks over long sessions.
+        self.unacknowledged
+            .retain(|&id, _| frame_id.wrapping_sub(id) >= 0x8000_0000);
         if suspending {
             // [MS-RDPEGFX] 3.2.5.13: "the server MUST clear the Unacknowledged
             // Frames ADM element and MUST NOT expect any further
@@ -2215,6 +2230,17 @@ impl GraphicsPipelineServer {
         let queue_depth = pdu.queue_depth.to_u32();
         let suspended = queue_depth == SUSPEND_FRAME_ACK_QUEUE_DEPTH;
 
+        if !self.frames.was_issued(pdu.frame_id) {
+            // PROTOCOL COMPLIANCE: per MS-RDPEGFX 2.2.4.3 the client MUST only
+            // acknowledge frame_ids the server has sent. Ignore forged or
+            // out-of-sync frame_ids before mutating tracker/handler state.
+            warn!(
+                frame_id = pdu.frame_id,
+                queue_depth, "EGFX FrameAcknowledge for UNKNOWN frame_id, protocol violation"
+            );
+            return;
+        }
+
         if let Some(info) = self.frames.acknowledge(pdu.frame_id, queue_depth) {
             let rtt = info.sent_at.elapsed();
             self.qoe.record_rtt(rtt);
@@ -2232,7 +2258,7 @@ impl GraphicsPipelineServer {
                 in_flight_after = self.frames.in_flight(),
                 "EGFX FrameAcknowledge received"
             );
-        } else if self.frames.was_issued(pdu.frame_id) {
+        } else {
             // Issued but no longer tracked. This is the normal resume path:
             // while acknowledgements are suspended the server stops tracking
             // frames ([MS-RDPEGFX] 2.2.2.13), and the client opts back in by
@@ -2242,15 +2268,6 @@ impl GraphicsPipelineServer {
             debug!(
                 frame_id = pdu.frame_id,
                 queue_depth, suspended, "EGFX FrameAcknowledge for an untracked issued frame (resume or stale ack)"
-            );
-        } else {
-            // PROTOCOL COMPLIANCE: per MS-RDPEGFX 2.2.4.3 the client MUST only
-            // acknowledge frame_ids the server has sent. An ack for a frame_id
-            // the server never issued indicates client misbehavior or a session
-            // out of sync.
-            warn!(
-                frame_id = pdu.frame_id,
-                queue_depth, "EGFX FrameAcknowledge for UNKNOWN frame_id, protocol violation"
             );
         }
 
@@ -2299,39 +2316,42 @@ impl DvcProcessor for GraphicsPipelineServer {
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        let pdu = decode(payload).map_err(|e| decode_err!(e))?;
+        let mut cursor = ReadCursor::new(payload);
+        while !cursor.is_empty() {
+            let pdu = GfxPdu::decode(&mut cursor).map_err(|e| decode_err!(e))?;
 
-        // Single-source dispatch log. DEBUG level so operators see every
-        // client→server EGFX PDU at default debug builds without having to
-        // enable TRACE (which floods on the encode side).
-        // PROTOCOL COMPLIANCE: client-bound PDU types per MS-RDPEGFX 2.2:
-        // CapabilitiesAdvertise (2.2.1.1), FrameAcknowledge (2.2.4.3),
-        // QoeFrameAcknowledge (2.2.4.4), CacheImportOffer (2.2.2.16).
-        // Anything else lands in the `_` arm as `warn!("Unhandled")`.
-        let pdu_kind = match &pdu {
-            GfxPdu::CapabilitiesAdvertise(_) => "CapabilitiesAdvertise",
-            GfxPdu::FrameAcknowledge(_) => "FrameAcknowledge",
-            GfxPdu::QoeFrameAcknowledge(_) => "QoeFrameAcknowledge",
-            GfxPdu::CacheImportOffer(_) => "CacheImportOffer",
-            _ => "other",
-        };
-        debug!(pdu_kind, payload_len = payload.len(), "EGFX DVC PDU received");
+            // Single-source dispatch log. DEBUG level so operators see every
+            // client→server EGFX PDU at default debug builds without having to
+            // enable TRACE (which floods on the encode side).
+            // PROTOCOL COMPLIANCE: client-bound PDU types per MS-RDPEGFX 2.2:
+            // CapabilitiesAdvertise (2.2.1.1), FrameAcknowledge (2.2.4.3),
+            // QoeFrameAcknowledge (2.2.4.4), CacheImportOffer (2.2.2.16).
+            // Anything else lands in the `_` arm as `warn!("Unhandled")`.
+            let pdu_kind = match &pdu {
+                GfxPdu::CapabilitiesAdvertise(_) => "CapabilitiesAdvertise",
+                GfxPdu::FrameAcknowledge(_) => "FrameAcknowledge",
+                GfxPdu::QoeFrameAcknowledge(_) => "QoeFrameAcknowledge",
+                GfxPdu::CacheImportOffer(_) => "CacheImportOffer",
+                _ => "other",
+            };
+            debug!(pdu_kind, payload_len = payload.len(), "EGFX DVC PDU received");
 
-        match pdu {
-            GfxPdu::CapabilitiesAdvertise(pdu) => {
-                self.handle_capabilities_advertise(pdu);
-            }
-            GfxPdu::FrameAcknowledge(pdu) => {
-                self.handle_frame_acknowledge(pdu);
-            }
-            GfxPdu::QoeFrameAcknowledge(pdu) => {
-                self.handle_qoe_frame_acknowledge(pdu);
-            }
-            GfxPdu::CacheImportOffer(pdu) => {
-                self.handle_cache_import_offer(pdu);
-            }
-            _ => {
-                warn!(?pdu, "Unhandled client GFX PDU");
+            match pdu {
+                GfxPdu::CapabilitiesAdvertise(pdu) => {
+                    self.handle_capabilities_advertise(pdu);
+                }
+                GfxPdu::FrameAcknowledge(pdu) => {
+                    self.handle_frame_acknowledge(pdu);
+                }
+                GfxPdu::QoeFrameAcknowledge(pdu) => {
+                    self.handle_qoe_frame_acknowledge(pdu);
+                }
+                GfxPdu::CacheImportOffer(pdu) => {
+                    self.handle_cache_import_offer(pdu);
+                }
+                _ => {
+                    warn!(?pdu, "Unhandled client GFX PDU");
+                }
             }
         }
 
@@ -2660,5 +2680,88 @@ mod tests {
                 "negotiated a different version than the sole client cap"
             );
         }
+    }
+
+    #[test]
+    fn process_decodes_batched_acks_and_ignores_unknown_frame_id() {
+        use std::sync::{Arc, Mutex};
+        use ironrdp_core::Encode as _;
+        use crate::pdu::QueueDepth;
+
+        struct RecordingHandler {
+            acks: Arc<Mutex<Vec<u32>>>,
+            qoes: Arc<Mutex<Vec<u32>>>,
+        }
+        impl GraphicsPipelineHandler for RecordingHandler {
+            fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+            fn on_ready(&mut self, _negotiated: &CapabilitySet) {}
+            fn on_frame_ack(&mut self, frame_id: u32, _queue_depth: u32, _total: u32) {
+                self.acks.lock().unwrap().push(frame_id);
+            }
+            fn on_qoe_metrics(&mut self, metrics: QoeMetrics) {
+                self.qoes.lock().unwrap().push(metrics.frame_id);
+            }
+        }
+
+        let acks = Arc::new(Mutex::new(Vec::new()));
+        let qoes = Arc::new(Mutex::new(Vec::new()));
+        let mut server = GraphicsPipelineServer::new(Box::new(RecordingHandler {
+            acks: Arc::clone(&acks),
+            qoes: Arc::clone(&qoes),
+        }));
+
+        // Issue frames 0, 1, 2
+        let ts = Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 };
+        assert_eq!(server.frames.begin_frame(ts), 0);
+        assert_eq!(server.frames.begin_frame(ts), 1);
+        assert_eq!(server.frames.begin_frame(ts), 2);
+        assert_eq!(server.frames.in_flight(), 3);
+
+        // Concatenate: FrameAck(2) + QoeFrameAck(2) + forged FrameAck(999, suspend)
+        let pdus = [
+            GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+                queue_depth: QueueDepth::AvailableBytes(0),
+                frame_id: 2,
+                total_frames_decoded: 3,
+            }),
+            GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
+                frame_id: 2,
+                timestamp: 100,
+                time_diff_se: 5,
+                time_diff_dr: 3,
+            }),
+            GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+                queue_depth: QueueDepth::Suspend,
+                frame_id: 999,
+                total_frames_decoded: 4,
+            }),
+        ];
+        let mut wire = Vec::new();
+        for pdu in &pdus {
+            let mut buf = vec![0u8; pdu.size()];
+            let mut cursor = WriteCursor::new(&mut buf);
+            pdu.encode(&mut cursor).unwrap();
+            wire.extend_from_slice(&buf);
+        }
+
+        server.process(1, &wire).expect("batched PDUs decode cleanly");
+
+        // Both FrameAck(2) and QoeFrameAck(2) fired; forged FrameAck(999) was ignored.
+        assert_eq!(*acks.lock().unwrap(), vec![2]);
+        assert_eq!(*qoes.lock().unwrap(), vec![2]);
+        // Coalesced ack for frame 2 pruned older frames 0 and 1 as well.
+        assert_eq!(server.frames.in_flight(), 0);
+        assert!(!server.frames.is_ack_suspended());
+    }
+
+    #[test]
+    fn frame_tracker_caps_unacknowledged_map_when_client_never_acks() {
+        let mut tracker = FrameTracker::new();
+        tracker.set_max_in_flight(u32::MAX);
+        let ts = Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 };
+        for _ in 0..(MAX_TRACKED_UNACKNOWLEDGED * 3) {
+            tracker.begin_frame(ts);
+        }
+        assert!(tracker.in_flight() as usize <= MAX_TRACKED_UNACKNOWLEDGED);
     }
 }

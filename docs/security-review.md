@@ -1,6 +1,6 @@
 # รายงานการตรวจสอบและแก้ไขความปลอดภัย (S' MacRDP)
 
-โครงการ: S' MacRDP `0.10.9.7` · อัปเดต: 2026-12-22
+โครงการ: S' MacRDP `0.10.9.8` · อัปเดต: 2026-12-27
 
 รายงานเดิมวันที่ 2026-08-25 และ 2026-10-07 ตรวจสอบโค้ดรุ่น `0.9.6` และเพิ่ม regression tests การอัปเดตนี้สรุปสถานะการแยกตัวตนจาก upstream, การคัด backport security fixes จาก `clintcan/macrdp` (`v0.12.0` – `v0.19.2`), และสถานะ dependency advisories ใน `deny.toml`
 
@@ -14,6 +14,9 @@
 | Password อยู่ใน argv ของ GUI | เขียนผ่าน Security.framework พร้อม ACL ให้ `/usr/bin/security` |
 | Smart-card TCP IPC ไม่มี authentication | เปลี่ยนเป็น Unix socket + kernel peer UID check (อนุญาตเฉพาะ root / `_ctkd`), จำกัด 8 sessions, timeout ครบ |
 | Legacy log อยู่ใน `/tmp` ชื่อคงที่ | ย้ายไป `~/Library/Logs` และสร้าง plist ด้วย XML-aware serialization |
+| Local IPC (`stats`, `macrdphud`, `macrdpshield`) บน loopback TCP `40243–40245` (`v0.10.9.8`) | ย้ายเป็น `0600` `AF_UNIX` socket ใน `0700` dir + ตรวจ kernel `getpeereid`/`peer_cred` UID, `SO_NOSIGPIPE`, bounded frame/item caps, และ parent-death cleanup |
+| Keychain ACL & Secret Handling (`v0.10.9.8`) | อ่าน Keychain ตรงด้วย `SecItemCopyMatching` + `kSecUseAuthenticationUIFail` ลง `Zeroizing`, `memset_s` ใน Controller; ใช้ Hybrid ACL (strict ไม่มี `/usr/bin/security` สำหรับ Developer ID, คง fallback ให้ ad-hoc/Homebrew upgrade ไม่ล็อกผู้ใช้) |
+| Remote Clipboard / RDPDR / TLS / CoreAudio HAL / IFD / Installers (`v0.10.9.8`) | ติด `com.apple.quarantine` + `O_NOFOLLOW`/size/count caps ให้ไฟล์จาก client, ปิด path traversal & LRU-bound `FsCache` ใน RDPDR/NFS, fail-closed TLS ACL check, console-user shm check + ARM64 seqlock atomics ใน CoreAudio HAL, FFI `catch_unwind` + APDU caps ใน IFD, และ `osascript on run argv` + regex validation ใน installer |
 
 ## 2. การแยกตัวตนจาก upstream (`clintcan/macrdp`)
 

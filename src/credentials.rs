@@ -135,11 +135,149 @@ pub(crate) fn check_password_file_access(mode: u32, owner: u32, euid: u32) -> Re
     Ok(())
 }
 
-/// Shell out to `security find-generic-password -s s-macrdp -a <user> -w`,
-/// which prints the password on stdout. The Keychain entry has to be
-/// created out-of-band; this never prompts the user interactively.
+/// Read the generic-password Keychain item (`service = "s-macrdp"`,
+/// `account = username`) directly in-process via macOS `Security.framework`
+/// Read the user's macOS account password from the login Keychain directly via
+/// `Security.framework` (`SecItemCopyMatching`) with `kSecUseAuthenticationUIFail`
+/// so headless LaunchAgent startup never blocks on a modal prompt.
+///
+/// For ad-hoc / Homebrew upgrades where the new binary's CDHash is not yet in
+/// the item's Keychain ACL (`errSecInteractionNotAllowed` / `errSecAuthFailed`),
+/// falls back once to `/usr/bin/security find-generic-password` so existing
+/// upgrades do not lock users out until they next save their password in
+/// S' MacRDP Controller.
+#[cfg(target_os = "macos")]
 pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
-    let out = std::process::Command::new("security")
+    use core_foundation::base::{kCFAllocatorDefault, CFGetTypeID, CFRelease, CFTypeRef, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::data::{CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID, CFDataRef};
+    use core_foundation::dictionary::{
+        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
+        CFDictionaryRef,
+    };
+    use core_foundation::string::{CFString, CFStringRef};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecReturnData: CFStringRef;
+        static kSecMatchLimit: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+        static kSecUseAuthenticationUI: CFStringRef;
+        static kSecUseAuthenticationUIFail: CFStringRef;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
+    }
+
+    const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+    let service = CFString::new("s-macrdp");
+    let account = CFString::new(username);
+    let return_data = CFBoolean::true_value();
+
+    let mut result: CFTypeRef = ptr::null();
+    let status = unsafe {
+        let keys: [*const c_void; 6] = [
+            kSecClass as *const c_void,
+            kSecAttrService as *const c_void,
+            kSecAttrAccount as *const c_void,
+            kSecReturnData as *const c_void,
+            kSecMatchLimit as *const c_void,
+            kSecUseAuthenticationUI as *const c_void,
+        ];
+        let values: [*const c_void; 6] = [
+            kSecClassGenericPassword as *const c_void,
+            service.as_concrete_TypeRef() as *const c_void,
+            account.as_concrete_TypeRef() as *const c_void,
+            return_data.as_concrete_TypeRef() as *const c_void,
+            kSecMatchLimitOne as *const c_void,
+            kSecUseAuthenticationUIFail as *const c_void,
+        ];
+        let query = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            keys.as_ptr(),
+            values.as_ptr(),
+            keys.len() as isize,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        if query.is_null() {
+            return Err(anyhow!("failed to build Security.framework Keychain query"));
+        }
+        let st = SecItemCopyMatching(query, &mut result);
+        CFRelease(query as CFTypeRef);
+        st
+    };
+
+    if status == ERR_SEC_INTERACTION_NOT_ALLOWED || status == ERR_SEC_AUTH_FAILED {
+        if !result.is_null() {
+            unsafe { CFRelease(result) };
+        }
+        tracing::warn!(
+            status,
+            "direct Keychain lookup denied by ACL (re-save password in S' MacRDP Controller to refresh ACL); trying /usr/bin/security fallback"
+        );
+        return read_password_via_security_cli(username).with_context(|| {
+            format!(
+                "keychain entry inaccessible (direct OSStatus {status}; re-save password in S' MacRDP Controller)"
+            )
+        });
+    }
+
+    if status != ERR_SEC_SUCCESS {
+        if !result.is_null() {
+            unsafe { CFRelease(result) };
+        }
+        return Err(anyhow!(
+            "keychain entry not found or inaccessible (OSStatus {status}; save it in S' MacRDP Controller)"
+        ));
+    }
+    if result.is_null() {
+        return Err(anyhow!("keychain returned null data for s-macrdp"));
+    }
+
+    let mut bytes = unsafe {
+        if CFGetTypeID(result) != CFDataGetTypeID() {
+            CFRelease(result);
+            return Err(anyhow!("keychain returned unexpected CoreFoundation type"));
+        }
+        let data_ref = result as CFDataRef;
+        let len = CFDataGetLength(data_ref);
+        let ptr = CFDataGetBytePtr(data_ref);
+        let copied = if len > 0 && !ptr.is_null() {
+            let mut buf = Zeroizing::new(vec![0u8; len as usize]);
+            std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), len as usize);
+            buf
+        } else {
+            Zeroizing::new(Vec::new())
+        };
+        CFRelease(result);
+        copied
+    };
+
+    let raw = std::mem::take(&mut *bytes);
+    let s = match String::from_utf8(raw) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            drop(Zeroizing::new(e.into_bytes()));
+            return Err(anyhow!("keychain returned non-UTF8 bytes"));
+        }
+    };
+    if s.is_empty() {
+        return Err(anyhow!("keychain entry for s-macrdp is empty"));
+    }
+    Ok(s)
+}
+
+#[cfg(target_os = "macos")]
+fn read_password_via_security_cli(username: &str) -> Result<Zeroizing<String>> {
+    let out = std::process::Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
@@ -148,23 +286,39 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
             username,
             "-w",
         ])
+        .stdin(std::process::Stdio::null())
         .output()
-        .context("invoke security(1)")?;
+        .context("spawn /usr/bin/security")?;
+    let mut stdout = Zeroizing::new(out.stdout);
     if !out.status.success() {
         return Err(anyhow!(
-            "keychain entry not found (run: security add-generic-password -s s-macrdp -a {username} -w)"
+            "/usr/bin/security exited with status {}",
+            out.status
         ));
     }
-    // Wrap as soon as we touch the bytes so the underlying allocation is
-    // zeroed when this scope drops. `security` appends a single \n.
-    let mut s = Zeroizing::new(
-        String::from_utf8(out.stdout).map_err(|_| anyhow!("keychain returned non-UTF8 bytes"))?,
-    );
+    let raw = std::mem::take(&mut *stdout);
+    let mut s = match String::from_utf8(raw) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            drop(Zeroizing::new(e.into_bytes()));
+            return Err(anyhow!("/usr/bin/security returned non-UTF8 bytes"));
+        }
+    };
     if s.ends_with('\n') {
         s.pop();
+        if s.ends_with('\r') {
+            s.pop();
+        }
     }
     if s.is_empty() {
         return Err(anyhow!("keychain entry for s-macrdp is empty"));
     }
     Ok(s)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_password_from_keychain(_username: &str) -> Result<Zeroizing<String>> {
+    Err(anyhow!(
+        "keychain credential lookup is only supported on macOS"
+    ))
 }

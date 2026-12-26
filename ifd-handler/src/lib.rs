@@ -69,6 +69,10 @@ const TAG_IFD_SLOTS_NUMBER: Dword = 0x0FAE;
 const TAG_IFD_SIMULTANEOUS_ACCESS: Dword = 0x0FAF;
 
 const MAX_ATR: usize = 33;
+/// Upper bound on an APDU response length (ISO 7816 extended max + SW1/SW2).
+/// Validated *before* allocating `vec![0u8; len]` so a bogus wire length can
+/// never crash `com.apple.ifdreader.slotd`.
+const MAX_APDU_RESP: usize = 65_546;
 const IO_TIMEOUT: Duration = Duration::from_millis(5000);
 
 // ---- protocol opcodes ----
@@ -183,31 +187,54 @@ fn read_vec(s: &mut UnixStream, len: usize) -> std::io::Result<Vec<u8>> {
     Ok(v)
 }
 
+fn lock_state() -> std::sync::MutexGuard<'static, State> {
+    state().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ffi_guard(f: impl FnOnce() -> ResponseCode) -> ResponseCode {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(IFD_COMMUNICATION_ERROR)
+}
+
+fn bounded_resp_len(wire_len: u32, caller_cap: usize) -> Option<usize> {
+    let len = usize::try_from(wire_len).ok()?;
+    if len > caller_cap.min(MAX_APDU_RESP) {
+        None
+    } else {
+        Some(len)
+    }
+}
+
 // ---- IFDHandler v3.0 entry points ----
 
 /// Open the reader (called when slotd matches the trigger device). We connect
 /// lazily per op, so just clear stale state.
 #[no_mangle]
 pub extern "C" fn IFDHCreateChannelByName(_Lun: Dword, _DeviceName: Lpstr) -> ResponseCode {
-    state().lock().unwrap().reset();
-    IFD_SUCCESS
+    ffi_guard(|| {
+        lock_state().reset();
+        IFD_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn IFDHCreateChannel(_Lun: Dword, _Channel: Dword) -> ResponseCode {
-    state().lock().unwrap().reset();
-    IFD_SUCCESS
+    ffi_guard(|| {
+        lock_state().reset();
+        IFD_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn IFDHCloseChannel(_Lun: Dword) -> ResponseCode {
-    let mut s = state().lock().unwrap();
-    // Best-effort power-off, then drop the connection.
-    let _ = with_conn(&mut s, |c| {
-        c.write_all(&[CMD_POWER_OFF]).and_then(|_| read_u8(c))
-    });
-    s.reset();
-    IFD_SUCCESS
+    ffi_guard(|| {
+        let mut s = lock_state();
+        // Best-effort power-off, then drop the connection.
+        let _ = with_conn(&mut s, |c| {
+            c.write_all(&[CMD_POWER_OFF]).and_then(|_| read_u8(c))
+        });
+        s.reset();
+        IFD_SUCCESS
+    })
 }
 
 /// Report fixed capabilities. The buffer at `Value` has capacity `*Length` on
@@ -222,45 +249,47 @@ pub unsafe extern "C" fn IFDHGetCapabilities(
     Length: PDword,
     Value: PUchar,
 ) -> ResponseCode {
-    if Length.is_null() {
-        return IFD_COMMUNICATION_ERROR;
-    }
-    let cap = unsafe { *Length } as usize;
-    let write_bytes = |bytes: &[u8]| -> bool {
-        if Value.is_null() || cap < bytes.len() {
-            return false;
+    ffi_guard(|| {
+        if Length.is_null() {
+            return IFD_COMMUNICATION_ERROR;
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), Value, bytes.len());
-            *Length = bytes.len() as u32;
-        }
-        true
-    };
-    match Tag {
-        TAG_IFD_SLOTS_NUMBER | TAG_IFD_SIMULTANEOUS_ACCESS => {
-            if write_bytes(&[1u8]) {
-                IFD_SUCCESS
-            } else {
-                IFD_ERROR_TAG
+        let cap = unsafe { *Length } as usize;
+        let write_bytes = |bytes: &[u8]| -> bool {
+            if Value.is_null() || cap < bytes.len() {
+                return false;
             }
-        }
-        TAG_IFD_THREAD_SAFE | TAG_IFD_SLOT_THREAD_SAFE => {
-            if write_bytes(&[0u8]) {
-                IFD_SUCCESS
-            } else {
-                IFD_ERROR_TAG
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), Value, bytes.len());
+                *Length = bytes.len() as u32;
             }
-        }
-        TAG_IFD_ATR => {
-            let atr = state().lock().unwrap().atr.clone();
-            if write_bytes(&atr) {
-                IFD_SUCCESS
-            } else {
-                IFD_ERROR_TAG
+            true
+        };
+        match Tag {
+            TAG_IFD_SLOTS_NUMBER | TAG_IFD_SIMULTANEOUS_ACCESS => {
+                if write_bytes(&[1u8]) {
+                    IFD_SUCCESS
+                } else {
+                    IFD_ERROR_TAG
+                }
             }
+            TAG_IFD_THREAD_SAFE | TAG_IFD_SLOT_THREAD_SAFE => {
+                if write_bytes(&[0u8]) {
+                    IFD_SUCCESS
+                } else {
+                    IFD_ERROR_TAG
+                }
+            }
+            TAG_IFD_ATR => {
+                let atr = lock_state().atr.clone();
+                if write_bytes(&atr) {
+                    IFD_SUCCESS
+                } else {
+                    IFD_ERROR_TAG
+                }
+            }
+            _ => IFD_ERROR_TAG,
         }
-        _ => IFD_ERROR_TAG,
-    }
+    })
 }
 
 #[no_mangle]
@@ -298,55 +327,63 @@ pub unsafe extern "C" fn IFDHPowerICC(
     Atr: PUchar,
     AtrLength: PDword,
 ) -> ResponseCode {
-    let mut s = state().lock().unwrap();
-    match Action {
-        IFD_POWER_UP | IFD_RESET => {
-            let result = with_conn(&mut s, |c| {
-                c.write_all(&[CMD_POWER_ON])?;
-                let status = read_u8(c)?;
-                if status != 0 {
-                    return Ok(None); // no card
-                }
-                let len = read_u8(c)? as usize;
-                Ok(Some(read_vec(c, len)?))
-            });
-            match result {
-                Ok(Some(atr)) if !atr.is_empty() && atr.len() <= MAX_ATR => {
-                    s.atr = atr.clone();
-                    if Atr.is_null() || AtrLength.is_null() {
-                        return IFD_COMMUNICATION_ERROR;
+    ffi_guard(|| {
+        let mut s = lock_state();
+        match Action {
+            IFD_POWER_UP | IFD_RESET => {
+                let result = with_conn(&mut s, |c| {
+                    c.write_all(&[CMD_POWER_ON])?;
+                    let status = read_u8(c)?;
+                    if status != 0 {
+                        return Ok(None); // no card
                     }
-                    // Per the IFDHandler v3.0 contract the `Atr` buffer is always
-                    // MAX_ATR_SIZE (33) and `*AtrLength` is OUTPUT-only — macOS
-                    // slotd passes it in as 0, so we must NOT treat it as an input
-                    // capacity bound. We already guard atr.len() <= MAX_ATR above.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(atr.as_ptr(), Atr, atr.len());
-                        *AtrLength = atr.len() as u32;
+                    let len = read_u8(c)? as usize;
+                    if len == 0 || len > MAX_ATR {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "ATR length out of bounds",
+                        ));
                     }
-                    IFD_SUCCESS
-                }
-                _ => {
-                    s.atr.clear();
-                    if !AtrLength.is_null() {
-                        unsafe { *AtrLength = 0 };
+                    Ok(Some(read_vec(c, len)?))
+                });
+                match result {
+                    Ok(Some(atr)) if !atr.is_empty() && atr.len() <= MAX_ATR => {
+                        s.atr = atr.clone();
+                        if Atr.is_null() || AtrLength.is_null() {
+                            return IFD_COMMUNICATION_ERROR;
+                        }
+                        // Per the IFDHandler v3.0 contract the `Atr` buffer is always
+                        // MAX_ATR_SIZE (33) and `*AtrLength` is OUTPUT-only — macOS
+                        // slotd passes it in as 0, so we must NOT treat it as an input
+                        // capacity bound. We already guard atr.len() <= MAX_ATR above.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(atr.as_ptr(), Atr, atr.len());
+                            *AtrLength = atr.len() as u32;
+                        }
+                        IFD_SUCCESS
                     }
-                    IFD_ERROR_POWER_ACTION
+                    _ => {
+                        s.atr.clear();
+                        if !AtrLength.is_null() {
+                            unsafe { *AtrLength = 0 };
+                        }
+                        IFD_ERROR_POWER_ACTION
+                    }
                 }
             }
-        }
-        IFD_POWER_DOWN => {
-            let _ = with_conn(&mut s, |c| {
-                c.write_all(&[CMD_POWER_OFF]).and_then(|_| read_u8(c))
-            });
-            s.atr.clear();
-            if !AtrLength.is_null() {
-                unsafe { *AtrLength = 0 };
+            IFD_POWER_DOWN => {
+                let _ = with_conn(&mut s, |c| {
+                    c.write_all(&[CMD_POWER_OFF]).and_then(|_| read_u8(c))
+                });
+                s.atr.clear();
+                if !AtrLength.is_null() {
+                    unsafe { *AtrLength = 0 };
+                }
+                IFD_SUCCESS
             }
-            IFD_SUCCESS
+            _ => IFD_NOT_SUPPORTED,
         }
-        _ => IFD_NOT_SUPPORTED,
-    }
+    })
 }
 
 /// Forward one command APDU to the client's card and return its response.
@@ -363,51 +400,65 @@ pub unsafe extern "C" fn IFDHTransmitToICC(
     RxLength: PDword,
     RecvPci: *mut ScardIoHeader,
 ) -> ResponseCode {
-    if RxLength.is_null() {
-        return IFD_COMMUNICATION_ERROR;
-    }
-    // Caller's recv-buffer capacity; forwarded so the server requests exactly
-    // this much from the card (extended responses need more than a fixed cap).
-    let recv_cap: u32 = unsafe { *RxLength };
-    let cap = recv_cap as usize;
-    let apdu: Vec<u8> = if TxLength == 0 || TxBuffer.is_null() {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(TxBuffer, TxLength as usize).to_vec() }
-    };
-
-    let mut s = state().lock().unwrap();
-    let result = with_conn(&mut s, |c| {
-        let mut req = Vec::with_capacity(9 + apdu.len());
-        req.push(CMD_TRANSMIT);
-        req.extend_from_slice(&(apdu.len() as u32).to_be_bytes()); // send_len
-        req.extend_from_slice(&apdu);
-        req.extend_from_slice(&recv_cap.to_be_bytes()); // recv_len
-        c.write_all(&req)?;
-        let status = read_u8(c)?;
-        if status != 0 {
-            return Ok(None);
+    ffi_guard(|| {
+        if RxLength.is_null() {
+            return IFD_COMMUNICATION_ERROR;
         }
-        let len = read_u32(c)? as usize;
-        Ok(Some(read_vec(c, len)?))
-    });
-
-    match result {
-        Ok(Some(resp)) => {
-            if RxBuffer.is_null() || cap < resp.len() {
+        // Caller's recv-buffer capacity; forwarded so the server requests exactly
+        // this much from the card (extended responses need more than a fixed cap).
+        let recv_cap: u32 = unsafe { *RxLength };
+        let cap = recv_cap as usize;
+        let apdu: Vec<u8> = if TxLength == 0 || TxBuffer.is_null() {
+            Vec::new()
+        } else {
+            let tx_len = TxLength as usize;
+            if tx_len > MAX_APDU_RESP {
                 return IFD_COMMUNICATION_ERROR;
             }
-            unsafe {
-                std::ptr::copy_nonoverlapping(resp.as_ptr(), RxBuffer, resp.len());
-                *RxLength = resp.len() as u32;
-                if !RecvPci.is_null() {
-                    (*RecvPci).protocol = _SendPci.protocol;
-                }
+            unsafe { std::slice::from_raw_parts(TxBuffer, tx_len).to_vec() }
+        };
+
+        let mut s = lock_state();
+        let result = with_conn(&mut s, |c| {
+            let mut req = Vec::with_capacity(9 + apdu.len());
+            req.push(CMD_TRANSMIT);
+            req.extend_from_slice(&(apdu.len() as u32).to_be_bytes()); // send_len
+            req.extend_from_slice(&apdu);
+            req.extend_from_slice(&recv_cap.to_be_bytes()); // recv_len
+            c.write_all(&req)?;
+            let status = read_u8(c)?;
+            if status != 0 {
+                return Ok(None);
             }
-            IFD_SUCCESS
+            let wire_len = read_u32(c)?;
+            // Validate length BEFORE allocating `vec![0u8; len]` so a huge or
+            // bogus wire length cannot OOM `com.apple.ifdreader.slotd`.
+            let Some(len) = bounded_resp_len(wire_len, cap) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "response length exceeds caller capacity or APDU cap",
+                ));
+            };
+            Ok(Some(read_vec(c, len)?))
+        });
+
+        match result {
+            Ok(Some(resp)) => {
+                if RxBuffer.is_null() || cap < resp.len() {
+                    return IFD_COMMUNICATION_ERROR;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(resp.as_ptr(), RxBuffer, resp.len());
+                    *RxLength = resp.len() as u32;
+                    if !RecvPci.is_null() {
+                        (*RecvPci).protocol = _SendPci.protocol;
+                    }
+                }
+                IFD_SUCCESS
+            }
+            _ => IFD_COMMUNICATION_ERROR,
         }
-        _ => IFD_COMMUNICATION_ERROR,
-    }
+    })
 }
 
 /// # Safety
@@ -423,23 +474,50 @@ pub unsafe extern "C" fn IFDHControl(
     _RxLength: Dword,
     pdwBytesReturned: PDword,
 ) -> ResponseCode {
-    if !pdwBytesReturned.is_null() {
-        unsafe { *pdwBytesReturned = 0 };
-    }
-    IFD_NOT_SUPPORTED
+    ffi_guard(|| {
+        if !pdwBytesReturned.is_null() {
+            unsafe { *pdwBytesReturned = 0 };
+        }
+        IFD_NOT_SUPPORTED
+    })
 }
 
 /// Is a card present? Polled frequently by slotd.
 #[no_mangle]
 pub extern "C" fn IFDHICCPresence(_Lun: Dword) -> ResponseCode {
-    let mut s = state().lock().unwrap();
-    let present = with_conn(&mut s, |c| {
-        c.write_all(&[CMD_PRESENCE])?;
-        read_u8(c)
-    });
-    match present {
-        Ok(1) => IFD_ICC_PRESENT,
-        Ok(_) => IFD_ICC_NOT_PRESENT,
-        Err(()) => IFD_ICC_NOT_PRESENT, // macrdp not listening → no card
+    ffi_guard(|| {
+        let mut s = lock_state();
+        let present = with_conn(&mut s, |c| {
+            c.write_all(&[CMD_PRESENCE])?;
+            read_u8(c)
+        });
+        match present {
+            Ok(1) => IFD_ICC_PRESENT,
+            Ok(_) => IFD_ICC_NOT_PRESENT,
+            Err(()) => IFD_ICC_NOT_PRESENT, // macrdp not listening → no card
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_resp_len_rejects_oversized_wire_lengths_before_alloc() {
+        assert_eq!(bounded_resp_len(256, 512), Some(256));
+        assert_eq!(bounded_resp_len(512, 512), Some(512));
+        assert_eq!(bounded_resp_len(513, 512), None);
+        assert_eq!(bounded_resp_len(u32::MAX, usize::MAX), None);
+        assert_eq!(
+            bounded_resp_len((MAX_APDU_RESP as u32) + 1, 1_000_000),
+            None
+        );
+    }
+
+    #[test]
+    fn ffi_guard_converts_panic_to_communication_error() {
+        let rc = ffi_guard(|| panic!("simulated FFI panic"));
+        assert_eq!(rc, IFD_COMMUNICATION_ERROR);
     }
 }
