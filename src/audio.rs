@@ -78,6 +78,7 @@ pub struct MacRdpsnd {
     // would receive ~2x the audio. Each `start()` claims a new generation;
     // older capture loops observe the bump and exit, so at most one runs.
     generation: Arc<AtomicU64>,
+    shutdown: Arc<tokio::sync::Notify>,
     /// Shared "client minimized / SuppressOutput" flag, same Arc the
     /// vendor server flips and capture.rs reads. `None` disables the
     /// audio mute (e.g., test/Linux-stub builds without server plumbing).
@@ -118,6 +119,7 @@ impl MacRdpsnd {
             sender: Arc::new(Mutex::new(None)),
             audio_sender: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
             display_suppressed,
             mute_on_minimize,
             enable_aac,
@@ -144,6 +146,7 @@ impl SoundServerFactory for MacRdpsnd {
             sender: self.sender.clone(),
             audio_sender: self.audio_sender.clone(),
             generation: self.generation.clone(),
+            shutdown: self.shutdown.clone(),
             my_gen: 0,
             formats,
             display_suppressed: self.display_suppressed.clone(),
@@ -209,6 +212,7 @@ struct MacRdpsndBackend {
     sender: Sender,
     audio_sender: AudioSender,
     generation: Arc<AtomicU64>,
+    shutdown: Arc<tokio::sync::Notify>,
     // Generation claimed by this backend's capture loop, 0 until `start()`.
     my_gen: u64,
     formats: Vec<AudioFormat>,
@@ -264,10 +268,14 @@ impl RdpsndServerHandler for MacRdpsndBackend {
         // connection sees the bump on its next iteration and exits, so it
         // never feeds the shared event channel alongside this one.
         self.my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Wake any superseded capture loop blocked on a silent SCK stream so
+        // its OS thread and AsyncSCStream exit promptly instead of leaking.
+        self.shutdown.notify_waiters();
 
         let sender = self.sender.clone();
         let audio_sender = self.audio_sender.clone();
         let generation = self.generation.clone();
+        let shutdown = self.shutdown.clone();
         let my_gen = self.my_gen;
         let display_suppressed = self.display_suppressed.clone();
         let mute_on_minimize = self.mute_on_minimize;
@@ -302,6 +310,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                         sender,
                         audio_sender,
                         generation,
+                        shutdown,
                         my_gen,
                         display_suppressed,
                         mute_on_minimize,
@@ -323,12 +332,30 @@ impl RdpsndServerHandler for MacRdpsndBackend {
     fn stop(&mut self) {
         // Retire our capture loop, but only if it is still the active one — a
         // newer connection may have already superseded us.
-        let _ = self.generation.compare_exchange(
-            self.my_gen,
-            self.my_gen + 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        if self
+            .generation
+            .compare_exchange(
+                self.my_gen,
+                self.my_gen + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            // Clear stale closed senders so a fast reconnect does not pick up
+            // a dead sender before `set_audio_sender` runs.
+            if let Ok(mut guard) = self.audio_sender.lock() {
+                if guard.as_ref().is_some_and(|tx| tx.is_closed()) {
+                    *guard = None;
+                }
+            }
+            if let Ok(mut guard) = self.sender.lock() {
+                if guard.as_ref().is_some_and(|tx| tx.is_closed()) {
+                    *guard = None;
+                }
+            }
+            self.shutdown.notify_waiters();
+        }
     }
 }
 
@@ -431,6 +458,7 @@ async fn capture_loop(
     sender: Sender,
     audio_sender: AudioSender,
     generation: Arc<AtomicU64>,
+    shutdown: Arc<tokio::sync::Notify>,
     my_gen: u64,
     display_suppressed: Option<Arc<AtomicBool>>,
     mute_on_minimize: bool,
@@ -443,42 +471,6 @@ async fn capture_loop(
     use rubato::Resampler;
     use screencapturekit::async_api::{AsyncSCShareableContent, AsyncSCStream};
     use screencapturekit::prelude::{SCContentFilter, SCStreamConfiguration, SCStreamOutputType};
-
-    let content = AsyncSCShareableContent::get()
-        .await
-        .map_err(|e| anyhow!("SCShareableContent for audio: {e:?}"))?;
-    let displays = content.displays();
-    // Bind to the SAME display the video path captures. With --detach-primary /
-    // --capture-primary the physical primary is disabled/captured once a client
-    // connects, so binding the audio stream to it (the old `displays.first()`)
-    // killed the stream's content source — audio cut out, or the restart loop
-    // thrashed it in and out. The virtual display survives both, so follow it.
-    // Falls back to the first display if the id isn't enumerated (transient).
-    let display = match target_display_id {
-        Some(id) => displays
-            .iter()
-            .find(|d| d.display_id() == id)
-            .or_else(|| {
-                warn!(
-                    target_id = id,
-                    "audio: no SCK display with that id; using the first display"
-                );
-                displays.first()
-            })
-            .context("no displays for audio capture")?,
-        None => displays.first().context("no displays for audio capture")?,
-    };
-    let bound_display_id = display.display_id();
-    tracing::debug!(
-        bound_display_id,
-        requested = ?target_display_id,
-        "audio: SCStream content filter bound to display"
-    );
-
-    let filter = SCContentFilter::create()
-        .with_display(display)
-        .with_excluding_windows(&[])
-        .build();
 
     let config = SCStreamConfiguration::new()
         .with_captures_audio(true)
@@ -614,6 +606,50 @@ async fn capture_loop(
         let mut source = if let Some(tap) = tap {
             CaptureSource::Tap(tap)
         } else {
+            // Enumerate displays and build `SCContentFilter` inside the SCK
+            // branch so CoreAudioTap starts immediately without SCK overhead,
+            // and SCK restarts pick up display topology changes cleanly.
+            let content = match AsyncSCShareableContent::get().await {
+                Ok(c) => c,
+                Err(error) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let backoff = backoff_ms(consecutive_failures);
+                    warn!(
+                        attempt = consecutive_failures,
+                        backoff_ms = backoff,
+                        "audio SCShareableContent::get failed; retrying: {error:?}"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(backoff)) => {}
+                        _ = shutdown.notified() => {}
+                    }
+                    continue 'reconnect;
+                }
+            };
+            let displays = content.displays();
+            let target_display = match target_display_id {
+                Some(id) => displays
+                    .iter()
+                    .find(|d| d.display_id() == id)
+                    .or_else(|| {
+                        warn!(
+                            target_id = id,
+                            "audio: no SCK display with that id; using the first display"
+                        );
+                        displays.first()
+                    })
+                    .context("no displays for audio capture")?,
+                None => displays.first().context("no displays for audio capture")?,
+            };
+            tracing::debug!(
+                bound_display_id = target_display.display_id(),
+                requested = ?target_display_id,
+                "audio: SCStream content filter bound to display"
+            );
+            let filter = SCContentFilter::create()
+                .with_display(target_display)
+                .with_excluding_windows(&[])
+                .build();
             let stream = AsyncSCStream::new(&filter, &config, 2, SCStreamOutputType::Audio);
             if let Err(error) = stream.start_capture() {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -623,7 +659,10 @@ async fn capture_loop(
                     backoff_ms = backoff,
                     "audio start_capture failed; retrying: {error:?}"
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(backoff)) => {}
+                    _ = shutdown.notified() => {}
+                }
                 continue 'reconnect;
             }
             debug!(my_gen, "audio capture started");
@@ -643,10 +682,15 @@ async fn capture_loop(
                 "PCM audio pacing"
             );
         }
-        // Drop any partial pre-gap chunk so we don't stitch samples across the
-        // restart discontinuity.
+        // Reset input buffer, FFT resampler overlap state, and AAC converter
+        // across restarts / manual resync so pre-gap audio never stitches onto
+        // fresh samples and causes clicks.
         input_buf[0].clear();
         input_buf[1].clear();
+        resampler.reset();
+        if let Some(enc) = aac_encoder.as_mut() {
+            enc.reset();
+        }
 
         loop {
             if generation.load(Ordering::SeqCst) != my_gen {
@@ -683,15 +727,48 @@ async fn capture_loop(
                     let now_ms = start_instant.elapsed().as_millis() as u32;
                     waves_dropped_at_latency_limit += pcm_queue.dispatch(audio_ref, now_ms);
                     if pcm_queue.waves.is_empty() {
-                        break next_input.await;
+                        break tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => None,
+                            _ = audio_ref.closed() => None,
+                            result = &mut next_input => result,
+                        };
                     }
-                    tokio::select! {
-                        result = &mut next_input => break result,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+                    // When IronRDP's audio channel is full (`capacity == 0`),
+                    // wait on `reserve()` instead of polling; when it holds 1
+                    // wave, wait briefly (5 ms) or until the next sample / shutdown.
+                    if audio_ref.capacity() == 0 {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => break None,
+                            _ = audio_ref.closed() => break None,
+                            _ = audio_ref.reserve() => {}
+                            result = &mut next_input => break result,
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => break None,
+                            _ = audio_ref.closed() => break None,
+                            result = &mut next_input => break result,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                        }
                     }
                 }
             } else {
-                source.next(stats).await
+                let closed_fut = async {
+                    if let Some(a) = audio_s.as_ref() {
+                        a.closed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = shutdown.notified() => None,
+                    _ = closed_fut => None,
+                    result = source.next(stats) => result,
+                }
             };
             if generation.load(Ordering::SeqCst) != my_gen
                 || audio_s.as_ref().is_some_and(|a| a.is_closed())
@@ -862,16 +939,25 @@ async fn capture_loop(
                     bytes_emitted += data.len() as u64;
                     let ts_ms = start_instant.elapsed().as_millis() as u32;
 
-                    // Lazy resolve both senders on first need. If set_sender /
-                    // set_audio_sender haven't populated their Mutexes yet, retry
-                    // next time there is a wave to send.
+                    // Lazy resolve both senders on first need, ignoring any
+                    // stale closed sender left by a previous connection before
+                    // `set_audio_sender` populates the new one.
                     if audio_s.is_none() {
-                        audio_s = audio_sender.lock().unwrap().clone();
+                        audio_s = audio_sender
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .filter(|tx| !tx.is_closed())
+                            .cloned();
                     }
                     if let Some(audio_ref) = audio_s.as_ref() {
                         if !use_aac {
                             waves_dropped_at_latency_limit +=
                                 pcm_queue.push((data, ts_ms, duration_ms));
+                            // Dispatch immediately instead of waiting for the
+                            // next loop iteration/timer tick.
+                            let now_ms = start_instant.elapsed().as_millis() as u32;
+                            waves_dropped_at_latency_limit += pcm_queue.dispatch(audio_ref, now_ms);
                             continue;
                         }
                         // Bounded channel: send().await applies backpressure if
@@ -894,7 +980,12 @@ async fn capture_loop(
                         // over it would mistime — but our vendored server always
                         // wires the audio sender, so AAC never takes this branch.
                         if s.is_none() {
-                            s = sender.lock().unwrap().clone();
+                            s = sender
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .filter(|tx| !tx.is_closed())
+                                .cloned();
                         }
                         let Some(s_ref) = s.as_ref() else { continue };
                         if s_ref
@@ -981,6 +1072,7 @@ async fn capture_loop(
     _sender: Sender,
     _audio_sender: AudioSender,
     _generation: Arc<AtomicU64>,
+    _shutdown: Arc<tokio::sync::Notify>,
     _my_gen: u64,
     _display_suppressed: Option<Arc<AtomicBool>>,
     _mute_on_minimize: bool,
@@ -1006,13 +1098,15 @@ fn float_list_to_planar_f32_stereo(
 
     if list.num_buffers() >= 2 {
         // Planar: one mono buffer per channel. Channel 0 -> L, channel 1 -> R.
-        let left = bytes_to_f32(first.data());
-        let right = list
+        let mut left = bytes_to_f32(first.data());
+        let mut right = list
             .get(1)
             .map(|b| bytes_to_f32(b.data()))
             .unwrap_or_else(|| left.clone());
         let n = left.len().min(right.len());
-        return (left[..n].to_vec(), right[..n].to_vec());
+        left.truncate(n);
+        right.truncate(n);
+        return (left, right);
     }
 
     // Single buffer: interleaved across `number_channels`, or mono.

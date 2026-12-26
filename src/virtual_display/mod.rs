@@ -1677,24 +1677,20 @@ mod macos {
                  which disturbs the remote cursor; their clicks are swallowed."
             );
 
+            let refit_active = std::sync::Arc::new(std::sync::Mutex::new(true));
             if displaced {
-                // The displace pushed the user's windows OFF the vd (they
-                // travelled with the physical). Now pull them back onto the vd —
-                // this is the step that actually makes the client see them.
-                // Deliberately HERE, after every fallible step: install has
-                // succeeded, so the windows can't be swept onto a vd the user
-                // ends up unable to see (a failed install re-mirrors instead).
-                // Detached + delayed so it runs after the displace has
-                // registered in the WindowServer and doesn't block this
-                // watcher-task's install. Two sweeps for the same reason
-                // capture.rs uses two: the WindowServer relayout from the
-                // displace has variable timing and can trail the first sweep.
-                // A no-op second sweep is cheap.
                 let vd_for_gather = virtual_display_id;
+                let active_for_gather = std::sync::Arc::clone(&refit_active);
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(900));
+                    if !*active_for_gather.lock().unwrap_or_else(|e| e.into_inner()) {
+                        return;
+                    }
                     let first = crate::input::gather_windows_onto_display(vd_for_gather);
                     std::thread::sleep(Duration::from_millis(1000));
+                    if !*active_for_gather.lock().unwrap_or_else(|e| e.into_inner()) {
+                        return;
+                    }
                     let second = crate::input::gather_windows_onto_display(vd_for_gather);
                     if first > 0 || second > 0 {
                         tracing::info!(
@@ -1713,7 +1709,7 @@ mod macos {
                 shielded: targets,
                 moved_arrangement: !keep_physical_main,
                 broke_mirror,
-                refit_active: std::sync::Arc::new(std::sync::Mutex::new(true)),
+                refit_active,
                 session_helper,
             })
         }

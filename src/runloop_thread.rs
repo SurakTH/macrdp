@@ -58,64 +58,58 @@ extern "C" fn perform(_info: *const c_void) {
     let Some(state) = STATE.get() else { return };
     let drained: Vec<Job> = std::mem::take(&mut *state.queue.lock().unwrap());
     for job in drained {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        objc2::rc::autoreleasepool(|_| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        });
     }
 }
 
 fn ensure_started() -> &'static State {
-    if let Some(s) = STATE.get() {
-        return s;
-    }
-    // sync_channel(0) → rendezvous; we block until the worker thread has
-    // initialized its runloop and source and reports back.
-    let (tx, rx) = sync_channel::<&'static State>(0);
-    thread::Builder::new()
-        .name("macrdp-cfrunloop".into())
-        .spawn(move || {
-            let runloop = CFRunLoop::get_current();
-            // CFRunLoopSourceContext is read by CF synchronously inside
-            // CFRunLoopSourceCreate, so a stack-allocated context here is
-            // fine — CF copies what it needs.
-            let mut context = CFRunLoopSourceContext {
-                version: 0,
-                info: std::ptr::null_mut(),
-                retain: None,
-                release: None,
-                copyDescription: None,
-                equal: None,
-                hash: None,
-                schedule: None,
-                cancel: None,
-                perform,
-            };
-            let src_ref = unsafe { CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &mut context) };
-            assert!(!src_ref.is_null(), "CFRunLoopSourceCreate returned null");
-            unsafe {
-                CFRunLoopAddSource(
-                    runloop.as_concrete_TypeRef(),
-                    src_ref,
-                    kCFRunLoopDefaultMode,
-                );
-            }
-            // Leak the State — it lives for the process lifetime.
-            let state: &'static State = Box::leak(Box::new(State {
-                queue: Mutex::new(Vec::new()),
-                source: SafeSourceRef(src_ref),
-                runloop: SafeRunLoop(runloop),
-            }));
-            // Publish before running. If another thread races us by
-            // calling submit() before STATE is set, ensure_started will
-            // block on rx.recv() until we send.
-            let _ = STATE.set(state);
-            tx.send(state).expect("submit caller dropped");
-            // Run forever. CFRunLoopRun returns only if every source/
-            // timer/observer is removed or the runloop is stopped; we do
-            // neither, so this never returns in practice.
-            CFRunLoop::run_current();
-            warn!("macrdp-cfrunloop thread exited unexpectedly");
-        })
-        .expect("spawn macrdp-cfrunloop thread");
-    rx.recv().expect("cfrunloop thread initialization failed")
+    STATE.get_or_init(|| {
+        // sync_channel(0) → rendezvous; we block until the worker thread has
+        // initialized its runloop and source and reports back. `OnceLock::get_or_init`
+        // serializes concurrent first callers so only one runloop thread is ever
+        // spawned and no submitted jobs can be dropped.
+        let (tx, rx) = sync_channel::<&'static State>(0);
+        thread::Builder::new()
+            .name("macrdp-cfrunloop".into())
+            .spawn(move || {
+                let runloop = CFRunLoop::get_current();
+                let mut context = CFRunLoopSourceContext {
+                    version: 0,
+                    info: std::ptr::null_mut(),
+                    retain: None,
+                    release: None,
+                    copyDescription: None,
+                    equal: None,
+                    hash: None,
+                    schedule: None,
+                    cancel: None,
+                    perform,
+                };
+                let src_ref =
+                    unsafe { CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &mut context) };
+                assert!(!src_ref.is_null(), "CFRunLoopSourceCreate returned null");
+                unsafe {
+                    CFRunLoopAddSource(
+                        runloop.as_concrete_TypeRef(),
+                        src_ref,
+                        kCFRunLoopDefaultMode,
+                    );
+                }
+                // Leak the State — it lives for the process lifetime.
+                let state: &'static State = Box::leak(Box::new(State {
+                    queue: Mutex::new(Vec::new()),
+                    source: SafeSourceRef(src_ref),
+                    runloop: SafeRunLoop(runloop),
+                }));
+                tx.send(state).expect("submit caller dropped");
+                CFRunLoop::run_current();
+                warn!("macrdp-cfrunloop thread exited unexpectedly");
+            })
+            .expect("spawn macrdp-cfrunloop thread");
+        rx.recv().expect("cfrunloop thread initialization failed")
+    })
 }
 
 /// Run `f` on the dedicated CFRunLoop thread. Returns immediately —

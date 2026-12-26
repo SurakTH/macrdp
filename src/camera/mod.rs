@@ -70,6 +70,107 @@ const MACRDP_CAMERA_DEVICE_UID: &str = "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F0";
 /// webcam is a real, decodable, live image — zero decode code, just I/O. Capped so
 /// it can't fill the disk. On macOS this also drives the VideoToolbox decoder
 /// (`decode.rs`) — the Phase-2b path that produces `CVPixelBuffer`s for Phase 3.
+#[cfg(target_os = "macos")]
+struct CameraDecodeWorker {
+    queue: std::sync::Arc<(
+        std::sync::Mutex<CameraDecodeQueue>,
+        std::sync::Condvar,
+    )>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+struct CameraDecodeQueue {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl CameraDecodeWorker {
+    const MAX_QUEUED_FRAMES: usize = 8;
+
+    fn spawn(width: u32, height: u32) -> Self {
+        let queue = std::sync::Arc::new((
+            std::sync::Mutex::new(CameraDecodeQueue {
+                frames: std::collections::VecDeque::with_capacity(Self::MAX_QUEUED_FRAMES),
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_queue = std::sync::Arc::clone(&queue);
+        let thread = std::thread::Builder::new()
+            .name("macrdp-camera-decode".into())
+            .spawn(move || {
+                let feed = match feed::CameraFeed::new() {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        tracing::info!(
+                            error = %e,
+                            "camera Phase-3b: no sink feed (extension inactive?) — decoding only"
+                        );
+                        None
+                    }
+                };
+                let mut decoder = match decode::H264Decoder::new(width, height, feed) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "camera: VideoToolbox decoder init failed");
+                        return;
+                    }
+                };
+                loop {
+                    let frame = {
+                        let (lock, cv) = &*worker_queue;
+                        let mut q = lock.lock().unwrap();
+                        while q.frames.is_empty() && !q.closed {
+                            q = cv.wait(q).unwrap();
+                        }
+                        if q.closed {
+                            break;
+                        }
+                        q.frames.pop_front()
+                    };
+                    if let Some(au) = frame {
+                        decoder.decode(&au);
+                    }
+                }
+                drop(decoder);
+            })
+            .ok();
+        Self { queue, thread }
+    }
+
+    fn enqueue(&self, data: &[u8]) {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if q.closed {
+            return;
+        }
+        if q.frames.len() >= Self::MAX_QUEUED_FRAMES {
+            q.frames.pop_front();
+        }
+        q.frames.push_back(data.to_vec());
+        cv.notify_one();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CameraDecodeWorker {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            q.frames.clear();
+            cv.notify_all();
+        }
+        // Wait for the worker to drop `H264Decoder`/`CameraFeed` (stopping the
+        // CMIO sink stream) before any renegotiated feed starts a new stream.
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct CameraSink {
     format: u8,
     width: u32,
@@ -80,7 +181,7 @@ struct CameraSink {
     frames: u64,
     dump_path: std::path::PathBuf,
     #[cfg(target_os = "macos")]
-    decoder: Option<decode::H264Decoder>,
+    worker: Option<CameraDecodeWorker>,
 }
 
 /// Cap the raw-stream dump (~10 MiB ≈ 25–30 s at 1080p20) so it can't grow forever.
@@ -97,13 +198,22 @@ impl CameraSink {
             frames: 0,
             dump_path: std::path::PathBuf::new(),
             #[cfg(target_os = "macos")]
-            decoder: None,
+            worker: None,
         }
     }
 }
 
 impl CameraSampleSink for CameraSink {
     fn on_media_type(&mut self, format: u8, width: u32, height: u32) {
+        // Tear down any previous decoder/CMIO feed FIRST so its Drop stops the
+        // old stream BEFORE a renegotiated media type starts a fresh one (and
+        // non-H.264 switches never feed garbage into a stale H.264 decoder).
+        #[cfg(target_os = "macos")]
+        {
+            self.worker = None;
+        }
+        self.dump = None;
+        self.dumped_bytes = 0;
         self.format = format;
         self.width = width;
         self.height = height;
@@ -141,17 +251,7 @@ impl CameraSampleSink for CameraSink {
         // isn't installed/active there's no device to feed, so we just decode.
         #[cfg(target_os = "macos")]
         if format == FORMAT_H264 {
-            let feed = match feed::CameraFeed::new() {
-                Ok(f) => Some(f),
-                Err(e) => {
-                    tracing::info!(error = %e, "camera Phase-3b: no sink feed (extension inactive?) — decoding only");
-                    None
-                }
-            };
-            match decode::H264Decoder::new(width, height, feed) {
-                Ok(d) => self.decoder = Some(d),
-                Err(e) => tracing::warn!(error = %e, "camera: VideoToolbox decoder init failed"),
-            }
+            self.worker = Some(CameraDecodeWorker::spawn(width, height));
         }
     }
 
@@ -179,11 +279,11 @@ impl CameraSampleSink for CameraSink {
                 }
             }
         }
-        // Phase 2b (macOS): decode the access unit → CVPixelBuffer (+ dump a JPEG
-        // frame periodically to confirm a decoded live image).
+        // Phase 2b (macOS): hand the access unit to the dedicated decode worker
+        // so synchronous VideoToolbox decode never stalls the RDP event loop.
         #[cfg(target_os = "macos")]
-        if let Some(d) = self.decoder.as_mut() {
-            d.decode(data);
+        if let Some(w) = self.worker.as_ref() {
+            w.enqueue(data);
         }
     }
 }

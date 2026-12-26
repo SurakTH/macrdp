@@ -37,6 +37,7 @@ use std::sync::OnceLock;
 type CGSConnectionID = c_int;
 
 type SLSMainConnectionIDFn = unsafe extern "C" fn() -> CGSConnectionID;
+type SLSGetCurrentCursorSeedFn = unsafe extern "C" fn() -> c_int;
 type SLSGetGlobalCursorDataSizeFn = unsafe extern "C" fn(CGSConnectionID, *mut c_int) -> c_int;
 // Signature (9 out params after the connection):
 //   data:             buffer to fill (caller-allocated, size from -DataSize)
@@ -80,6 +81,21 @@ fn resolve<T: Copy>(name: &str) -> Option<T> {
 fn main_connection_fn() -> Option<SLSMainConnectionIDFn> {
     static F: OnceLock<Option<SLSMainConnectionIDFn>> = OnceLock::new();
     *F.get_or_init(|| resolve("SLSMainConnectionID"))
+}
+
+fn cursor_seed_fn() -> Option<SLSGetCurrentCursorSeedFn> {
+    static F: OnceLock<Option<SLSGetCurrentCursorSeedFn>> = OnceLock::new();
+    *F.get_or_init(|| {
+        resolve("SLSGetCurrentCursorSeed").or_else(|| resolve("CGSGetCurrentCursorSeed"))
+    })
+}
+
+/// Fast integer seed that changes whenever WindowServer updates the composited
+/// cursor shape (including animated cursor frames). `None` if the private
+/// symbol is unavailable on this macOS version.
+pub fn current_cursor_seed() -> Option<i32> {
+    let f = cursor_seed_fn()?;
+    Some(unsafe { f() })
 }
 
 fn cursor_data_size_fn() -> Option<SLSGetGlobalCursorDataSizeFn> {
@@ -153,8 +169,12 @@ pub fn copy_current_system_cursor() -> Option<(Vec<u8>, u16, u16, u16, u16)> {
         }
         let w = w as usize;
         let h = h as usize;
+        if row_bytes <= 0 || size_inout <= 0 {
+            return None;
+        }
         let row_bytes = row_bytes as usize;
-        if row_bytes < w * 4 {
+        let written = size_inout as usize;
+        if row_bytes < w * 4 || written > buf.len() {
             return None;
         }
         // Sanity: BGRA premultiplied is what we expect (depth=32, comps=4,
@@ -163,14 +183,11 @@ pub fn copy_current_system_cursor() -> Option<(Vec<u8>, u16, u16, u16, u16)> {
         if depth != 32 || components != 4 || bits_per_component != 8 {
             return None;
         }
-        if size_inout as usize > buf.len() {
-            return None;
-        }
 
-        let out = bgra_premultiplied_to_rgba(&buf, row_bytes, w, h)?;
+        let out = bgra_premultiplied_to_rgba(&buf[..written], row_bytes, w, h)?;
 
-        let hot_x = hot.x.round().max(0.0).min(f64::from(u16::MAX)) as u16;
-        let hot_y = hot.y.round().max(0.0).min(f64::from(u16::MAX)) as u16;
+        let hot_x = (hot.x.round().max(0.0).min(f64::from(u16::MAX)) as u16).min((w - 1) as u16);
+        let hot_y = (hot.y.round().max(0.0).min(f64::from(u16::MAX)) as u16).min((h - 1) as u16);
         Some((out, w as u16, h as u16, hot_x, hot_y))
     }
 }
@@ -178,10 +195,12 @@ pub fn copy_current_system_cursor() -> Option<(Vec<u8>, u16, u16, u16, u16)> {
 /// Premultiplied BGRA rows `row_bytes` apart → tightly packed straight RGBA,
 /// keeping the row order.
 fn bgra_premultiplied_to_rgba(buf: &[u8], row_bytes: usize, w: usize, h: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(w * h * 4);
+    let row_len = w.checked_mul(4)?;
+    let mut out = Vec::with_capacity(row_len.checked_mul(h)?);
     for row in 0..h {
-        let start = row * row_bytes;
-        let src = buf.get(start..start + w * 4)?;
+        let start = row.checked_mul(row_bytes)?;
+        let end = start.checked_add(row_len)?;
+        let src = buf.get(start..end)?;
         for &[b, g, r, a] in src.as_chunks::<4>().0 {
             let (r, g, b) = un_premultiply(r, g, b, a);
             out.extend_from_slice(&[r, g, b, a]);

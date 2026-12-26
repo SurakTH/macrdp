@@ -1,7 +1,9 @@
 #import <CoreAudio/CoreAudio.h>
 #import <CoreAudio/HostTime.h>
 #import <Foundation/Foundation.h>
+#include <fcntl.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 #if __has_include(<CoreAudio/AudioHardwareTapping.h>)
 #import <CoreAudio/AudioHardwareTapping.h>
@@ -20,6 +22,7 @@ typedef struct {
     AudioObjectID tap;
     AudioObjectID device;
     AudioDeviceIOProcID proc;
+    int notifyPipe[2];
     bool started;
     _Atomic uint32_t readIndex;
     _Atomic uint32_t writeIndex;
@@ -35,13 +38,14 @@ static OSStatus receiveAudio(AudioObjectID device, const AudioTimeStamp *now,
     (void)output;
     (void)outputTime;
     MacAudioTap *tap = context;
-    uint32_t write = atomic_load_explicit(&tap->writeIndex, memory_order_relaxed);
-    uint32_t read = atomic_load_explicit(&tap->readIndex, memory_order_acquire);
-    if (write - read >= TapSlots || input->mNumberBuffers == 0) return noErr;
+    if (!tap || !input || input->mNumberBuffers == 0) return noErr;
+    uint32_t writeIdx = atomic_load_explicit(&tap->writeIndex, memory_order_relaxed);
+    uint32_t readIdx = atomic_load_explicit(&tap->readIndex, memory_order_acquire);
+    if (writeIdx - readIdx >= TapSlots) return noErr;
 
     const AudioBuffer *left = &input->mBuffers[0];
     const AudioBuffer *right = input->mNumberBuffers == 2 ? &input->mBuffers[1] : NULL;
-    TapSamples *slot = &tap->slots[write % TapSlots];
+    TapSamples *slot = &tap->slots[writeIdx % TapSlots];
     if (left->mData == NULL) return noErr;
     if (input->mNumberBuffers == 1 && left->mNumberChannels == 2) {
         uint32_t count = left->mDataByteSize / (sizeof(float) * 2);
@@ -63,19 +67,32 @@ static OSStatus receiveAudio(AudioObjectID device, const AudioTimeStamp *now,
         return noErr;
     }
 
-    slot->hostTime = inputTime->mFlags & kAudioTimeStampHostTimeValid ? inputTime->mHostTime : 0;
-    atomic_store_explicit(&tap->writeIndex, write + 1, memory_order_release);
+    slot->hostTime = (inputTime && (inputTime->mFlags & kAudioTimeStampHostTimeValid))
+        ? inputTime->mHostTime : 0;
+    atomic_store_explicit(&tap->writeIndex, writeIdx + 1, memory_order_release);
+    if (writeIdx == readIdx && tap->notifyPipe[1] >= 0) {
+        uint8_t byte = 1;
+        ssize_t ignored = write(tap->notifyPipe[1], &byte, 1);
+        (void)ignored;
+    }
     return noErr;
 }
 
 void macrdp_audio_tap_close(MacAudioTap *tap) {
+    if (!tap) return;
     if (@available(macOS 14.2, *)) {
         if (tap->started) AudioDeviceStop(tap->device, tap->proc);
         if (tap->proc) AudioDeviceDestroyIOProcID(tap->device, tap->proc);
         if (tap->device) AudioHardwareDestroyAggregateDevice(tap->device);
         if (tap->tap) AudioHardwareDestroyProcessTap(tap->tap);
     }
+    if (tap->notifyPipe[0] >= 0) close(tap->notifyPipe[0]);
+    if (tap->notifyPipe[1] >= 0) close(tap->notifyPipe[1]);
     free(tap);
+}
+
+int macrdp_audio_tap_notify_fd(MacAudioTap *tap) {
+    return tap ? tap->notifyPipe[0] : -1;
 }
 
 MacAudioTap *macrdp_audio_tap_open(OSStatus *error) {
@@ -84,6 +101,15 @@ MacAudioTap *macrdp_audio_tap_open(OSStatus *error) {
         @autoreleasepool {
             MacAudioTap *tap = calloc(1, sizeof(*tap));
             if (!tap) return NULL;
+            tap->notifyPipe[0] = -1;
+            tap->notifyPipe[1] = -1;
+            if (pipe(tap->notifyPipe) == 0) {
+                for (int i = 0; i < 2; i++) {
+                    int flags = fcntl(tap->notifyPipe[i], F_GETFL, 0);
+                    if (flags >= 0) fcntl(tap->notifyPipe[i], F_SETFL, flags | O_NONBLOCK);
+                    fcntl(tap->notifyPipe[i], F_SETFD, FD_CLOEXEC);
+                }
+            }
             atomic_init(&tap->readIndex, 0);
             atomic_init(&tap->writeIndex, 0);
 
@@ -125,8 +151,17 @@ MacAudioTap *macrdp_audio_tap_open(OSStatus *error) {
                 kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
             };
             // The private aggregate can retain its default if the device
-            // rejects the requested period.
+            // rejects the requested period. Verify the resulting size fits our
+            // ring buffer; otherwise fail cleanly so audio.rs falls back to SCK
+            // rather than silently dropping every callback.
             AudioObjectSetPropertyData(tap->device, &frameProperty, 0, NULL, sizeof(frames), &frames);
+            UInt32 actualFrames = 0;
+            UInt32 actualSize = sizeof(actualFrames);
+            if (AudioObjectGetPropertyData(tap->device, &frameProperty, 0, NULL, &actualSize, &actualFrames) == noErr &&
+                actualFrames > TapMaxFrames) {
+                *error = kAudioDeviceUnsupportedFormatError;
+                goto fail;
+            }
             *error = AudioDeviceCreateIOProcID(tap->device, receiveAudio, tap, &tap->proc);
             if (*error != noErr) goto fail;
             *error = AudioDeviceStart(tap->device, tap->proc);
@@ -186,6 +221,11 @@ void *macrdp_audio_tap_open(OSStatus *error) {
 }
 
 void macrdp_audio_tap_close(void *tap) { (void)tap; }
+
+int macrdp_audio_tap_notify_fd(void *tap) {
+    (void)tap;
+    return -1;
+}
 
 uint32_t macrdp_audio_tap_read(void *tap, float *left, float *right, uint32_t capacity, uint64_t *ageNanos) {
     (void)tap;

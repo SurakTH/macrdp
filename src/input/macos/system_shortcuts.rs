@@ -35,6 +35,7 @@ const COMPLETED: &str = "macrdp-shortcut-complete";
 const FAILED: &str = "macrdp-shortcut-error: ";
 
 pub(super) enum Shortcut {
+    #[allow(dead_code)]
     Prepare,
     ControlArrow(CtrlArrowAction, Option<ShortcutDisplay>),
     CommandSpace(Option<ShortcutDisplay>),

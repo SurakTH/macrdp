@@ -122,76 +122,44 @@ pub const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// [`RESIZE_DEBOUNCE`] has passed since the *last* PDU, so a multi-tick drag
 /// produces one resize, not one per tick. Same epoch+millis pattern as
 /// [`ClickSignal`] — one `Arc`, lock-free.
+type PendingResizeSlot = Option<((u16, u16), Instant)>;
+
 #[derive(Clone)]
 pub struct PendingResize {
-    inner: Arc<PendingResizeInner>,
-}
-
-struct PendingResizeInner {
-    epoch: Instant,
-    /// Packed size of the most recently requested resize. Meaningless while
-    /// `last_update_ms == 0`.
-    size: AtomicU32,
-    /// Milliseconds since `epoch` of the last `request()` call; 0 = no
-    /// pending request (never requested, or already consumed).
-    last_update_ms: AtomicU64,
+    inner: Arc<std::sync::Mutex<PendingResizeSlot>>,
 }
 
 impl PendingResize {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(PendingResizeInner {
-                epoch: Instant::now(),
-                size: AtomicU32::new(0),
-                last_update_ms: AtomicU64::new(0),
-            }),
+            inner: Arc::new(std::sync::Mutex::new(None)),
         }
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.inner.epoch.elapsed().as_millis() as u64
     }
 
     /// Record a resize request "now", superseding any not-yet-settled
     /// request — only the most recent size in a drag matters.
     pub fn request(&self, width: u16, height: u16) {
-        self.inner
-            .size
-            .store(pack_size(width, height), Ordering::Relaxed);
-        // max(1) so a request at t≈0 isn't mistaken for "none pending".
-        self.inner
-            .last_update_ms
-            .store(self.now_ms().max(1), Ordering::Relaxed);
+        *self.inner.lock().unwrap() = Some(((width, height), Instant::now()));
     }
 
     /// True if a request is outstanding (settled or not yet). The capture
     /// loop uses this to decide whether to poll on a bounded timeout instead
     /// of blocking indefinitely on the next camera sample.
     pub fn has_pending(&self) -> bool {
-        self.inner.last_update_ms.load(Ordering::Relaxed) != 0
+        self.inner.lock().unwrap().is_some()
     }
 
     /// If a request has been outstanding for at least `debounce` with no
     /// newer request superseding it, consume and return it. Returns `None`
     /// if nothing is pending or it hasn't settled yet.
     pub fn take_settled(&self, debounce: Duration) -> Option<(u16, u16)> {
-        let last_ms = self.inner.last_update_ms.load(Ordering::Relaxed);
-        if last_ms == 0 {
+        let mut guard = self.inner.lock().unwrap();
+        let (size, requested_at) = (*guard)?;
+        if requested_at.elapsed() < debounce {
             return None;
         }
-        if self.now_ms().saturating_sub(last_ms) < debounce.as_millis() as u64 {
-            return None;
-        }
-        // Only consume if nothing newer raced in since we read `last_ms`.
-        if self
-            .inner
-            .last_update_ms
-            .compare_exchange(last_ms, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return None;
-        }
-        Some(unpack_size(self.inner.size.load(Ordering::Relaxed)))
+        *guard = None;
+        Some(size)
     }
 }
 
@@ -549,36 +517,43 @@ pub async fn primary_display_size() -> Result<Option<(u16, u16)>> {
 /// no-op echo (already current) needs no change.
 ///
 /// Returns `Some(adopted)` to switch, or `None` to keep the current size.
+/// Default upper bound when `--max-client-size` is unset: comfortably covers
+/// 4K UHD (3840x2160) and 5K displays while preventing a client from requesting
+/// 8192x8192 and triggering >1 GB IOSurface / scratch allocations.
+const DEFAULT_MAX_CLIENT_SIZE: DesktopSize = DesktopSize {
+    width: 5120,
+    height: 2880,
+};
+
 fn adopt_client_size(
     auto_size: bool,
     current: (u16, u16),
     client: DesktopSize,
 ) -> Option<DesktopSize> {
-    if auto_size
-        && (client.width, client.height) != current
-        && (200..=8192).contains(&client.width)
-        && (200..=8192).contains(&client.height)
+    if !auto_size
+        || !(200..=8192).contains(&client.width)
+        || !(200..=8192).contains(&client.height)
     {
-        Some(client)
+        return None;
+    }
+    // Round odd dimensions down to even so Accelerate/vImage BGRA↔NV12 SIMD
+    // never falls back to the ~10x slower scalar loop on window drags.
+    let width = (client.width & !1).max(200);
+    let height = (client.height & !1).max(200);
+    if (width, height) != current {
+        Some(DesktopSize { width, height })
     } else {
         None
     }
 }
 
-/// Clamp a client-requested size to `--max-client-size`, per dimension.
-///
-/// The acceptor clamps the size it negotiates in Demand Active, but
-/// `request_initial_size` receives the client's Confirm Active echo, which a
-/// client can fill with its own requested size instead (mstsc asking for
-/// 3840x2160 was observed doing so, issue #211). The echo is client-controlled,
-/// so the ceiling has to be applied here too, before anything is sized from it.
+/// Clamp a client-requested size to `--max-client-size` (or the default safety
+/// ceiling `DEFAULT_MAX_CLIENT_SIZE`), per dimension.
 fn cap_client_size(client: DesktopSize, max: Option<DesktopSize>) -> DesktopSize {
-    match max {
-        Some(max) => DesktopSize {
-            width: client.width.min(max.width),
-            height: client.height.min(max.height),
-        },
-        None => client,
+    let limit = max.unwrap_or(DEFAULT_MAX_CLIENT_SIZE);
+    DesktopSize {
+        width: client.width.min(limit.width),
+        height: client.height.min(limit.height),
     }
 }
 
@@ -730,10 +705,9 @@ impl RdpServerDisplay for CaptureDisplay {
     }
 
     async fn updates(&mut self) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        // `sync_virtual_display` is a sync block (no awaits) so the display
-        // mutex guard never lives across an await point (Send bound on the
-        // returned future).
-        let (width, height) = self.sync_virtual_display();
+        // Run blocking virtual-display mode switching off the Tokio worker pool
+        // so `wait_landed` sleeps / helper calls never starve async I/O.
+        let (width, height) = self.sync_virtual_display().await;
         self.build_updates(width, height)
             .await
             .map_err(display_error)
@@ -788,186 +762,136 @@ impl CaptureDisplay {
     /// no letterbox). On failure the session must still come up, so fall
     /// back to serving the display's actual current size. No-op without a
     /// virtual display (mirror-primary).
-    fn sync_virtual_display(&mut self) -> (u16, u16) {
+    async fn sync_virtual_display(&mut self) -> (u16, u16) {
         let (width, height) = self.desktop_size.get();
         let Some(vd) = self.virtual_display.clone() else {
             return (width, height);
         };
-        let mut vd = vd.lock().expect("virtual display mutex poisoned");
         let ui_scale = self.vd_hidpi.ui_scale();
-        // Compare in pixels: on a HiDPI vd the points are the session size
-        // divided by the UI scale.
-        if vd.mode_px() == (u32::from(width), u32::from(height)) && vd.ui_scale() == ui_scale {
-            return (width, height);
-        }
-        match vd.resize(u32::from(width), u32::from(height), ui_scale) {
-            Ok(()) => {
-                self.screen_size_pts = vd.size_pts();
-                let vd_id = vd.display_id();
-                tracing::info!(
-                    width,
-                    height,
-                    ui_scale,
-                    display_id = vd_id,
-                    "virtual display re-moded to the client-requested session size"
-                );
-                // TWO post-re-mode fixes for the headless modes, with a
-                // deliberate split on WHERE each runs — learned the hard way (each
-                // has the OPPOSITE timing need):
-                //   1. Re-anchor the vd at (0,0) as the system MAIN display,
-                //      SYNCHRONOUSLY here on the capture path. A re-mode drifts the
-                //      vd off (0,0) (back to its creation origin), moving the menu
-                //      bar + Dock onto the blanked physical panel — they vanish
-                //      over RDP. The re-anchor must be IMMEDIATE: done even a few
-                //      hundred ms late (off-thread), the Dock has already settled
-                //      on the physical panel and doesn't re-follow the main-display
-                //      change. It's a fast CG config, so on-path is fine.
-                //   2. Gather windows stranded off the re-moded display back onto
-                //      it (the Ctrl+Alt+G sweep) — automatic because a resize is
-                //      when the user expects their windows to follow. But the
-                //      re-anchor is an arrangement change that triggers a
-                //      WindowServer RELAYOUT, so the gather must run AFTER that
-                //      settles (off-thread, ~0.7 s) and read the FINAL (0,0)
-                //      bounds; too soon and it sweeps windows in a coordinate space
-                //      that's about to shift → they land off-screen.
-                // Headless-only (session_tracker is Some exactly for
-                // --capture-primary/--detach-primary, where the vd is the only
-                // visible display); skipped for plain --virtual-display, where a
-                // window off the vd may be intentionally on the physical panel.
-                #[cfg(target_os = "macos")]
-                if self.session_tracker.is_some() {
-                    // --shield-primary in keep-physical-main mode deliberately
-                    // does NOT make the vd the system main display (so the lock
-                    // screen stays on the visible physical panel). Re-anchoring
-                    // it as main here would undo that on every resize, so skip it.
-                    let skip_reanchor = self.shielded_primary.as_ref().is_some_and(|slot| {
-                        self.shield_keep_physical_main
-                            || slot.lock().expect("shielded_primary poisoned").is_none()
-                    });
-                    if !skip_reanchor {
-                        if let Err(e) = vd.reanchor_as_main() {
-                            tracing::warn!(error = ?e, "re-anchoring the vd as main after re-mode failed");
+        #[cfg(target_os = "macos")]
+        let session_tracker = self.session_tracker.clone();
+        #[cfg(target_os = "macos")]
+        let captured_primary = self.captured_primary.clone();
+        #[cfg(target_os = "macos")]
+        let shielded_primary = self.shielded_primary.clone();
+        #[cfg(target_os = "macos")]
+        let shield_keep_physical_main = self.shield_keep_physical_main;
+
+        let resized_pts = tokio::task::spawn_blocking(move || {
+            let mut vd = vd.lock().expect("virtual display mutex poisoned");
+            // Compare in pixels: on a HiDPI vd the points are the session size
+            // divided by the UI scale.
+            if vd.mode_px() == (u32::from(width), u32::from(height)) && vd.ui_scale() == ui_scale {
+                return None;
+            }
+            match vd.resize(u32::from(width), u32::from(height), ui_scale) {
+                Ok(()) => {
+                    let size_pts = vd.size_pts();
+                    let vd_id = vd.display_id();
+                    tracing::info!(
+                        width,
+                        height,
+                        ui_scale,
+                        display_id = vd_id,
+                        "virtual display re-moded to the client-requested session size"
+                    );
+                    #[cfg(target_os = "macos")]
+                    if let Some(tracker) = session_tracker.as_ref() {
+                        let skip_reanchor = shielded_primary.as_ref().is_some_and(|slot| {
+                            shield_keep_physical_main
+                                || slot.lock().expect("shielded_primary poisoned").is_none()
+                        });
+                        if !skip_reanchor {
+                            if let Err(e) = vd.reanchor_as_main() {
+                                tracing::warn!(error = ?e, "re-anchoring the vd as main after re-mode failed");
+                            }
                         }
-                    }
-                    // 0. Re-assert the --capture-primary gamma blanking. The
-                    //    re-mode (applySettings) and the re-anchor above are
-                    //    display reconfigurations, and macOS RESETS the physical
-                    //    panels' gamma tables on a reconfiguration — so the
-                    //    all-black blanking installed at connect is lost and the
-                    //    desktop shows through on resize. This immediate re-assert
-                    //    (after the re-anchor, whose own reconfiguration would
-                    //    otherwise undo an earlier one) covers the common case; the
-                    //    LATE resets (capture re-engage / a final relayout after the
-                    //    session re-enters, ~1 s in — the "quick blink after the
-                    //    resize" a polling burst couldn't beat) are handled by the
-                    //    post-sweep re-blanks in the thread below. (An event-driven
-                    //    re-blank was tried and REMOVED: the private
-                    //    CGVirtualDisplay applySettings resets gamma without
-                    //    emitting a public reconfiguration event, so the callback
-                    //    never fired — see the NOTE in virtual_display/mod.rs.)
-                    //    No-op for --detach-primary (slot is None; that mode
-                    //    disables the panel, not gamma).
-                    if let Some(cap) = self.captured_primary.as_ref() {
-                        if let Some(g) = cap.lock().expect("captured_primary poisoned").as_ref() {
-                            let failed = g.reassert_blanking();
-                            tracing::info!(
-                                failed,
-                                "re-asserted capture-primary blanking after re-mode"
-                            );
-                        }
-                    }
-                    // Same hook for --shield-primary: re-fit the shield windows to
-                    // the panels' new frames. Cheap and idempotent (SHOW
-                    // reconciles rather than stacking).
-                    if let Some(sh) = self.shielded_primary.as_ref() {
-                        if let Some(g) = sh.lock().expect("shielded_primary poisoned").as_ref() {
-                            let failed = g.reassert_blanking();
-                            tracing::info!(failed, "re-fitted shield windows after re-mode");
-                        }
-                    }
-                    if self.captured_primary.is_some() || self.shielded_primary.is_some() {
-                        let captured_primary = self.captured_primary.clone();
-                        let shielded_primary = self.shielded_primary.clone();
-                        std::thread::spawn(move || {
-                            // Re-blank after each window-gather sweep. DIAGNOSED from
-                            // the callback trace: the vd re-mode resets the physical
-                            // gamma WITHOUT emitting a CGDisplay reconfiguration event
-                            // (it's the private CGVirtualDisplay applySettings), so an
-                            // event-driven re-blank never fires — AND the sync
-                            // re-assert on the capture path (before this thread) is
-                            // undone ~700 ms later by the gather's own WindowServer
-                            // relayout, which re-resets the gamma. That's the "quick
-                            // blink a little less than a second after the resize". So
-                            // the re-assert has to run AFTER each sweep, here.
-                            let reblank = || {
-                                if let Some(cap) = captured_primary.as_ref() {
-                                    if let Some(g) =
-                                        cap.lock().expect("captured_primary poisoned").as_ref()
-                                    {
-                                        g.reassert_blanking();
-                                    }
-                                }
-                                if let Some(sh) = shielded_primary.as_ref() {
-                                    if let Some(g) =
-                                        sh.lock().expect("shielded_primary poisoned").as_ref()
-                                    {
-                                        g.reassert_blanking();
-                                    }
-                                }
-                            };
-                            // TWO sweeps. The re-anchor's WindowServer relayout can
-                            // still be finishing well after the first sweep (it fires
-                            // during the reactivation churn, so it's slow) and would
-                            // re-strand windows the first sweep just placed — the
-                            // "apps flicker then disappear" symptom. A second sweep
-                            // after the relayout has fully settled sticks. Robust to
-                            // however long the relayout takes; a no-op second sweep is
-                            // cheap when the first already stuck.
-                            std::thread::sleep(std::time::Duration::from_millis(700));
-                            let first = crate::input::gather_windows_onto_display(vd_id);
-                            reblank();
-                            std::thread::sleep(std::time::Duration::from_millis(1000));
-                            let second = crate::input::gather_windows_onto_display(vd_id);
-                            reblank();
-                            // One more after the relayout has fully settled, in case
-                            // the second sweep's relayout also trails.
-                            std::thread::sleep(std::time::Duration::from_millis(400));
-                            reblank();
-                            if first > 0 || second > 0 {
+                        if let Some(cap) = captured_primary.as_ref() {
+                            if let Some(g) = cap.lock().expect("captured_primary poisoned").as_ref() {
+                                let failed = g.reassert_blanking();
                                 tracing::info!(
-                                    first,
-                                    second,
-                                    display_id = vd_id,
-                                    "gathered stranded windows after live resize (two sweeps)"
+                                    failed,
+                                    "re-asserted capture-primary blanking after re-mode"
                                 );
                             }
-                        });
+                        }
+                        if let Some(sh) = shielded_primary.as_ref() {
+                            if let Some(g) = sh.lock().expect("shielded_primary poisoned").as_ref() {
+                                let failed = g.reassert_blanking();
+                                tracing::info!(failed, "re-fitted shield windows after re-mode");
+                            }
+                        }
+                        if captured_primary.is_some() || shielded_primary.is_some() {
+                            let tracker = tracker.clone();
+                            std::thread::spawn(move || {
+                                let still_active =
+                                    || tracker.count.load(Ordering::SeqCst) > 0;
+                                let reblank = || {
+                                    if !still_active() {
+                                        return;
+                                    }
+                                    if let Some(cap) = captured_primary.as_ref() {
+                                        if let Some(g) =
+                                            cap.lock().expect("captured_primary poisoned").as_ref()
+                                        {
+                                            g.reassert_blanking();
+                                        }
+                                    }
+                                    if let Some(sh) = shielded_primary.as_ref() {
+                                        if let Some(g) =
+                                            sh.lock().expect("shielded_primary poisoned").as_ref()
+                                        {
+                                            g.reassert_blanking();
+                                        }
+                                    }
+                                };
+                                std::thread::sleep(std::time::Duration::from_millis(700));
+                                if !still_active() {
+                                    return;
+                                }
+                                let first = crate::input::gather_windows_onto_display(vd_id);
+                                reblank();
+                                std::thread::sleep(std::time::Duration::from_millis(1000));
+                                if !still_active() {
+                                    return;
+                                }
+                                let second = crate::input::gather_windows_onto_display(vd_id);
+                                reblank();
+                                std::thread::sleep(std::time::Duration::from_millis(400));
+                                reblank();
+                                if first > 0 || second > 0 {
+                                    tracing::info!(
+                                        first,
+                                        second,
+                                        display_id = vd_id,
+                                        "gathered stranded windows after live resize (two sweeps)"
+                                    );
+                                }
+                            });
+                        }
                     }
+                    Some(size_pts)
                 }
-                (width, height)
+                Err(e) => {
+                    let size_pts = vd.size_pts();
+                    tracing::warn!(
+                        error = ?e,
+                        requested_w = width,
+                        requested_h = height,
+                        "virtual display live resize failed — serving the requested size, \
+                         scaled from the display's current mode"
+                    );
+                    Some(size_pts)
+                }
             }
-            Err(e) => {
-                // Keep serving the size the client negotiated: by the time this
-                // runs the client has already accepted it in Demand Active, so
-                // switching to the display's old size would build the video
-                // surface at a size the client isn't showing (a client at
-                // 1728×1084 then sees the top-left quarter of a 3456×2170
-                // surface). Capture scales from whatever mode the display is
-                // in, and the next `updates()` retries the re-mode: a failed
-                // `resize` clears `mode_px`, so the retry happens even when
-                // the next client asks for the size that last succeeded.
-                // Input maps onto the display's current points.
-                self.screen_size_pts = vd.size_pts();
-                tracing::warn!(
-                    error = ?e,
-                    requested_w = width,
-                    requested_h = height,
-                    "virtual display live resize failed — serving the requested size, \
-                     scaled from the display's current mode"
-                );
-                (width, height)
-            }
+        })
+        .await
+        .unwrap_or(None);
+
+        if let Some(pts) = resized_pts {
+            self.screen_size_pts = pts;
         }
+        (width, height)
     }
 
     /// The body of [`RdpServerDisplay::updates`], parameterized on the final
@@ -1101,10 +1025,10 @@ mod macos {
     };
     use screencapturekit::stream::delegate_trait::ErrorHandler;
 
-    /// SCK's surface-pool depth: its default (3) plus one for the frame the
-    /// flush burst keeps retained (`ScreenCaptureUpdates::last_frame`), so
-    /// holding it doesn't shrink the headroom SCK had before.
-    const SCK_QUEUE_DEPTH: u32 = 4;
+    /// SCK's surface-pool depth: large enough to cover `SAMPLE_BUFFER` +
+    /// `last_frame` + 1 active frame + 1-2 frames retained by the encode worker
+    /// without starving SCK's IOSurface pool.
+    const SCK_QUEUE_DEPTH: u32 = 6;
 
     /// SCK's surface-pool depth in NV12 mode (its maximum). There the encoder
     /// holds capture surfaces too — VideoToolbox retains each frame until it is
@@ -1123,8 +1047,10 @@ mod macos {
     /// never opens the graphics channel.
     const EGFX_PENDING_FRAME_WINDOW: Duration = Duration::from_secs(5);
 
-    /// Maximum samples retained while the consumer is busy.
-    const SAMPLE_BUFFER: usize = 4;
+    /// Maximum samples retained while the consumer is busy. Kept strictly below
+    /// `SCK_QUEUE_DEPTH - 2` so pinning `last_frame` + in-flight encode buffers
+    /// cannot exhaust SCK's IOSurface pool.
+    const SAMPLE_BUFFER: usize = 2;
 
     // At capacity, keep the newest renderable desktop even when only idle
     // notifications follow. Index SAMPLE_BUFFER means discard the incoming sample.
@@ -1139,18 +1065,15 @@ mod macos {
 
     #[test]
     fn idle_burst_cannot_displace_the_last_visible_update() {
-        let mut queue = std::collections::VecDeque::from([Some(1), Some(2), Some(3), Some(4)]);
-        for incoming in std::iter::repeat_n(None, 12).chain([Some(5)]) {
+        let mut queue = std::collections::VecDeque::from([Some(1), Some(2)]);
+        for incoming in std::iter::repeat_n(None, 12).chain([Some(3)]) {
             let i = eviction_index(queue.iter().map(Option::is_some), incoming.is_some());
             if queue.remove(i).is_some() {
                 queue.push_back(incoming);
             }
         }
-        assert_eq!(queue, [Some(2), Some(3), Some(4), Some(5)]);
-        assert_eq!(
-            eviction_index([true, false, true, true].into_iter(), true),
-            1
-        );
+        assert_eq!(queue, [Some(2), Some(3)]);
+        assert_eq!(eviction_index([true, false].into_iter(), true), 1);
     }
 
     struct CaptureSample {
@@ -1325,6 +1248,12 @@ mod macos {
                 return None;
             }
             self.samples.queue.lock().unwrap().pop_latest_content()
+        }
+
+        /// Drop any queued SCK samples so their IOSurfaces return to SCK's
+        /// pool immediately (e.g. while the client window is minimized).
+        fn drain_samples(&self) {
+            self.samples.queue.lock().unwrap().samples.clear();
         }
 
         async fn next(&self) -> Option<CaptureSample> {
@@ -1575,8 +1504,16 @@ mod macos {
                 self.flush_burst.clear();
                 return;
             };
-            let result =
-                gfx.submit_pixel_buffer(pb, self.nv12, self.flush_burst.force_keyframe(), true);
+            // Retrying an unsent live capture must still respect TCP ack-lag
+            // backpressure; only genuine trailing duplicates on a static screen
+            // are exempt (`flush = true`).
+            let is_trailing_flush = !self.flush_burst.has_deferred_capture();
+            let result = gfx.submit_pixel_buffer(
+                pb,
+                self.nv12,
+                self.flush_burst.force_keyframe(),
+                is_trailing_flush,
+            );
             let submitted = match result {
                 Ok(Submitted) => true,
                 Ok(Deferred) => false,
@@ -1798,7 +1735,7 @@ mod macos {
             let frame_cap = sck_needs_frame_cap(fps, display_hz);
             tracing::debug!(display_hz, fps, frame_cap, "SCK frame cap");
             let min_frame_interval = if frame_cap {
-                CMTime::new(1, fps as i32)
+                CMTime::new(1, fps.clamp(1, i32::MAX as u32) as i32)
             } else {
                 CMTime::new(0, 1)
             };
@@ -2328,10 +2265,16 @@ mod macos {
                             if started.elapsed() >= SUPPRESS_DEBOUNCE {
                                 self.was_suppressed = true;
                                 self.flush_burst.clear();
+                                self.stream.drain_samples();
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
                             }
                         } else {
+                            if self.was_suppressed {
+                                // Discard any pre-minimize samples still queued
+                                // so the resume IDR encodes fresh desktop pixels.
+                                self.stream.drain_samples();
+                            }
                             self.suppressed_since = None;
                         }
                     }
@@ -2600,28 +2543,33 @@ mod macos {
                 };
 
                 let rects: Vec<(u16, u16, u16, u16)> = match dirty {
-                    Some(list) if !list.is_empty() => list
-                        .into_iter()
-                        .filter_map(|r| {
-                            let origin = r.origin();
-                            let size = r.size();
-                            let x = origin.x.max(0.0).round() as u32;
-                            let y = origin.y.max(0.0).round() as u32;
-                            let w = size.width.max(0.0).round() as u32;
-                            let h = size.height.max(0.0).round() as u32;
-                            let x = u16::try_from(x.min(u32::from(pb_width))).ok()?;
-                            let y = u16::try_from(y.min(u32::from(pb_height))).ok()?;
-                            let w =
-                                u16::try_from(w.min(u32::from(pb_width.saturating_sub(x)))).ok()?;
-                            let h = u16::try_from(h.min(u32::from(pb_height.saturating_sub(y))))
-                                .ok()?;
-                            if w == 0 || h == 0 {
-                                None
-                            } else {
-                                Some((x, y, w, h))
-                            }
-                        })
-                        .collect(),
+                    Some(list) if !list.is_empty() => {
+                        let raw: Vec<(u16, u16, u16, u16)> = list
+                            .into_iter()
+                            .filter_map(|r| {
+                                let origin = r.origin();
+                                let size = r.size();
+                                // Expand outward with floor/ceil so fractional
+                                // sub-pixel edges are never clipped.
+                                let x0 = origin.x.max(0.0).floor() as u32;
+                                let y0 = origin.y.max(0.0).floor() as u32;
+                                let x1 = (origin.x + size.width.max(0.0)).max(0.0).ceil() as u32;
+                                let y1 = (origin.y + size.height.max(0.0)).max(0.0).ceil() as u32;
+                                let x = u16::try_from(x0.min(u32::from(pb_width))).ok()?;
+                                let y = u16::try_from(y0.min(u32::from(pb_height))).ok()?;
+                                let x_end = u16::try_from(x1.min(u32::from(pb_width))).ok()?;
+                                let y_end = u16::try_from(y1.min(u32::from(pb_height))).ok()?;
+                                let w = x_end.saturating_sub(x);
+                                let h = y_end.saturating_sub(y);
+                                if w == 0 || h == 0 {
+                                    None
+                                } else {
+                                    Some((x, y, w, h))
+                                }
+                            })
+                            .collect();
+                        crate::bitmap_damage::coalesce_damage(raw)
+                    }
                     _ => vec![(0, 0, pb_width, pb_height)],
                 };
 
@@ -2942,8 +2890,21 @@ mod tests {
         // Per dimension: a smaller side is kept.
         assert_eq!(cap_client_size(size(1280, 2160), max), size(1280, 1080));
         assert_eq!(cap_client_size(size(1280, 720), max), size(1280, 720));
-        // No cap: unchanged.
+        // No explicit operator cap still applies DEFAULT_MAX_CLIENT_SIZE.
         assert_eq!(cap_client_size(size(3840, 2160), None), size(3840, 2160));
+        assert_eq!(
+            cap_client_size(size(8192, 8192), None),
+            DEFAULT_MAX_CLIENT_SIZE
+        );
+        // Odd dimensions round down to even so vImage SIMD stays active.
+        assert_eq!(
+            adopt_client_size(true, (1920, 1080), size(1921, 1081)),
+            None
+        );
+        assert_eq!(
+            adopt_client_size(true, (1920, 1080), size(1281, 721)),
+            Some(size(1280, 720))
+        );
         // Served at the cap already, the oversized echo is not adopted.
         assert_eq!(
             adopt_client_size(true, (1920, 1080), cap_client_size(size(3840, 2160), max)),

@@ -28,7 +28,7 @@
 /// Kept platform-independent (and unit-tested) so `input.rs` can call it from
 /// the macOS path while tests run anywhere.
 pub fn is_translatable_keycode(vk: u16) -> bool {
-    vk <= 0x32 && vk != 0x24 && vk != 0x30 && vk != 0x31
+    (vk <= 0x32 && vk != 0x24 && vk != 0x30 && vk != 0x31) || matches!(vk, 0x5D | 0x5E)
 }
 
 #[cfg(target_os = "macos")]

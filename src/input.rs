@@ -1406,9 +1406,16 @@ mod macos {
                 // modifier was held (see the doc): an outstanding remapped
                 // key-down or a latch left by a Down whose Up never came.
                 self.remapped_keys.clear();
+                self.consumed_keys.clear();
+                self.posted_keys.clear();
                 self.left_click_remapped = false;
                 self.ctrl_arrows = CtrlArrows::default();
                 self.system_shortcuts = None;
+            } else if plan.post_flags_changed {
+                // On an idle gap, drop stale `consumed_keys` so a lost key-up
+                // from Spotlight/Screenshot focus loss cannot swallow the next
+                // plain Space/3/4/5 press.
+                self.consumed_keys.clear();
             }
 
             // Only bother macOS when a modifier was actually released: our
@@ -1428,7 +1435,8 @@ mod macos {
                 self.post_flags_changed(VK_LCMD);
                 // The modifier that held an open Cmd+Tab or Option+Tab switcher is gone, so close it.
                 CMD_RELEASE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                commit_cycle_session();
+                SWITCHER_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
+                submit_hotkey_work(commit_cycle_session);
             }
         }
 
@@ -1508,6 +1516,8 @@ mod macos {
                 layout.reset_composition();
             }
             let cycle = CYCLE_SESSION.lock().unwrap().take();
+            SWITCHER_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
+            *WINDOW_CYCLE_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if cycle.is_some() {
                 CMD_RELEASE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if super::APP_SWITCHER_HUD.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1547,9 +1557,6 @@ mod macos {
                 );
                 if changed {
                     self.post_flags_changed(vk);
-                    if down && matches!(vk, VK_LCTRL | VK_RCTRL) {
-                        self.dispatch_system_shortcut(Shortcut::Prepare);
-                    }
                 }
                 // Commit any active Cmd+Tab session the moment both
                 // Cmd halves are released. Matches native macOS: the
@@ -1577,7 +1584,11 @@ mod macos {
                     && !self.mods.r_alt;
                 if cmd_released || opt_released {
                     CMD_RELEASE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    commit_cycle_session();
+                    if SWITCHER_ARMED.swap(false, std::sync::atomic::Ordering::Relaxed)
+                        || cycle_session_active()
+                    {
+                        submit_hotkey_work(commit_cycle_session);
+                    }
                 }
                 return;
             }
@@ -1799,27 +1810,39 @@ mod macos {
         /// `self.mods` already reflects it). Shift/Caps in `self.mods` carry
         /// through unchanged, so `Ctrl+Shift+Z` → `Cmd+Shift+Z` (redo) works.
         fn post_ctrl_as_cmd(&self, vk: u16, down: bool) {
-            let swapped = self.ctrl_to_cmd_flags();
-
-            if down {
-                if let Ok(ev) = CGEvent::new_keyboard_event(self.source_hid.clone(), VK_LCMD, true)
-                {
-                    ev.set_flags(swapped);
-                    ev.set_type(CGEventType::FlagsChanged);
+            if !down {
+                // Only assert swapped Cmd flags on key-up if Ctrl is still
+                // physically held; if Ctrl was released first, post with the
+                // current live flags and skip a spurious Cmd FlagsChanged.
+                let flags = if self.mods.has_ctrl() {
+                    self.ctrl_to_cmd_flags()
+                } else {
+                    self.mods.cg_flags()
+                };
+                if let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, false) {
+                    ev.set_flags(flags);
                     ev.post(CGEventTapLocation::HID);
                 } else {
-                    warn!("CGEvent::new_keyboard_event failed (ctrl→cmd flags)");
+                    warn!(vk, "CGEvent::new_keyboard_event failed (ctrl→cmd key)");
                 }
+                if self.remapped_keys.is_empty() && self.mods.has_ctrl() {
+                    self.post_flags_changed(VK_LCMD);
+                }
+                return;
             }
-            if let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, down) {
+            let swapped = self.ctrl_to_cmd_flags();
+            if let Ok(ev) = CGEvent::new_keyboard_event(self.source_hid.clone(), VK_LCMD, true) {
+                ev.set_flags(swapped);
+                ev.set_type(CGEventType::FlagsChanged);
+                ev.post(CGEventTapLocation::HID);
+            } else {
+                warn!("CGEvent::new_keyboard_event failed (ctrl→cmd flags)");
+            }
+            if let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, true) {
                 ev.set_flags(swapped);
                 ev.post(CGEventTapLocation::HID);
             } else {
                 warn!(vk, "CGEvent::new_keyboard_event failed (ctrl→cmd key)");
-            }
-            if !down {
-                // Restore the real modifier state (Ctrl still held).
-                self.post_flags_changed(VK_LCMD);
             }
         }
 
@@ -1953,7 +1976,8 @@ mod macos {
                 && !ctrl
                 && vk == VK_TAB
             {
-                cycle_apps(shift);
+                SWITCHER_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+                submit_hotkey_work(move || cycle_apps(shift));
                 return true;
             }
 
@@ -1967,7 +1991,9 @@ mod macos {
                 && !ctrl
                 && vk == VK_GRAVE
             {
-                ax_cycle_windows_of_front(shift);
+                submit_hotkey_work(move || {
+                    let _ = ax_cycle_windows_of_front(shift);
+                });
                 return true;
             }
 
@@ -1978,7 +2004,8 @@ mod macos {
                 && !shift
                 && vk == VK_SPACE
             {
-                invoke_spotlight(self.shortcut_display());
+                let display = self.shortcut_display();
+                submit_hotkey_work(move || invoke_spotlight(display));
                 return true;
             }
 
@@ -1987,7 +2014,15 @@ mod macos {
             // native switcher does. Checked before the Option+Q → Cmd+Q rule
             // below, which would hit the frontmost app instead. Needs no flag:
             // a session only exists while the switcher's modifier is held.
-            if (cmd || opt) && !ctrl && vk == VK_Q && quit_cycle_selection() {
+            if (cmd || opt)
+                && !ctrl
+                && vk == VK_Q
+                && (SWITCHER_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+                    || cycle_session_active())
+            {
+                submit_hotkey_work(|| {
+                    let _ = quit_cycle_selection();
+                });
                 return true;
             }
 
@@ -2011,18 +2046,14 @@ mod macos {
 
             // Left/Right arrows step an ACTIVE app-switcher cycle, matching
             // native Cmd+Tab (hold the switcher, arrow to move the selection).
-            // Gated on a live cycle session so bare arrows reach the focused app
-            // the rest of the time; that session only exists while the switcher
-            // modifier is held (Cmd, or Option with --alt-tab-switch), and the
-            // extra cmd||opt guard keeps a stray arrow from a lingering
-            // grace-window session from being swallowed. Right = forward (next in
-            // the row), Left = backward (previous). Reuses cycle_apps, so it
-            // continues the frozen snapshot and drives the HUD's ADVANCE exactly
-            // like a Tab tap. Placed before the `!cmd` gate below because an
-            // Option+Tab session holds Option, not Cmd.
-            if (cmd || opt) && !ctrl && (vk == VK_LEFT || vk == VK_RIGHT) && cycle_session_active()
+            if (cmd || opt)
+                && !ctrl
+                && (vk == VK_LEFT || vk == VK_RIGHT)
+                && (SWITCHER_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+                    || cycle_session_active())
             {
-                cycle_apps(vk == VK_LEFT);
+                let reverse = vk == VK_LEFT;
+                submit_hotkey_work(move || cycle_apps(reverse));
                 return true;
             }
 
@@ -2043,11 +2074,13 @@ mod macos {
 
             match (shift, vk) {
                 (false, VK_TAB) => {
-                    cycle_apps(false);
+                    SWITCHER_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    submit_hotkey_work(|| cycle_apps(false));
                     true
                 }
                 (true, VK_TAB) => {
-                    cycle_apps(true);
+                    SWITCHER_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    submit_hotkey_work(|| cycle_apps(true));
                     true
                 }
                 (false, VK_SPACE) if !self.posted_keys.contains(&vk) => {
@@ -2058,21 +2091,16 @@ mod macos {
                     open_screenshot_app(self.shortcut_display());
                     true
                 }
-                // Cmd+` / Cmd+Shift+` — cycle windows of the currently
-                // frontmost app, native macOS semantics. Lets the user
-                // explicitly step through windows within (e.g.) VSCode
-                // without affecting the inter-app cycle. Whether the
-                // RDP client forwards the backtick scancode at all
-                // depends on its key-passthrough setting; mstsc treats
-                // Win+` as a local "switch input source" combo by
-                // default in some Windows versions, so it may need to
-                // be re-bound on the client side to reach us.
                 (false, VK_GRAVE) => {
-                    ax_cycle_windows_of_front(false);
+                    submit_hotkey_work(|| {
+                        let _ = ax_cycle_windows_of_front(false);
+                    });
                     true
                 }
                 (true, VK_GRAVE) => {
-                    ax_cycle_windows_of_front(true);
+                    submit_hotkey_work(|| {
+                        let _ = ax_cycle_windows_of_front(true);
+                    });
                     true
                 }
                 _ => false,
@@ -2171,8 +2199,11 @@ mod macos {
         /// reach the screen edge at all.
         fn move_rel(&mut self, dx: i32, dy: i32) {
             let (ox, oy, sw, sh) = self.target_bounds();
-            let sx = (self.last_x + f64::from(dx)).clamp(ox, ox + sw - 1.0);
-            let sy = (self.last_y + f64::from(dy)).clamp(oy, oy + sh - 1.0);
+            if sw <= 0.0 || sh <= 0.0 {
+                return;
+            }
+            let sx = (self.last_x + f64::from(dx)).clamp(ox, (ox + sw - 1.0).max(ox));
+            let sy = (self.last_y + f64::from(dy)).clamp(oy, (oy + sh - 1.0).max(oy));
             self.post_move(sx, sy);
         }
 
@@ -2979,25 +3010,28 @@ mod macos {
 
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
             let block = block2::RcBlock::new(move |notif: NonNull<NSNotification>| {
-                let notif: &NSNotification = notif.as_ref();
-                let Some(info) = notif.userInfo() else { return };
-                let key: &AnyObject = NSWorkspaceApplicationKey.as_ref();
-                // The value is the activated NSRunningApplication; read its
-                // bundleIdentifier directly (the main app id, not a helper).
-                let Some(obj) = info.objectForKey(key) else {
-                    return;
-                };
-                let bid: Option<Retained<NSString>> = objc2::msg_send_id![&*obj, bundleIdentifier];
-                if let Some(bid) = bid {
-                    let s = bid.to_string();
-                    if !s.is_empty() {
-                        debug!(bundle = %s, "activation focus");
-                        note_focus_change(&s, false);
-                        if let Ok(mut g) = LAST_FOCUS_BUNDLE.lock() {
-                            *g = Some(s);
+                objc2::rc::autoreleasepool(|_| {
+                    let notif: &NSNotification = notif.as_ref();
+                    let Some(info) = notif.userInfo() else { return };
+                    let key: &AnyObject = NSWorkspaceApplicationKey.as_ref();
+                    // The value is the activated NSRunningApplication; read its
+                    // bundleIdentifier directly (the main app id, not a helper).
+                    let Some(obj) = info.objectForKey(key) else {
+                        return;
+                    };
+                    let bid: Option<Retained<NSString>> =
+                        objc2::msg_send_id![&*obj, bundleIdentifier];
+                    if let Some(bid) = bid {
+                        let s = bid.to_string();
+                        if !s.is_empty() {
+                            debug!(bundle = %s, "activation focus");
+                            note_focus_change(&s, false);
+                            if let Ok(mut g) = LAST_FOCUS_BUNDLE.lock() {
+                                *g = Some(s);
+                            }
                         }
                     }
-                }
+                });
             });
             let token = center.addObserverForName_object_queue_usingBlock(
                 Some(NSWorkspaceDidActivateApplicationNotification),
@@ -3026,17 +3060,64 @@ mod macos {
     /// suffixed id, so we match an exclusion entry by **equality OR a dotted-prefix**
     /// (`<entry>.`) — listing `com.microsoft.VSCode` also covers its helpers; the
     /// trailing dot keeps it from matching a sibling like `…VSCodeInsiders`.
+    /// True while a Cmd+Tab / Opt+Tab switcher has been queued onto
+    /// `macrdp-hotkey-worker` and not yet committed.
+    static SWITCHER_ARMED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Dedicated FIFO worker thread for AX / PID-scan symbolic hotkeys so
+    /// 500-PID enumeration and 6-second macOS AX IPC timeouts never stall the
+    /// single-threaded RDP input/event loop.
+    fn submit_hotkey_work(job: impl FnOnce() + Send + 'static) {
+        use std::sync::{mpsc, OnceLock};
+        static TX: OnceLock<mpsc::SyncSender<Box<dyn FnOnce() + Send + 'static>>> =
+            OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(64);
+            let _ = std::thread::Builder::new()
+                .name("macrdp-hotkey-worker".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        objc2::rc::autoreleasepool(|_| {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        });
+                    }
+                });
+            tx
+        });
+        let _ = tx.try_send(Box::new(job));
+    }
+
+    /// Spawn a one-shot helper command and reap it on a detached thread so it
+    /// never accumulates as a zombie process.
+    fn spawn_and_reap(mut cmd: std::process::Command, label: &'static str) {
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let _ = std::thread::Builder::new()
+                    .name("macrdp-reap-child".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+            Err(error) => warn!(%error, "{label} spawn failed"),
+        }
+    }
+
     fn frontmost_is_excluded() -> bool {
         let bid = LAST_FOCUS_BUNDLE
             .lock()
             .ok()
             .and_then(|g| g.clone())
-            .or_else(|| ax_focused_application_pid().and_then(bundle_identifier_for_pid))
             .or_else(|| mru_bundles().lock().ok().and_then(|m| m.first().cloned()));
         let Some(bid) = bid else {
             return false;
         };
-        let matches = |entry: &str| bid == entry || bid.starts_with(&format!("{entry}."));
+        let matches = |entry: &str| {
+            bid == entry
+                || bid
+                    .strip_prefix(entry)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        };
         let excluded = BUILTIN_TERMINAL_BUNDLES.iter().any(|e| matches(e))
             || super::NO_REMAP_APPS
                 .get()
@@ -3082,7 +3163,9 @@ mod macos {
                         g.take()
                     };
                     if let Some((x, y, activating)) = job {
-                        hit_test_click_focus(x, y, activating);
+                        objc2::rc::autoreleasepool(|_| {
+                            hit_test_click_focus(x, y, activating);
+                        });
                     }
                 });
         });
@@ -3176,13 +3259,15 @@ mod macos {
     /// Trash and minimized-window tiles return None). Read from the item's
     /// `AXURL` (the app's bundle path). `element` is borrowed, not released.
     unsafe fn dock_item_app_bundle(element: *mut std::ffi::c_void) -> Option<String> {
-        use core_foundation::base::TCFType;
+        use core_foundation::base::{CFType, TCFType};
         use core_foundation::url::CFURL;
         if ax_string_attr(element, "AXSubrole").as_deref() != Some("AXApplicationDockItem") {
             return None;
         }
         let url = ax_copy_attr(element, "AXURL")?;
-        let path = CFURL::wrap_under_create_rule(url.cast()).to_path()?;
+        let path = CFType::wrap_under_create_rule(url)
+            .downcast::<CFURL>()?
+            .to_path()?;
         let ns = objc2_foundation::NSString::from_str(path.to_str()?);
         let bundle = objc2_foundation::NSBundle::bundleWithPath(&ns)?;
         bundle
@@ -3222,36 +3307,38 @@ mod macos {
                 continue;
             }
             std::thread::sleep(Duration::from_millis(200));
-            let Some(pid) = ax_focused_application_pid() else {
-                continue;
-            };
-            if pid == last_seen_pid {
-                continue;
-            }
-            last_seen_pid = pid;
-            AX_POLLER_LAST_SEEN.store(pid, std::sync::atomic::Ordering::Relaxed);
+            objc2::rc::autoreleasepool(|_| {
+                let Some(pid) = ax_focused_application_pid() else {
+                    return;
+                };
+                if pid == last_seen_pid {
+                    return;
+                }
+                last_seen_pid = pid;
+                AX_POLLER_LAST_SEEN.store(pid, std::sync::atomic::Ordering::Relaxed);
 
-            // Skip while a Cmd+Tab cycle is in flight — our own AX
-            // activations are causing the focus changes the poller is
-            // seeing, and we don't want them double-counted into MRU.
-            // (Cmd-release commit already promotes the final target.)
-            let cycle_active = CYCLE_SESSION
-                .lock()
-                .expect("cycle session mutex poisoned")
-                .is_some();
-            if cycle_active {
-                continue;
-            }
+                // Skip while a Cmd+Tab cycle is in flight — our own AX
+                // activations are causing the focus changes the poller is
+                // seeing, and we don't want them double-counted into MRU.
+                // (Cmd-release commit already promotes the final target.)
+                let cycle_active = CYCLE_SESSION
+                    .lock()
+                    .expect("cycle session mutex poisoned")
+                    .is_some();
+                if cycle_active {
+                    return;
+                }
 
-            let Some(bundle) = switcher_bundle_for_pid(pid) else {
-                continue;
-            };
-            note_focus_change(&bundle, false);
-            debug!(
-                pid,
-                bundle = %bundle,
-                "AX focus MRU poller promoted bundle"
-            );
+                let Some(bundle) = switcher_bundle_for_pid(pid) else {
+                    return;
+                };
+                note_focus_change(&bundle, false);
+                debug!(
+                    pid,
+                    bundle = %bundle,
+                    "AX focus MRU poller promoted bundle"
+                );
+            });
         }
     }
 
@@ -3484,41 +3571,43 @@ mod macos {
                 }
             }
 
-            // Build the human-readable dump after dedup so DUP tags reflect
-            // actual decisions.
-            let all_summary: Vec<String> = metas
-                .iter()
-                .map(|m| {
-                    let mut tags = String::new();
-                    if m.pid == front_pid {
-                        tags.push_str(", FRONT");
-                    }
-                    if m.terminated {
-                        tags.push_str(", TERMINATED");
-                    }
-                    if dup_pids.contains(&m.pid) {
-                        tags.push_str(", DUP");
-                    }
-                    if mru_snapshot.get(&m.bundle) == Some(&m.pid) {
-                        tags.push_str(", MRU");
-                    }
-                    format!(
-                        "{bundle} (name={name:?}, policy={policy:?}, pid={pid}{tags})",
-                        bundle = m.bundle,
-                        name = m.name,
-                        policy = m.policy.0,
-                        pid = m.pid,
-                    )
-                })
-                .collect();
-            debug!(
-                count = all_count,
-                regular_count = regular.len(),
-                front_pid,
-                workspace_front_pid,
-                "cycle_apps: full app list:\n  {}",
-                all_summary.join("\n  ")
-            );
+            // Build the human-readable dump only when DEBUG logging is enabled
+            // so normal Cmd+Tab doesn't allocate 500+ Strings on every press.
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                let all_summary: Vec<String> = metas
+                    .iter()
+                    .map(|m| {
+                        let mut tags = String::new();
+                        if m.pid == front_pid {
+                            tags.push_str(", FRONT");
+                        }
+                        if m.terminated {
+                            tags.push_str(", TERMINATED");
+                        }
+                        if dup_pids.contains(&m.pid) {
+                            tags.push_str(", DUP");
+                        }
+                        if mru_snapshot.get(&m.bundle) == Some(&m.pid) {
+                            tags.push_str(", MRU");
+                        }
+                        format!(
+                            "{bundle} (name={name:?}, policy={policy:?}, pid={pid}{tags})",
+                            bundle = m.bundle,
+                            name = m.name,
+                            policy = m.policy.0,
+                            pid = m.pid,
+                        )
+                    })
+                    .collect();
+                debug!(
+                    count = all_count,
+                    regular_count = regular.len(),
+                    front_pid,
+                    workspace_front_pid,
+                    "cycle_apps: full app list:\n  {}",
+                    all_summary.join("\n  ")
+                );
+            }
             if regular.is_empty() {
                 warn!("cycle_apps: no regular apps running");
                 return;
@@ -4175,12 +4264,12 @@ mod macos {
         // since-died bundle, but the user is switching *to* it, so that's fine.
         if raised_via == "none" && reopen_if_windowless {
             if let Some(b) = &bundle_id {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .args(["-b", b])
+                let mut cmd = std::process::Command::new("/usr/bin/open");
+                cmd.args(["-b", b])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
+                    .stderr(std::process::Stdio::null());
+                spawn_and_reap(cmd, "open -b");
                 debug!(pid, bundle = %b, "ax_make_frontmost: reopen windowless app via open -b");
             }
         }
@@ -4360,7 +4449,7 @@ mod macos {
         } else {
             (focused_idx + 1) % count
         };
-        let next_window = order[next_idx as usize].0;
+        let next_window = AxRef::retain(order[next_idx as usize].0);
         // Keep the order alive (and the retained refs) for the next press.
         *order_guard = Some((pid, order));
         drop(order_guard);
@@ -4382,13 +4471,13 @@ mod macos {
         let true_val = CFBoolean::true_value();
         let raise_err = unsafe {
             AXUIElementPerformAction(
-                next_window as *mut c_void,
+                next_window.0 as *mut c_void,
                 raise_action.as_concrete_TypeRef().cast(),
             )
         };
         let set_main_err = unsafe {
             AXUIElementSetAttributeValue(
-                next_window as *mut c_void,
+                next_window.0 as *mut c_void,
                 main_attr.as_concrete_TypeRef().cast(),
                 true_val.as_CFTypeRef() as CFTypeRef,
             )
@@ -4397,7 +4486,7 @@ mod macos {
             AXUIElementSetAttributeValue(
                 app_ref,
                 main_window_attr.as_concrete_TypeRef().cast(),
-                next_window.cast(),
+                next_window.0.cast(),
             )
         };
         debug!(
@@ -4738,9 +4827,7 @@ mod macos {
         // Let Screenshot manage the Save to destination and file naming.
         // Adding Control requests the clipboard for just this capture.
         command.arg(if clipboard { "-c" } else { "-p" });
-        if let Err(error) = command.spawn() {
-            warn!(%error, "screencapture spawn failed");
-        }
+        spawn_and_reap(command, "screencapture");
     }
 
     fn screenshot_display_number(active: &[u32], target_id: u32) -> Option<usize> {
@@ -4754,13 +4841,10 @@ mod macos {
         if !display.is_none_or(ShortcutDisplay::route) {
             return;
         }
-        let res = Command::new("/usr/bin/open")
-            .arg("-a")
-            .arg("/System/Applications/Utilities/Screenshot.app")
-            .spawn();
-        if let Err(e) = res {
-            warn!(error = %e, "open Screenshot.app failed");
-        }
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg("-a")
+            .arg("/System/Applications/Utilities/Screenshot.app");
+        spawn_and_reap(cmd, "open Screenshot.app");
     }
 
     #[cfg(test)]

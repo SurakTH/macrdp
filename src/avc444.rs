@@ -73,9 +73,6 @@ pub fn split_yuv444_to_yuv420_v1(
         width.is_multiple_of(2) && height.is_multiple_of(2),
         "dimensions must be even"
     );
-    let half_width = width / 2;
-    let half_height = height / 2;
-    let pad_height = padded_aux_height(height);
 
     // B1: main Y = src Y, full resolution.
     for y in 0..height {
@@ -83,6 +80,57 @@ pub fn split_yuv444_to_yuv420_v1(
         let dst_row = &mut main_y[y * main_stride_y..y * main_stride_y + width];
         dst_row.copy_from_slice(src_row);
     }
+
+    split_yuv444_to_yuv420_v1_chroma(
+        src_u,
+        src_v,
+        src_stride_u,
+        src_stride_v,
+        main_u,
+        main_v,
+        main_stride_u,
+        main_stride_v,
+        aux_y,
+        aux_u,
+        aux_v,
+        aux_stride_y,
+        aux_stride_u,
+        aux_stride_v,
+        width,
+        height,
+    );
+}
+
+/// Split only the chroma planes of a full-resolution YUV444 frame into main
+/// U/V and auxiliary Y/U/V per [MS-RDPEGFX] §3.3.8.3.2 v1. Callers that can
+/// pass `src_y` directly as the main view's Y plane avoid an extra full-frame
+/// luma copy.
+#[allow(clippy::too_many_arguments)]
+pub fn split_yuv444_to_yuv420_v1_chroma(
+    src_u: &[u8],
+    src_v: &[u8],
+    src_stride_u: usize,
+    src_stride_v: usize,
+    main_u: &mut [u8],
+    main_v: &mut [u8],
+    main_stride_u: usize,
+    main_stride_v: usize,
+    aux_y: &mut [u8],
+    aux_u: &mut [u8],
+    aux_v: &mut [u8],
+    aux_stride_y: usize,
+    aux_stride_u: usize,
+    aux_stride_v: usize,
+    width: usize,
+    height: usize,
+) {
+    debug_assert!(
+        width.is_multiple_of(2) && height.is_multiple_of(2),
+        "dimensions must be even"
+    );
+    let half_width = width / 2;
+    let half_height = height / 2;
+    let pad_height = padded_aux_height(height);
 
     // B2, B3: main U/V = a 2x2 box-filtered sample. This matches FreeRDP's
     // production RGBToAVC444YUV path and the decoder's reverse-filter model;
