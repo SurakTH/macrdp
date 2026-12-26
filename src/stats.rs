@@ -1,28 +1,17 @@
 //! Opt-in live-telemetry endpoint (`--stats-endpoint`, default OFF).
 //!
-//! A tiny **loopback-only, read-only** TCP listener that serves a JSON snapshot
-//! of the current H.264 session — live bitrate, link RTT, standing queue delay,
-//! frame rate, frames sent, and the session dimensions — on each connection. It
-//! exists so the menu-bar controller's Status pane can show live "connection
-//! health" without the server writing anything to disk.
-//!
-//! **No disk writes.** The snapshot lives entirely in memory ([`SessionStats`],
-//! a handful of atomics updated at low-frequency points in the encode path) and
-//! is serialized *only when a client connects* — which the controller does every
-//! ~2 s, and only while its Status pane is open. So there is zero periodic I/O
-//! (and therefore no SSD wear), unlike a periodically-rewritten stats file.
-//!
-//! **Default runtime path unchanged when off.** The endpoint is created only
-//! when enabled; when it isn't, [`global`] returns `None`, so every update site
-//! in the hot path is a single `Option` check that compiles to a no-op. The
-//! listener binds `127.0.0.1` only (never routable) and never reads request
-//! bytes — it just writes one JSON line and closes. It carries only the local
-//! session's own metrics; the trust boundary is the same single-user, loopback
-//! model as the other helper channels (see docs/macos-gotchas.md).
+//! A tiny **owner-only (`0600` `AF_UNIX`), read-only** Unix domain socket
+//! listener that serves a JSON snapshot of the current H.264/HEVC session —
+//! live bitrate, link RTT, standing queue delay, frame rate, frames sent, and
+//! session dimensions — on each connection. Moving off loopback TCP (`127.0.0.1`)
+//! to a `0600` Unix socket inside a `0700` user directory with `peer_cred` UID
+//! verification closes the local keystroke-timing side channel (`keyboard_events`)
+//! against other local users and sandboxed apps while letting the menu-bar
+//! controller read stats directly in-process without spawning `nc`/`bash`.
 
-use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Default)]
 pub struct StageTiming {
@@ -364,36 +353,136 @@ pub fn global() -> Option<&'static Arc<SessionStats>> {
     GLOBAL.get()
 }
 
-/// Endpoint port (`MACRDP_STATS_PORT`, default 40245 — next after the shield
-/// helper's 40244).
-pub fn default_port() -> u16 {
-    std::env::var("MACRDP_STATS_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(40245)
+static LIVE_SOCKET: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn live_socket_slot() -> &'static Mutex<Option<PathBuf>> {
+    LIVE_SOCKET.get_or_init(|| Mutex::new(None))
 }
 
-/// Serve the snapshot on `127.0.0.1:port`, one JSON line per connection, until
-/// the process exits. Read-only; the request body (if any) is ignored.
-pub async fn serve(port: u16, stats: Arc<SessionStats>) {
+/// Remove the active `stats.sock` on signal shutdown (before `process::exit`).
+pub fn shutdown_cleanup() {
+    if let Some(path) = live_socket_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Default Unix domain socket path for live telemetry:
+/// `MACRDP_STATS_SOCKET` if explicitly set, else
+/// `~/Library/Application Support/s-macrdp/stats.sock`.
+pub fn default_socket_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("MACRDP_STATS_SOCKET").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join("Library/Application Support/s-macrdp/stats.sock");
+        // macOS sockaddr_un.sun_path holds 104 bytes including NUL.
+        if p.as_os_str().len() < 100 {
+            return p;
+        }
+    }
+    std::env::temp_dir().join("s-macrdp-stats.sock")
+}
+
+/// Ensure the parent directory exists as a non-symlink `0700` dir owned by
+/// `geteuid()`, and unlink any stale Unix socket file at `sock_path`.
+fn prepare_socket_path(sock_path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    let parent = sock_path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket path has no parent")
+    })?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let dir_meta = std::fs::symlink_metadata(parent)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "stats socket parent is not a real directory",
+        ));
+    }
+    // SAFETY: geteuid cannot fail.
+    let my_uid = unsafe { libc::geteuid() };
+    if dir_meta.uid() != my_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "stats socket parent not owned by current user",
+        ));
+    }
+    if dir_meta.permissions().mode() & 0o777 != 0o700 {
+        // Keep the directory owner-only so other local users cannot connect.
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let _ = std::fs::DirBuilder::new().mode(0o700);
+    if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_socket() && meta.uid() == my_uid {
+            std::fs::remove_file(sock_path)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "refusing to overwrite non-socket at stats socket path",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Serve the snapshot on an owner-only (`0600`) `AF_UNIX` socket with peer-UID
+/// verification, one JSON line per connection, until the process exits.
+pub async fn serve(sock_path: PathBuf, stats: Arc<SessionStats>) {
+    use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
-    let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+
+    if let Err(e) = prepare_socket_path(&sock_path) {
+        tracing::warn!(
+            path = %sock_path.display(),
+            error = %e,
+            "stats endpoint: could not prepare Unix socket directory — live telemetry unavailable"
+        );
+        return;
+    }
+    let listener = match tokio::net::UnixListener::bind(&sock_path) {
         Ok(l) => l,
         Err(e) => {
-            tracing::warn!(port, error = %e, "stats endpoint: bind failed — live telemetry unavailable");
+            tracing::warn!(
+                path = %sock_path.display(),
+                error = %e,
+                "stats endpoint: UnixListener bind failed — live telemetry unavailable"
+            );
             return;
         }
     };
-    tracing::info!(port, "stats endpoint listening (loopback, read-only)");
+    if let Err(e) = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(
+            path = %sock_path.display(),
+            error = %e,
+            "stats endpoint: chmod 0600 failed — disabling live telemetry"
+        );
+        let _ = std::fs::remove_file(&sock_path);
+        return;
+    }
+    *live_socket_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(sock_path.clone());
+    // SAFETY: geteuid cannot fail.
+    let expected_uid = unsafe { libc::geteuid() };
+    tracing::info!(
+        path = %sock_path.display(),
+        "stats endpoint listening (AF_UNIX 0600, peer-UID verified, read-only)"
+    );
     loop {
         match listener.accept().await {
             Ok((mut sock, _)) => {
+                let peer_ok = sock
+                    .peer_cred()
+                    .map(|cred| cred.uid() == expected_uid)
+                    .unwrap_or(false);
+                if !peer_ok {
+                    tracing::warn!("stats endpoint: rejected peer with mismatched UID");
+                    continue;
+                }
                 let body = stats.to_json();
-                // Handle inline (no per-connection task spawn) so a local process
-                // that hammers the port can't spawn unbounded tasks; the response
-                // is a couple hundred bytes to a loopback socket, so serializing
-                // one poll every ~2 s is fine. A short timeout keeps a client that
-                // connects but never reads from wedging the accept loop.
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     let _ = sock.write_all(body.as_bytes()).await;
                     let _ = sock.write_all(b"\n").await;
@@ -401,7 +490,10 @@ pub async fn serve(port: u16, stats: Arc<SessionStats>) {
                 })
                 .await;
             }
-            Err(e) => tracing::debug!(error = %e, "stats endpoint: accept error"),
+            Err(e) => {
+                tracing::debug!(error = %e, "stats endpoint: accept error");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
         }
     }
 }

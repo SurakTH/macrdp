@@ -83,6 +83,8 @@ pub fn for_each_stale(
     let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
+    #[cfg(unix)]
+    let my_uid = unsafe { libc::geteuid() };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -92,7 +94,22 @@ pub fn for_each_stale(
         if pid == self_pid || is_alive(pid) {
             continue;
         }
-        action(&entry.path());
+        let path = entry.path();
+        // Never follow symlinks or touch directories owned by another user.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != my_uid {
+                continue;
+            }
+        }
+        action(&path);
     }
 }
 
@@ -166,6 +183,21 @@ mod tests {
             reaped.push(p.file_name().unwrap().to_string_lossy().into_owned());
         });
         assert_eq!(reaped, vec!["macrdp-paste-100-1".to_string()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn for_each_stale_skips_symlinks() {
+        let base = unique_base("symlink");
+        let target = base.join("real-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, base.join("macrdp-rdpdr-99999")).unwrap();
+        let mut reaped: Vec<String> = Vec::new();
+        for_each_stale(&base, "macrdp-rdpdr-", true, 1, &|_| false, &mut |p| {
+            reaped.push(p.file_name().unwrap().to_string_lossy().into_owned());
+        });
+        assert!(reaped.is_empty(), "symlinks must never be reaped");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

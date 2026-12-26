@@ -23,16 +23,27 @@ import AppKit
 import Darwin
 import UniformTypeIdentifiers
 
-let HUD_PORT: UInt16 = {
-    if let s = ProcessInfo.processInfo.environment["MACRDP_HUD_PORT"], let p = UInt16(s) {
-        return p
+let HUD_SOCKET_PATH: String = {
+    if let s = ProcessInfo.processInfo.environment["MACRDP_HUD_SOCKET"], !s.isEmpty {
+        return s
     }
-    return 40243
+    FileHandle.standardError.write("hud: MACRDP_HUD_SOCKET is not set — exiting\n".data(using: .utf8)!)
+    exit(1)
 }()
 
 // Parent (macrdp) pid to watch; if set and the parent dies, we exit so no stray
 // helper lingers. macrdp passes MACRDP_HUD_PARENT.
 let PARENT_PID: pid_t? = ProcessInfo.processInfo.environment["MACRDP_HUD_PARENT"].flatMap { Int32($0) }
+
+let MAX_HUD_APPS = 128
+let MAX_HUD_NAME_BYTES = 256
+let HUD_COMMAND_DEADLINE_SECS: Double = 5.0
+
+func monotonicNow() -> Double {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return Double(ts.tv_sec) + Double(ts.tv_nsec) / 1_000_000_000.0
+}
 
 struct AppEntry {
     let pid: pid_t
@@ -152,23 +163,48 @@ final class HudPanel: NSPanel {
 final class HudController {
     private var panel: HudPanel?
     private let view = HudView()
-    // Cache resolved icons per pid. NSRunningApplication.icon is flaky on repeated
-    // calls (returns nil intermittently → blank cells across sessions); resolving
-    // from the bundle on disk is deterministic, and caching makes it stick.
-    private var iconCache: [pid_t: NSImage] = [:]
+    // Bounded LRU icon cache keyed by bundle path/ID rather than raw PID so
+    // long-running sessions never leak icons and PID reuse never serves stale icons.
+    private static let maxIconCacheEntries = 64
+    private var iconCache: [String: NSImage] = [:]
+    private var iconCacheOrder: [String] = []
     private lazy var genericIcon: NSImage = NSWorkspace.shared.icon(for: .applicationBundle)
 
-    private func icon(forPid pid: pid_t) -> NSImage {
-        if let cached = iconCache[pid] { return cached }
-        var img: NSImage?
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            if let url = app.bundleURL {
-                img = NSWorkspace.shared.icon(forFile: url.path) // reliable, non-nil for a real path
-            }
-            if img == nil { img = app.icon } // fallback for bundle-less procs
+    private func touchIconCacheKey(_ key: String) {
+        if let idx = iconCacheOrder.firstIndex(of: key) {
+            iconCacheOrder.remove(at: idx)
         }
+        iconCacheOrder.append(key)
+    }
+
+    private func storeIcon(_ image: NSImage, forKey key: String) {
+        iconCache[key] = image
+        touchIconCacheKey(key)
+        while iconCacheOrder.count > Self.maxIconCacheEntries {
+            let evicted = iconCacheOrder.removeFirst()
+            iconCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func icon(forPid pid: pid_t) -> NSImage {
+        guard let app = NSRunningApplication(processIdentifier: pid) else {
+            return genericIcon
+        }
+        let bundlePath = app.bundleURL?.path
+        let cacheKey = bundlePath ?? app.bundleIdentifier
+        if let key = cacheKey, let cached = iconCache[key] {
+            touchIconCacheKey(key)
+            return cached
+        }
+        var img: NSImage?
+        if let path = bundlePath {
+            img = NSWorkspace.shared.icon(forFile: path) // reliable, non-nil for a real path
+        }
+        if img == nil { img = app.icon } // fallback for bundle-less procs
         let resolved = img ?? genericIcon
-        iconCache[pid] = resolved
+        if let key = cacheKey {
+            storeIcon(resolved, forKey: key)
+        }
         return resolved
     }
 
@@ -281,42 +317,89 @@ final class IpcServer {
     }
 
     private func run() {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { FileHandle.standardError.write("hud: socket() failed\n".data(using: .utf8)!); return }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        signal(SIGPIPE, SIG_IGN)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            FileHandle.standardError.write("hud: socket(AF_UNIX) failed — exiting\n".data(using: .utf8)!)
+            exit(1)
+        }
 
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = HUD_PORT.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(HUD_SOCKET_PATH.utf8)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        guard !pathBytes.isEmpty && pathBytes.count <= maxPathLen else {
+            FileHandle.standardError.write("hud: socket path too long — exiting\n".data(using: .utf8)!)
+            close(fd)
+            exit(1)
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for i in 0..<pathBytes.count {
+                raw[i] = pathBytes[i]
+            }
+        }
+        _ = unlink(HUD_SOCKET_PATH)
+
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         guard bound == 0 else {
-            FileHandle.standardError.write("hud: bind(\(HUD_PORT)) failed: \(String(cString: strerror(errno)))\n".data(using: .utf8)!)
+            FileHandle.standardError.write("hud: bind(\(HUD_SOCKET_PATH)) failed: \(String(cString: strerror(errno))) — exiting\n".data(using: .utf8)!)
             close(fd)
-            return
+            exit(1)
         }
-        guard listen(fd, 4) == 0 else { close(fd); return }
-        FileHandle.standardError.write("hud: listening on 127.0.0.1:\(HUD_PORT)\n".data(using: .utf8)!)
+        guard chmod(HUD_SOCKET_PATH, 0o600) == 0 else {
+            FileHandle.standardError.write("hud: chmod 0600 failed — exiting\n".data(using: .utf8)!)
+            _ = unlink(HUD_SOCKET_PATH)
+            close(fd)
+            exit(1)
+        }
+        guard listen(fd, 4) == 0 else {
+            FileHandle.standardError.write("hud: listen() failed — exiting\n".data(using: .utf8)!)
+            _ = unlink(HUD_SOCKET_PATH)
+            close(fd)
+            exit(1)
+        }
+        FileHandle.standardError.write("hud: listening on \(HUD_SOCKET_PATH)\n".data(using: .utf8)!)
 
+        let myUid = geteuid()
         while true {
             let conn = accept(fd, nil, nil)
-            if conn < 0 { continue }
+            if conn < 0 {
+                if errno == EBADF || errno == EINVAL {
+                    exit(1)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+                continue
+            }
+            var peerUid: uid_t = 0
+            var peerGid: gid_t = 0
+            guard getpeereid(conn, &peerUid, &peerGid) == 0 && peerUid == myUid else {
+                close(conn)
+                continue
+            }
+            var one: Int32 = 1
+            setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var rtv = timeval(tv_sec: 5, tv_usec: 0)
+            setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+            var stv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &stv, socklen_t(MemoryLayout<timeval>.size))
             serve(conn)
             close(conn)
         }
     }
 
-    private func readFull(_ fd: Int32, _ count: Int) -> Data? {
+    private func readFull(_ fd: Int32, _ count: Int, deadline: Double) -> Data? {
+        if count == 0 { return Data() }
         var buf = Data(count: count)
         var got = 0
         let ok = buf.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
             let base = raw.baseAddress!
             while got < count {
+                if monotonicNow() > deadline { return false }
                 let n = recv(fd, base + got, count - got, 0)
                 if n <= 0 { return false }
                 got += n
@@ -334,22 +417,27 @@ final class IpcServer {
 
     private func serve(_ fd: Int32) {
         while true {
-            guard let op = readFull(fd, 1) else { return }
+            // Wait for the next opcode (no deadline while idle between commands;
+            // SO_RCVTIMEO bounds silent connections).
+            guard let op = readFull(fd, 1, deadline: monotonicNow() + 6.0) else { return }
+            let deadline = monotonicNow() + HUD_COMMAND_DEADLINE_SECS
             switch op[op.startIndex] {
             case 1: // SHOW
-                guard let head = readFull(fd, 8) else { return }
+                guard let head = readFull(fd, 8, deadline: deadline) else { return }
                 let displayID = be32(head, 0)
                 let cursor = be16(head, 4)
                 let count = be16(head, 6)
+                guard count <= MAX_HUD_APPS else { return }
                 var apps: [AppEntry] = []
                 apps.reserveCapacity(count)
                 for _ in 0..<count {
-                    guard let ph = readFull(fd, 6) else { return }
+                    guard let ph = readFull(fd, 6, deadline: deadline) else { return }
                     let pid = i32(ph, 0)
                     let nlen = be16(ph, 4)
+                    guard nlen <= MAX_HUD_NAME_BYTES else { return }
                     let name: String
                     if nlen > 0 {
-                        guard let nb = readFull(fd, nlen) else { return }
+                        guard let nb = readFull(fd, nlen, deadline: deadline) else { return }
                         name = String(data: nb, encoding: .utf8) ?? "?"
                     } else {
                         name = "?"
@@ -358,7 +446,7 @@ final class IpcServer {
                 }
                 emit(.show(displayID: displayID, cursor: cursor, apps: apps))
             case 2: // ADVANCE
-                guard let b = readFull(fd, 2) else { return }
+                guard let b = readFull(fd, 2, deadline: deadline) else { return }
                 emit(.advance(cursor: be16(b, 0)))
             case 3: // HIDE
                 emit(.hide)
@@ -378,7 +466,10 @@ final class IpcServer {
 func watchParent(_ pid: pid_t) {
     Thread.detachNewThread {
         while true {
-            if kill(pid, 0) != 0 { exit(0) } // parent gone
+            if kill(pid, 0) != 0 {
+                _ = unlink(HUD_SOCKET_PATH)
+                exit(0)
+            } // parent gone
             Thread.sleep(forTimeInterval: 2.0)
         }
     }

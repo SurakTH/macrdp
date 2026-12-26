@@ -2,12 +2,14 @@
 //!
 //! Pushes SHOW/ADVANCE/HIDE commands to the `macrdphud` helper process (which
 //! draws a non-activating overlay panel the SCK capture picks up, so the remote
-//! client sees a visual Cmd+Tab/Option+Tab switcher). The helper LISTENS on
-//! `127.0.0.1:$MACRDP_HUD_PORT` (default 40243); we CONNECT and push.
+//! client sees a visual Cmd+Tab/Option+Tab switcher). The helper listens on a
+//! private `0600` `AF_UNIX` socket inside a `0700` per-process directory
+//! (`MACRDP_HUD_SOCKET`), preventing other local users or sandboxed apps from
+//! spoofing overlays or squatting a fixed loopback TCP port.
 //!
 //! Strictly best-effort and non-blocking from the caller's side: the input/RDP
 //! path calls [`show`]/[`advance`]/[`hide`], which only `try_send` onto a bounded
-//! channel and return immediately. A dedicated worker thread owns the TCP socket
+//! channel and return immediately. A dedicated worker thread owns the Unix socket
 //! (lazy connect, reconnect on error) and does the blocking writes off the input
 //! path. If the helper is down or the channel is full, commands are dropped — the
 //! switch itself always proceeds (the HUD is purely cosmetic).
@@ -18,14 +20,13 @@
 //!   HIDE(3):    (no payload)
 
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-const DEFAULT_PORT: u16 = 40243;
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 enum HudMsg {
@@ -41,6 +42,29 @@ enum HudMsg {
 }
 
 static SENDER: OnceLock<SyncSender<HudMsg>> = OnceLock::new();
+static SOCKET_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn socket_path_slot() -> &'static Mutex<Option<PathBuf>> {
+    SOCKET_PATH.get_or_init(|| Mutex::new(None))
+}
+
+/// Set the private `AF_UNIX` socket path for the `macrdphud` helper.
+pub fn set_socket_path(path: PathBuf) {
+    *socket_path_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+fn current_socket_path() -> Option<PathBuf> {
+    if let Some(p) = socket_path_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(p);
+    }
+    std::env::var_os("MACRDP_HUD_SOCKET")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
 
 /// The `CGDirectDisplayID` macrdp is capturing — the helper centers the panel on
 /// it. Set once from `main` (the virtual display's id, or the main display's id on
@@ -52,29 +76,23 @@ pub fn set_display_id(id: u32) {
     DISPLAY_ID.store(id, Ordering::Relaxed);
 }
 
-fn port() -> u16 {
-    std::env::var("MACRDP_HUD_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_PORT)
-}
-
 /// Get-or-start the worker thread, returning its sender. Spawns on first use, so
 /// nothing happens unless the feature is enabled and a switch occurs.
 fn sender() -> &'static SyncSender<HudMsg> {
     SENDER.get_or_init(|| {
         let (tx, rx) = sync_channel::<HudMsg>(64);
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port()));
         std::thread::Builder::new()
             .name("macrdp-hud".into())
             .spawn(move || {
-                let mut stream: Option<TcpStream> = None;
+                let mut stream: Option<UnixStream> = None;
                 while let Ok(msg) = rx.recv() {
                     if stream.is_none() {
-                        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                        let Some(path) = current_socket_path() else {
+                            continue;
+                        };
+                        match UnixStream::connect(&path) {
                             Ok(s) => {
                                 let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
-                                let _ = s.set_nodelay(true);
                                 stream = Some(s);
                             }
                             Err(_) => continue, // helper not up — drop, retry next msg

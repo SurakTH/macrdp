@@ -71,7 +71,12 @@ use ironrdp_server::{
 };
 use nfsserve::nfs::nfsstat3;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
+
+/// Cap simultaneous redirected drives per RDP session to prevent a client from
+/// exhausting mountpoints, sockets, or NFS server tasks.
+#[cfg(target_os = "macos")]
+const MAX_REDIRECTED_DRIVES: usize = 8;
 
 /// Factory for the RDPDR static channel (mirrors `MacCliprdr` / `MacRdpsnd`).
 /// The one channel carries both drive redirection and smart-card redirection;
@@ -172,6 +177,15 @@ impl RdpdrServerHandler for MacRdpdrHandler {
                     .filter(|d| d.device_type == DeviceType::Filesystem)
                 {
                     if self.surfaces.contains_key(&dev.device_id) {
+                        continue;
+                    }
+                    if self.surfaces.len() >= MAX_REDIRECTED_DRIVES {
+                        warn!(
+                            device_id = dev.device_id,
+                            name = %dev.name,
+                            cap = MAX_REDIRECTED_DRIVES,
+                            "drive redirection: ignoring drive above per-session cap"
+                        );
                         continue;
                     }
                     info!(device_id = dev.device_id, name = %dev.name, "drive redirection: mounting client drive as NFS volume");

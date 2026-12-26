@@ -103,6 +103,8 @@ fn main() {
         .flag("-fobjc-arc")
         .compile("macrdp_audio_tap");
     println!("cargo:rustc-link-lib=framework=CoreAudio");
+    println!("cargo:rustc-link-lib=framework=Security");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
 
     // /usr/lib/swift holds most of Swift's stdlib on modern macOS — cheap to
     // include even though libswift_Concurrency.dylib lives only in the Xcode

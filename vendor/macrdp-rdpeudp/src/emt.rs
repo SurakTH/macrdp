@@ -176,7 +176,9 @@ impl TunnelCreateRequest {
                 "too short for CREATEREQUEST"
             ));
         }
-        ensure_size!(in: src, size: Self::PAYLOAD_SIZE);
+        // Validate the entire declared payload is present in `buf` so the
+        // returned `consumed` byte count can never overrun the caller's slice.
+        ensure_size!(in: src, size: usize::from(header.payload_length));
         let request_id = src.read_u32();
         let _reserved = src.read_u32();
         let security_cookie = src.read_array::<16>();
@@ -246,18 +248,39 @@ impl Encode for TunnelCreateResponse {
 /// dynamic-channel traffic this way: `HigherLayerData` is the **same DRDYNVC PDU**
 /// (e.g. a DYNVC DATA carrying an EGFX message) that would otherwise ride the
 /// main connection's drdynvc SVC — only the transport wrapper differs.
-pub fn encode_tunnel_data(higher_layer_data: &[u8]) -> Vec<u8> {
-    let header = TunnelHeader::simple(
-        action::DATA,
-        u16::try_from(higher_layer_data.len()).unwrap_or(u16::MAX),
-    );
+/// Fallible counterpart of [`encode_tunnel_data`] that rejects payloads
+/// exceeding the 16-bit MS-RDPEMT `PayloadLength` ceiling (`u16::MAX`).
+pub fn try_encode_tunnel_data(higher_layer_data: &[u8]) -> EncodeResult<Vec<u8>> {
+    let payload_len = u16::try_from(higher_layer_data.len())
+        .map_err(|_| invalid_field_err!("PayloadLength", "exceeds u16::MAX"))?;
+    let header = TunnelHeader::simple(action::DATA, payload_len);
     let mut out = vec![0u8; TunnelHeader::FIXED_PART_SIZE + higher_layer_data.len()];
     {
         let mut dst = WriteCursor::new(&mut out);
-        // Infallible: the buffer is sized exactly for the fixed header.
-        let _ = header.encode(&mut dst);
+        header.encode(&mut dst)?;
     }
     out[TunnelHeader::FIXED_PART_SIZE..].copy_from_slice(higher_layer_data);
+    Ok(out)
+}
+
+/// Wrap `higher_layer_data` in one or more valid RDP_TUNNEL_DATA PDUs
+/// (MS-RDPEMT 2.2.2.3) ready to write into the tunnel's TLS. Splits any
+/// payload larger than `u16::MAX` across back-to-back PDUs so the wire
+/// `PayloadLength` always matches the exact bytes following each header.
+pub fn encode_tunnel_data(higher_layer_data: &[u8]) -> Vec<u8> {
+    if let Ok(single) = try_encode_tunnel_data(higher_layer_data) {
+        return single;
+    }
+    let max_chunk = usize::from(u16::MAX);
+    let chunks = higher_layer_data.len().div_ceil(max_chunk);
+    let mut out = Vec::with_capacity(higher_layer_data.len() + chunks * TunnelHeader::FIXED_PART_SIZE);
+    for chunk in higher_layer_data.chunks(max_chunk) {
+        let mut hdr = [0u8; TunnelHeader::FIXED_PART_SIZE];
+        let mut dst = WriteCursor::new(&mut hdr);
+        let _ = TunnelHeader::simple(action::DATA, chunk.len() as u16).encode(&mut dst);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(chunk);
+    }
     out
 }
 
@@ -339,7 +362,8 @@ mod tests {
     #[test]
     fn tunnel_data_wraps_and_unwraps_higher_layer() {
         let payload = b"a drdynvc DATA pdu carrying EGFX";
-        let pdu = encode_tunnel_data(payload);
+        let pdu = try_encode_tunnel_data(payload).unwrap();
+        assert_eq!(pdu, encode_tunnel_data(payload));
         // action|flags=0x02 (DATA), payloadLength=LE len, headerLength=4.
         assert_eq!(pdu[0], action::DATA);
         assert_eq!(u16::from_le_bytes([pdu[1], pdu[2]]) as usize, payload.len());
@@ -347,6 +371,28 @@ mod tests {
         assert_eq!(&pdu[4..], payload);
         // Round-trips back to the same HigherLayerData.
         assert_eq!(tunnel_data_payload(&pdu).unwrap(), payload);
+    }
+
+    #[test]
+    fn create_request_rejects_oversized_payload_length() {
+        // Declared payloadLength=40 (exceeds 24 bytes actually present).
+        let mut bytes = [0u8; 28];
+        bytes[0] = action::CREATE_REQUEST;
+        bytes[1..3].copy_from_slice(&40u16.to_le_bytes());
+        bytes[3] = 4;
+        assert!(TunnelCreateRequest::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn encode_tunnel_data_rejects_payload_over_u16_max() {
+        let oversized = vec![0u8; usize::from(u16::MAX) + 1];
+        assert!(try_encode_tunnel_data(&oversized).is_err());
+        // Infallible wrapper frames oversized input as 2 valid PDUs (no desync).
+        let framed = encode_tunnel_data(&oversized);
+        let first_len = peek_pdu_len(&framed).unwrap();
+        assert_eq!(first_len, TunnelHeader::FIXED_PART_SIZE + usize::from(u16::MAX));
+        assert_eq!(tunnel_data_payload(&framed[..first_len]).unwrap().len(), usize::from(u16::MAX));
+        assert_eq!(tunnel_data_payload(&framed[first_len..]).unwrap().len(), 1);
     }
 
     #[test]

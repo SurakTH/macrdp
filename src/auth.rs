@@ -88,7 +88,7 @@ mod pam_impl {
         out_resp: *mut *mut PamResponse,
         appdata_ptr: *mut c_void,
     ) -> c_int {
-        if num_msg <= 0 || msgs.is_null() || out_resp.is_null() {
+        if num_msg <= 0 || msgs.is_null() || out_resp.is_null() || appdata_ptr.is_null() {
             return 1; // PAM_CONV_ERR
         }
         let arr = unsafe { libc::calloc(num_msg as usize, std::mem::size_of::<PamResponse>()) }
@@ -96,7 +96,7 @@ mod pam_impl {
         if arr.is_null() {
             return 1;
         }
-        let pw_cstr = unsafe { &*(appdata_ptr as *const CString) };
+        let pw_bytes = unsafe { &*(appdata_ptr as *const Vec<u8>) };
         for i in 0..(num_msg as isize) {
             let m = unsafe { *msgs.offset(i) };
             if m.is_null() {
@@ -104,17 +104,26 @@ mod pam_impl {
             }
             let style = unsafe { (*m).msg_style };
             if style == PAM_PROMPT_ECHO_OFF {
-                let bytes = pw_cstr.as_bytes_with_nul();
-                let buf = unsafe { libc::malloc(bytes.len()) } as *mut c_char;
+                let buf = unsafe { libc::malloc(pw_bytes.len()) } as *mut c_char;
                 if buf.is_null() {
+                    // Wipe and free any earlier response allocations before failing.
+                    for j in 0..i {
+                        let prev = unsafe { (*arr.offset(j)).resp };
+                        if !prev.is_null() {
+                            unsafe {
+                                std::ptr::write_bytes(prev, 0, pw_bytes.len());
+                                libc::free(prev as *mut c_void);
+                            }
+                        }
+                    }
                     unsafe { libc::free(arr as *mut c_void) };
                     return 1;
                 }
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr() as *const c_char,
+                        pw_bytes.as_ptr() as *const c_char,
                         buf,
-                        bytes.len(),
+                        pw_bytes.len(),
                     );
                     (*arr.offset(i)).resp = buf;
                     (*arr.offset(i)).resp_retcode = 0;
@@ -130,11 +139,18 @@ mod pam_impl {
 
         let service_c = CString::new(service).map_err(|_| anyhow!("service contains NUL"))?;
         let user_c = CString::new(username).map_err(|_| anyhow!("username contains NUL"))?;
-        let pw_c = CString::new(password).map_err(|_| anyhow!("password contains NUL"))?;
+        if password.as_bytes().contains(&0) {
+            return Err(anyhow!("password contains NUL"));
+        }
+        // Keep the NUL-terminated password buffer inside `Zeroizing` from
+        // creation so every early-return and unwind path wipes it automatically.
+        let mut pw_buf = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+        pw_buf.extend_from_slice(password.as_bytes());
+        pw_buf.push(0);
 
         let conv_struct = PamConv {
             conv,
-            appdata_ptr: &pw_c as *const _ as *mut c_void,
+            appdata_ptr: (&*pw_buf as *const Vec<u8>) as *mut c_void,
         };
 
         let mut handle: *mut c_void = ptr::null_mut();
@@ -150,7 +166,7 @@ mod pam_impl {
             return Err(anyhow!("pam_start failed: rc={rc}"));
         }
 
-        let set_rc = unsafe { pam_set_item(handle, PAM_AUTHTOK, pw_c.as_ptr() as *const c_void) };
+        let set_rc = unsafe { pam_set_item(handle, PAM_AUTHTOK, pw_buf.as_ptr() as *const c_void) };
         if set_rc != PAM_SUCCESS {
             unsafe { pam_end(handle, set_rc) };
             return Err(anyhow!("pam_set_item(AUTHTOK) failed: rc={set_rc}"));
@@ -178,13 +194,6 @@ mod pam_impl {
         };
 
         unsafe { pam_end(handle, acct_rc) };
-
-        // Overwrite the password buffer before drop. CString's Drop frees
-        // but doesn't zero; converting into its underlying Vec<u8> and
-        // wrapping with Zeroizing lets the bytes be wiped at scope exit.
-        // Safe ordering: pam_end has already returned, so libpam no longer
-        // holds the pointer set via pam_set_item.
-        let _wiped_pw = Zeroizing::new(pw_c.into_bytes_with_nul());
 
         if let Some(msg) = err {
             bail!("authentication failed: {msg}");

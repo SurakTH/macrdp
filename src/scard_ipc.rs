@@ -10,7 +10,7 @@ pub fn socket_path(port: u16) -> PathBuf {
 
 pub fn validate_directory(path: &Path, owner: u32) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o022 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "unsafe smart-card socket directory",

@@ -100,6 +100,93 @@ pub struct DownloadRouter {
     next_stream_id: Arc<AtomicU32>,
 }
 
+/// Hard cap on the number of entries accepted in a single remote file-list paste.
+pub const MAX_REMOTE_FILE_ENTRIES: usize = 1_000;
+
+/// Hard cap on a single remote pasted file's declared or fetched size (4 GiB).
+pub const MAX_REMOTE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Hard cap on the aggregate size of all files in one remote paste batch (8 GiB).
+pub const MAX_REMOTE_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Stamp macOS `com.apple.quarantine` on an open file descriptor received from
+/// the remote RDP client so Gatekeeper evaluates downloaded executables/apps.
+pub fn apply_quarantine_fd(fd: std::os::fd::RawFd) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 0083 = kLSQuarantineTypeOtherDownload + user-visible quarantine flags.
+    let val = format!("0083;{ts:08x};S' MacRDP;");
+    let name = c"com.apple.quarantine";
+    let _ = unsafe {
+        libc::fsetxattr(
+            fd,
+            name.as_ptr(),
+            val.as_ptr().cast(),
+            val.len(),
+            0,
+            0,
+        )
+    };
+}
+
+/// Validate batch-level entry count and declared size limits before touching
+/// the filesystem.
+pub fn validate_batch_limits(entries: &[RemoteEntry]) -> Result<(), String> {
+    if entries.len() > MAX_REMOTE_FILE_ENTRIES {
+        return Err(format!(
+            "remote file list has {} entries, exceeding cap of {MAX_REMOTE_FILE_ENTRIES}",
+            entries.len()
+        ));
+    }
+    let mut total: u64 = 0;
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        if let Some(sz) = e.size {
+            if sz > MAX_REMOTE_FILE_BYTES {
+                return Err(format!(
+                    "remote file '{}' size {sz} exceeds per-file cap of {MAX_REMOTE_FILE_BYTES}",
+                    e.name
+                ));
+            }
+            total = total.checked_add(sz).ok_or_else(|| {
+                "remote file list total size overflowed u64".to_string()
+            })?;
+            if total > MAX_REMOTE_TOTAL_BYTES {
+                return Err(format!(
+                    "remote file list total size {total} exceeds batch cap of {MAX_REMOTE_TOTAL_BYTES}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Maximum time to wait for a single `FileContentsResponse` (SIZE or RANGE)
+/// before failing the transfer and releasing the `DownloadRouter` entry.
+const FILE_CONTENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// RAII guard that removes a `stream_id` from `DownloadRouter::pending` if the
+/// awaiting future is dropped early (cancellation, `JoinSet::abort_all`, or
+/// timeout) so stale oneshot senders never leak.
+struct PendingGuard<'a> {
+    router: &'a DownloadRouter,
+    stream_id: u32,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.router
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.stream_id);
+    }
+}
+
 impl DownloadRouter {
     /// Allocate a fresh stream-id and register the matching oneshot
     /// receiver. The id starts at 1 (mstsc treats 0 as "no stream") and
@@ -110,7 +197,10 @@ impl DownloadRouter {
             sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(sid, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid, tx);
         (sid, rx)
     }
 
@@ -119,11 +209,24 @@ impl DownloadRouter {
     /// silently if no one's waiting (e.g. paste was cancelled).
     pub fn deliver(&self, response: FileContentsResponse<'static>) {
         let stream_id = response.stream_id();
-        if let Some(tx) = self.pending.lock().unwrap().remove(&stream_id) {
+        if let Some(tx) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stream_id)
+        {
             let _ = tx.send(response);
         } else {
             debug!(stream_id, "no awaiter for FileContentsResponse; dropping");
         }
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
@@ -157,20 +260,33 @@ pub fn spawn_remote_paste(
     if entries.is_empty() {
         return;
     }
+    if let Err(reason) = validate_batch_limits(&entries) {
+        warn!("{reason}; rejecting remote paste");
+        return;
+    }
     rt_handle.spawn(async move {
-        // Wipe any previous temp dir before starting the new download so
-        // /tmp doesn't accumulate stale paste data across copies.
-        if let Some(old) = current_temp_dir.lock().unwrap().take() {
-            let _ = std::fs::remove_dir_all(&old);
-        }
-        let dir = match make_temp_dir() {
-            Ok(d) => d,
-            Err(e) => {
+        // Wipe any previous temp dir and create the new one off the Tokio
+        // worker threads so directory cleanup/creation doesn't stall RDP I/O.
+        let old = current_temp_dir.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let dir = match tokio::task::spawn_blocking(move || {
+            if let Some(old) = old {
+                let _ = std::fs::remove_dir_all(&old);
+            }
+            make_temp_dir()
+        })
+        .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
                 warn!("failed to create paste temp dir: {e}");
                 return;
             }
+            Err(e) => {
+                warn!("paste temp dir task panicked: {e}");
+                return;
+            }
         };
-        *current_temp_dir.lock().unwrap() = Some(dir.clone());
+        *current_temp_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
 
         // Compute every entry's full destination path up front. Path-
         // safety check rejects anything that escapes the temp root via
@@ -192,36 +308,41 @@ pub fn spawn_remote_paste(
             planned.push((e, dst));
         }
 
-        // Create directories first so file fetches don't race the
-        // mkdir. Sort directories shortest-path-first so parent dirs
-        // exist before children.
-        let mut dirs: Vec<&PathBuf> = planned
+        // Create directories first (including parent dirs for files whose
+        // clients omit intermediate dir descriptors) on the blocking pool.
+        let mut dirs: Vec<PathBuf> = planned
             .iter()
-            .filter(|(e, _)| e.is_dir)
-            .map(|(_, p)| p)
+            .filter_map(|(e, p)| {
+                if e.is_dir {
+                    Some(p.clone())
+                } else {
+                    p.parent().map(Path::to_path_buf)
+                }
+            })
             .collect();
         dirs.sort_by_key(|p| p.components().count());
-        for d in dirs {
-            if let Err(err) = std::fs::create_dir_all(d) {
-                warn!(?d, "create_dir_all failed: {err}");
-                return;
+        dirs.dedup();
+        if let Err(err) = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            for d in dirs {
+                std::fs::create_dir_all(&d)?;
             }
+            Ok(())
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r)
+        {
+            warn!("create_dir_all failed: {err}");
+            return;
         }
 
         // Now fetch files. Sequential per-file (each file uses parallel
-        // chunks internally), one failure aborts.
+        // chunks internally), one failure aborts. Enforce cumulative batch cap
+        // even when descriptors omitted `file_size` hints.
+        let mut cumulative_bytes: u64 = 0;
         for (e, dst) in &planned {
             if e.is_dir {
                 continue;
-            }
-            // Some clients only put descendant files in the descriptor
-            // list, not their parent directories. Ensure the dst's
-            // parent exists in that case.
-            if let Some(parent) = dst.parent() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    warn!(?parent, "create_dir_all for file parent failed: {err}");
-                    return;
-                }
             }
             match fetch_one_file(
                 e.index,
@@ -234,7 +355,16 @@ pub fn spawn_remote_paste(
             )
             .await
             {
-                Ok(()) => {
+                Ok(written_bytes) => {
+                    cumulative_bytes = cumulative_bytes.saturating_add(written_bytes);
+                    if cumulative_bytes > MAX_REMOTE_TOTAL_BYTES {
+                        warn!(
+                            cumulative_bytes,
+                            cap = MAX_REMOTE_TOTAL_BYTES,
+                            "remote paste exceeded aggregate byte cap; aborting"
+                        );
+                        return;
+                    }
                     debug!(name = %e.name, dest = ?dst, "downloaded remote file");
                 }
                 Err(err) => {
@@ -265,6 +395,9 @@ pub fn spawn_remote_paste(
 pub fn resolve_dest(root: &Path, entry: &RemoteEntry) -> Option<PathBuf> {
     let mut p = root.to_path_buf();
     if let Some(rp) = &entry.relative_path {
+        if rp.contains('\0') {
+            return None;
+        }
         for component in rp.split('\\') {
             if component.is_empty() {
                 continue;
@@ -275,78 +408,36 @@ pub fn resolve_dest(root: &Path, entry: &RemoteEntry) -> Option<PathBuf> {
             p.push(component);
         }
     }
-    if entry.name == "." || entry.name == ".." || entry.name.contains('/') {
+    if entry.name.is_empty()
+        || entry.name == "."
+        || entry.name == ".."
+        || entry.name.contains('/')
+        || entry.name.contains('\\')
+        || entry.name.contains('\0')
+    {
         return None;
     }
     p.push(&entry.name);
     Some(p)
 }
 
-/// Audible "paste is ready" cue plus an opportunistic auto-Cmd-V if the
-/// user is still in Finder.
-///
-/// We tried `osascript ... display notification` first but macOS attributes
-/// the banner to the parent process (macrdp, unsigned, no notification
-/// grant) and silently suppresses it. `afplay` doesn't go through the
-/// notification permission system at all — it's just audio playback —
-/// so the chime always plays. The Glass sound is short and unobtrusive.
-///
-/// The auto-paste piggy-backs on the same trigger because the typical
-/// flow is "user copied in Windows, switched to Finder, hit Cmd-V, got
-/// beep, is still staring at Finder." If Finder is the frontmost app
-/// when our download finishes, fire `Cmd-V` via System Events so the
-/// paste completes without the user having to do anything. If they've
-/// switched focus to another app, the chime alone is the cue to switch
-/// back and paste manually — we deliberately don't activate or steal
-/// focus to avoid pasting into the wrong text field.
+/// Audible "paste is ready" cue once an eager download has been published to
+/// `NSPasteboard`. We deliberately do NOT synthesize `Cmd-V` via `osascript` —
+/// the chime signals readiness and the user pastes explicitly.
 fn ready_signal() {
     play_glass();
-    auto_paste_if_finder_front();
 }
 
 fn play_glass() {
-    if let Err(e) = std::process::Command::new("afplay")
-        .arg("/System/Library/Sounds/Glass.aiff")
-        .spawn()
-    {
-        debug!("afplay spawn failed: {e}");
-    }
-}
-
-fn auto_paste_if_finder_front() {
-    // AppleScript: only fire Cmd-V if Finder is the currently frontmost
-    // process. System Events handles the keystroke; the user only needs
-    // to have granted Accessibility access to System Events once.
-    let script = r#"
-        tell application "System Events"
-            set frontApp to name of first application process whose frontmost is true
-            if frontApp is "Finder" then
-                keystroke "v" using command down
-            end if
-        end tell
-    "#;
-    let output = match std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            debug!("osascript spawn failed for auto-paste: {e}");
-            return;
+    tokio::task::spawn_blocking(|| {
+        match std::process::Command::new("/usr/bin/afplay")
+            .arg("/System/Library/Sounds/Glass.aiff")
+            .status()
+        {
+            Ok(_) => {}
+            Err(e) => debug!("afplay failed: {e}"),
         }
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        debug!(
-            status = ?output.status,
-            stderr = %stderr.trim(),
-            "auto-paste osascript exited non-zero (typically: no Accessibility \
-             grant for System Events, or Finder not running)"
-        );
-    } else {
-        debug!("auto-paste check completed");
-    }
+    });
 }
 
 fn make_temp_dir() -> std::io::Result<PathBuf> {
@@ -447,57 +538,69 @@ pub async fn fetch_one_file(
     sender: &EventSender,
     max_parallel_chunks: usize,
     chunk_size: u32,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    use std::os::fd::AsRawFd;
+
     let total = match size_hint {
         Some(s) => s,
         None => fetch_size(index, router, sender).await?,
     };
+    if total > MAX_REMOTE_FILE_BYTES {
+        return Err(format!(
+            "remote file size {total} exceeds cap of {MAX_REMOTE_FILE_BYTES}"
+        ));
+    }
 
-    // Open + pre-allocate the file to its final size once, then share
-    // the handle across all chunk tasks. `set_len` writes a sparse hole
-    // on APFS; the actual blocks materialize as chunks land.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dst)
-        .map_err(|e| format!("create {dst:?}: {e}"))?;
-    file.set_len(total)
-        .map_err(|e| format!("set_len {dst:?}: {e}"))?;
+    // Open + pre-allocate the file to its final size once on the blocking pool
+    // and stamp `com.apple.quarantine` on the open descriptor before any bytes
+    // land. `set_len` writes a sparse hole on APFS; blocks materialize as
+    // chunks land.
+    let dst_owned = dst.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts
+            .open(&dst_owned)
+            .map_err(|e| format!("create {dst_owned:?}: {e}"))?;
+        apply_quarantine_fd(file.as_raw_fd());
+        file.set_len(total)
+            .map_err(|e| format!("set_len {dst_owned:?}: {e}"))?;
+        Ok(file)
+    })
+    .await
+    .map_err(|e| format!("create task panicked: {e}"))??;
     let file = Arc::new(file);
 
     if total == 0 {
-        return Ok(());
+        return Ok(0);
     }
 
-    // Build the chunk plan upfront so we know how many tasks to spawn.
-    let mut plan: Vec<(u64, u32)> = Vec::new();
-    let mut pos = 0u64;
-    while pos < total {
-        let req = (total - pos).min(u64::from(chunk_size)) as u32;
-        plan.push((pos, req));
-        pos += u64::from(req);
-    }
-
+    // Stream chunk offsets incrementally instead of materializing an upfront
+    // plan Vec (which could allocate millions of entries on multi-GB files).
     let mut set: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
-    let mut next = 0usize;
+    let mut next_pos = 0u64;
+    let step = u64::from(chunk_size.max(1));
 
-    // Prime the in-flight window.
-    while next < plan.len() && set.len() < max_parallel_chunks {
-        let (p, sz) = plan[next];
+    while next_pos < total && set.len() < max_parallel_chunks.max(1) {
+        let sz = (total - next_pos).min(step) as u32;
         set.spawn(chunk_task(
             index,
-            p,
+            next_pos,
             sz,
             router.clone(),
             sender.clone(),
             file.clone(),
         ));
-        next += 1;
+        next_pos += u64::from(sz);
     }
 
-    // As each chunk completes, refill the window until the plan is
-    // exhausted; collect any error and abort the rest.
+    // As each chunk completes, refill the window until `next_pos == total`;
+    // collect any error and abort the rest.
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok(Ok(())) => {}
@@ -510,20 +613,20 @@ pub async fn fetch_one_file(
                 return Err(format!("chunk task panicked: {join_err}"));
             }
         }
-        if next < plan.len() {
-            let (p, sz) = plan[next];
+        if next_pos < total {
+            let sz = (total - next_pos).min(step) as u32;
             set.spawn(chunk_task(
                 index,
-                p,
+                next_pos,
                 sz,
                 router.clone(),
                 sender.clone(),
                 file.clone(),
             ));
-            next += 1;
+            next_pos += u64::from(sz);
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 async fn chunk_task(
@@ -535,28 +638,49 @@ async fn chunk_task(
     file: Arc<std::fs::File>,
 ) -> Result<(), String> {
     use std::os::unix::fs::FileExt;
-    let bytes = fetch_range(index, position, requested_size, &router, &sender).await?;
-    if bytes.is_empty() {
-        return Err(format!(
-            "short read at {position}; expected {requested_size} bytes, got 0"
-        ));
-    }
-    // pwrite (write_at) is positional — no shared offset on the fd, so
-    // concurrent chunk tasks writing to disjoint byte ranges are safe
-    // on the same Arc<File>. A short write here means the underlying
-    // pwrite returned fewer bytes than requested; loop until done.
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let n = file
-            .write_at(&bytes[written..], position + written as u64)
-            .map_err(|e| format!("write_at @ {}: {e}", position + written as u64))?;
-        if n == 0 {
+    // Loop on short reads so a client that returns smaller-than-requested
+    // slices never leaves silent zero-padded holes in the pre-allocated file.
+    let mut offset_in_chunk: u32 = 0;
+    while offset_in_chunk < requested_size {
+        let remaining = requested_size - offset_in_chunk;
+        let cur_pos = position
+            .checked_add(u64::from(offset_in_chunk))
+            .ok_or_else(|| "chunk position overflow".to_string())?;
+        let bytes = fetch_range(index, cur_pos, remaining, &router, &sender).await?;
+        if bytes.is_empty() {
             return Err(format!(
-                "write_at @ {} returned 0 bytes",
-                position + written as u64
+                "short read at {cur_pos}; expected {remaining} remaining bytes, got 0"
             ));
         }
-        written += n;
+        if bytes.len() > remaining as usize {
+            return Err(format!(
+                "oversized range response at {cur_pos}: got {} bytes, requested at most {remaining}",
+                bytes.len()
+            ));
+        }
+        let got_len = bytes.len() as u32;
+        let file_clone = Arc::clone(&file);
+        // Offload positional `pwrite` (`write_at`) to the blocking pool so disk
+        // flushes never stall Tokio worker threads.
+        tokio::task::spawn_blocking(move || {
+            let mut written = 0usize;
+            while written < bytes.len() {
+                let n = file_clone
+                    .write_at(&bytes[written..], cur_pos + written as u64)
+                    .map_err(|e| format!("write_at @ {}: {e}", cur_pos + written as u64))?;
+                if n == 0 {
+                    return Err(format!(
+                        "write_at @ {} returned 0 bytes",
+                        cur_pos + written as u64
+                    ));
+                }
+                written += n;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("write_at task panicked: {e}"))??;
+        offset_in_chunk += got_len;
     }
     Ok(())
 }
@@ -567,6 +691,7 @@ async fn fetch_size(
     sender: &EventSender,
 ) -> Result<u64, String> {
     let (stream_id, rx) = router.register();
+    let _guard = PendingGuard { router, stream_id };
     push_request(
         sender,
         FileContentsRequest {
@@ -578,7 +703,10 @@ async fn fetch_size(
             data_id: None,
         },
     )?;
-    let resp = rx.await.map_err(|_| "size: channel closed".to_string())?;
+    let resp = tokio::time::timeout(FILE_CONTENTS_TIMEOUT, rx)
+        .await
+        .map_err(|_| "size: timed out waiting for remote response".to_string())?
+        .map_err(|_| "size: channel closed".to_string())?;
     if resp.is_error() {
         return Err("size: remote returned CB_RESPONSE_FAIL".into());
     }
@@ -593,6 +721,7 @@ async fn fetch_range(
     sender: &EventSender,
 ) -> Result<Vec<u8>, String> {
     let (stream_id, rx) = router.register();
+    let _guard = PendingGuard { router, stream_id };
     push_request(
         sender,
         FileContentsRequest {
@@ -604,7 +733,10 @@ async fn fetch_range(
             data_id: None,
         },
     )?;
-    let resp = rx.await.map_err(|_| "range: channel closed".to_string())?;
+    let resp = tokio::time::timeout(FILE_CONTENTS_TIMEOUT, rx)
+        .await
+        .map_err(|_| format!("range at {position}: timed out waiting for remote response"))?
+        .map_err(|_| "range: channel closed".to_string())?;
     if resp.is_error() {
         return Err(format!(
             "range at {position}: remote returned CB_RESPONSE_FAIL"
@@ -684,5 +816,50 @@ mod tests {
             resolve_dest(root, &entry("a.txt", Some(""))).unwrap(),
             std::path::PathBuf::from("/tmp/root/a.txt")
         );
+    }
+
+    #[test]
+    fn pending_guard_cleans_up_on_drop() {
+        let router = DownloadRouter::default();
+        let (sid, _rx) = router.register();
+        assert_eq!(router.pending_len(), 1);
+        {
+            let _guard = PendingGuard {
+                router: &router,
+                stream_id: sid,
+            };
+            assert_eq!(router.pending_len(), 1);
+        }
+        assert_eq!(
+            router.pending_len(),
+            0,
+            "PendingGuard::drop must remove canceled stream_id from DownloadRouter"
+        );
+    }
+
+    #[test]
+    fn resolve_dest_rejects_empty_and_nul_names() {
+        let root = std::path::Path::new("/tmp/root");
+        assert!(resolve_dest(root, &entry("", None)).is_none());
+        assert!(resolve_dest(root, &entry("bad\0.txt", None)).is_none());
+        assert!(resolve_dest(root, &entry("a\\b.txt", None)).is_none());
+        assert!(resolve_dest(root, &entry("ok.txt", Some("dir\0sub"))).is_none());
+    }
+
+    #[test]
+    fn validate_batch_limits_enforces_entry_count_and_size_caps() {
+        let too_many: Vec<RemoteEntry> = (0..=MAX_REMOTE_FILE_ENTRIES)
+            .map(|i| entry(&format!("f{i}.txt"), None))
+            .collect();
+        assert!(validate_batch_limits(&too_many).is_err());
+
+        let mut huge = entry("huge.bin", None);
+        huge.size = Some(MAX_REMOTE_FILE_BYTES + 1);
+        assert!(validate_batch_limits(&[huge]).is_err());
+
+        let mut half = entry("big.bin", None);
+        half.size = Some(MAX_REMOTE_FILE_BYTES);
+        assert!(validate_batch_limits(&[half.clone(), half.clone()]).is_ok());
+        assert!(validate_batch_limits(&[half.clone(), half.clone(), half]).is_err());
     }
 }

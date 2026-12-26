@@ -95,9 +95,17 @@ unsafe impl<T> Sync for SendRetained<T> {}
 static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<PresenterState>>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic paste/cleanup generation. Bumped on every new lazy paste,
+/// disconnect, and shutdown so stale async disk-prep jobs or queued
+/// `runloop_thread` registrations abort cleanly instead of racing newer
+/// pastes or resurrecting presenters after disconnect.
+static PASTE_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// Holds Retained presenter objects keyed by the same id, so we can
 /// `removeFilePresenter:` on cleanup. Separate from REGISTRY because
 /// `LazyPresenter` is not Send/Sync (Obj-C objects with mutable interior).
+/// Mutated exclusively on `runloop_thread` so add/remove ordering is strictly
+/// serialized.
 static LIVE_PRESENTERS: OnceLock<Mutex<HashMap<u64, SendRetained<LazyPresenter>>>> =
     OnceLock::new();
 
@@ -196,7 +204,7 @@ declare_class!(
                     crate::file_promise::LAZY_CHUNK_SIZE,
                 ));
                 match res {
-                    Ok(()) => {
+                    Ok(_) => {
                         *done = true;
                         info!(id, path = ?state.dst, "lazy paste: bytes written");
                     }
@@ -260,6 +268,10 @@ pub fn spawn_lazy_paste(
     if entries.is_empty() {
         return true;
     }
+    if let Err(reason) = crate::file_promise::validate_batch_limits(&entries) {
+        warn!("lazy paste: {reason}; rejecting remote paste");
+        return true;
+    }
     // The one remaining fall-through: a file (not dir) without a declared
     // size. Pre-allocating an unknown-size file would require an extra
     // SIZE round-trip per entry; rare enough that letting eager handle
@@ -273,177 +285,285 @@ pub fn spawn_lazy_paste(
             return false;
         }
     }
-
-    // Clean up any prior paste's temp dir and presenters before starting.
-    cleanup_previous(&current_temp_dir);
-
-    let dir = match make_temp_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            warn!("lazy paste: failed to create temp dir: {e}");
-            return false;
+    // Validate every relative_path up front (pure in-memory) so unsafe paths
+    // are rejected immediately without spinning up disk work.
+    let probe_root = std::path::Path::new("/");
+    for e in &entries {
+        if crate::file_promise::resolve_dest(probe_root, e).is_none() {
+            warn!(name = %e.name, "lazy paste: rejecting entry with unsafe relative_path");
+            return true;
         }
-    };
-    *current_temp_dir.lock().unwrap() = Some(dir.clone());
+    }
 
-    // Plan every entry's on-disk destination up front, applying the same
-    // path-traversal rejection rules as the eager path. If any entry's
-    // relative_path is unsafe (`..`, embedded `/`), abort the whole
-    // paste rather than try to recover.
-    let mut planned: Vec<(RemoteEntry, PathBuf)> = Vec::with_capacity(entries.len());
-    for e in entries {
-        let dst = match crate::file_promise::resolve_dest(&dir, &e) {
-            Some(p) => p,
-            None => {
-                warn!(name = %e.name, "lazy paste: rejecting entry with unsafe relative_path");
-                return false;
+    // Bump generation synchronously before leaving the event loop so any
+    // earlier paste prep or queued runloop registration is superseded at once.
+    let my_gen = PASTE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let rt_for_presenters = rt_handle.clone();
+
+    // Offload all blocking FS work (old temp dir removal, mkdir, pre-sized file
+    // creation) off the Tokio RDP event loop.
+    rt_handle.spawn_blocking(move || {
+        if PASTE_GEN.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+
+        let dir = match make_temp_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("lazy paste: failed to create temp dir: {e}");
+                return;
             }
         };
-        planned.push((e, dst));
-    }
 
-    // Create directories first, parent-before-child, so subsequent file
-    // pre-allocations don't race against mkdir.
-    {
-        let mut dirs: Vec<&PathBuf> = planned
-            .iter()
-            .filter(|(e, _)| e.is_dir)
-            .map(|(_, p)| p)
-            .collect();
-        dirs.sort_by_key(|p| p.components().count());
-        for d in dirs {
-            if let Err(err) = std::fs::create_dir_all(d) {
-                warn!(?d, "lazy paste: create_dir_all failed: {err}");
-                return false;
+        let mut planned: Vec<(RemoteEntry, PathBuf)> = Vec::with_capacity(entries.len());
+        for e in entries {
+            let Some(dst) = crate::file_promise::resolve_dest(&dir, &e) else {
+                warn!(name = %e.name, "lazy paste: rejecting entry with unsafe relative_path");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            };
+            planned.push((e, dst));
+        }
+
+        // Create directories first, parent-before-child, so subsequent file
+        // pre-allocations don't race against mkdir.
+        {
+            let mut dirs: Vec<&PathBuf> = planned
+                .iter()
+                .filter(|(e, _)| e.is_dir)
+                .map(|(_, p)| p)
+                .collect();
+            dirs.sort_by_key(|p| p.components().count());
+            for d in dirs {
+                if let Err(err) = std::fs::create_dir_all(d) {
+                    warn!(?d, "lazy paste: create_dir_all failed: {err}");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
             }
         }
-    }
 
-    let mut top_level_urls: Vec<SendRetained<NSURL>> = Vec::new();
-    let mut to_register: Vec<(u64, SendRetained<LazyPresenter>)> = Vec::new();
+        let mut top_level_urls: Vec<SendRetained<NSURL>> = Vec::new();
+        // Stage PresenterState + LazyPresenter locally and commit atomically
+        // on `runloop_thread` so a mid-loop error never leaks partial entries
+        // into `REGISTRY`.
+        let mut staged: Vec<(u64, Arc<PresenterState>, SendRetained<LazyPresenter>)> = Vec::new();
 
-    for (e, dst) in planned {
-        // Top-level entries (no relative_path) are what Finder pastes —
-        // we publish their NSURL to the pasteboard whether they're a
-        // file or a directory. Subdirectory/file entries don't go on
-        // the pasteboard; Finder discovers them via the parent dir.
-        let is_top_level = e.relative_path.is_none();
+        for (e, dst) in planned {
+            if PASTE_GEN.load(Ordering::SeqCst) != my_gen {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let is_top_level = e.relative_path.is_none();
 
-        if e.is_dir {
-            // Directories don't need a presenter (no bytes to fetch),
-            // but if they're top-level we still need their URL on the
-            // pasteboard so Finder gets the whole tree.
+            if e.is_dir {
+                if is_top_level {
+                    let Some(dst_str) = dst.to_str() else {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return;
+                    };
+                    let path_ns = NSString::from_str(dst_str);
+                    let url = unsafe { NSURL::fileURLWithPath(&path_ns) };
+                    top_level_urls.push(SendRetained(url));
+                }
+                continue;
+            }
+
+            let size = e.size.expect("checked above");
+            if let Some(parent) = dst.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    warn!(
+                        ?parent,
+                        "lazy paste: create_dir_all for file parent failed: {err}"
+                    );
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            }
+            let prealloc = {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&dst)
+                    .and_then(|f| {
+                        crate::file_promise::apply_quarantine_fd(f.as_raw_fd());
+                        f.set_len(size)
+                    })
+            };
+            if let Err(err) = prealloc {
+                warn!(?dst, "lazy paste: pre-allocate failed: {err}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+
+            let Some(dst_str) = dst.to_str() else {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            };
+            let path_ns = NSString::from_str(dst_str);
+            let url = unsafe { NSURL::fileURLWithPath(&path_ns) };
+            let queue = unsafe { NSOperationQueue::new() };
+
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let state = Arc::new(PresenterState {
+                url: url.clone(),
+                queue,
+                dst: dst.clone(),
+                index: e.index,
+                size,
+                router: router.clone(),
+                sender: sender.clone(),
+                rt: rt_for_presenters.clone(),
+                downloaded: Mutex::new(false),
+            });
+
+            let presenter: Retained<LazyPresenter> =
+                unsafe { msg_send_id![LazyPresenter::class(), new] };
+            unsafe {
+                let ivars_ptr =
+                    (*presenter).ivars() as *const LazyPresenterIvars as *mut LazyPresenterIvars;
+                (*ivars_ptr).id = id;
+            }
+
             if is_top_level {
-                let path_ns = NSString::from_str(dst.to_str().unwrap());
-                let url = unsafe { NSURL::fileURLWithPath(&path_ns) };
                 top_level_urls.push(SendRetained(url));
             }
-            continue;
+            staged.push((id, state, SendRetained(presenter)));
         }
 
-        // Leaf file: pre-allocate, build URL, register presenter.
-        let size = e.size.expect("checked above");
-        // Some clients (and our own folder-with-only-leaves edge case)
-        // may omit intermediate directory entries. Belt-and-braces:
-        // ensure the parent dir exists before File::create.
-        if let Some(parent) = dst.parent() {
-            if let Err(err) = std::fs::create_dir_all(parent) {
-                warn!(
-                    ?parent,
-                    "lazy paste: create_dir_all for file parent failed: {err}"
-                );
-                return false;
+        // Swap in our new temp dir only if we're still the latest generation;
+        // delete the old temp dir here on the blocking thread.
+        let prev_dir = {
+            let mut slot = current_temp_dir.lock().unwrap_or_else(|e| e.into_inner());
+            if PASTE_GEN.load(Ordering::SeqCst) != my_gen {
+                drop(slot);
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
             }
-        }
-        match std::fs::File::create(&dst).and_then(|f| f.set_len(size)) {
-            Ok(()) => {}
-            Err(err) => {
-                warn!(?dst, "lazy paste: pre-allocate failed: {err}");
-                return false;
-            }
-        }
-
-        let path_ns = NSString::from_str(dst.to_str().unwrap());
-        let url = unsafe { NSURL::fileURLWithPath(&path_ns) };
-        let queue = unsafe { NSOperationQueue::new() };
-
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let state = PresenterState {
-            url: url.clone(),
-            queue: queue.clone(),
-            dst: dst.clone(),
-            index: e.index,
-            size,
-            router: router.clone(),
-            sender: sender.clone(),
-            rt: rt_handle.clone(),
-            downloaded: Mutex::new(false),
+            slot.replace(dir.clone())
         };
-        registry().lock().unwrap().insert(id, Arc::new(state));
-
-        let presenter: Retained<LazyPresenter> =
-            unsafe { msg_send_id![LazyPresenter::class(), new] };
-        unsafe {
-            let ivars_ptr =
-                (*presenter).ivars() as *const LazyPresenterIvars as *mut LazyPresenterIvars;
-            (*ivars_ptr).id = id;
+        if let Some(old) = prev_dir {
+            let _ = std::fs::remove_dir_all(&old);
         }
 
-        if is_top_level {
-            top_level_urls.push(SendRetained(url));
-        }
-        to_register.push((id, SendRetained(presenter)));
-    }
-
-    let presenter_count = to_register.len();
-    let self_cc = self_change_count.clone();
-    runloop_thread::submit(move || {
-        for (id, presenter) in to_register {
-            unsafe {
-                let proto: &ProtocolObject<dyn NSFilePresenter> =
-                    ProtocolObject::from_ref(&*presenter.0);
-                NSFileCoordinator::addFilePresenter(proto);
+        let presenter_count = staged.len();
+        let self_cc = self_change_count.clone();
+        let temp_dir_slot = current_temp_dir.clone();
+        runloop_thread::submit(move || {
+            if PASTE_GEN.load(Ordering::SeqCst) != my_gen {
+                // Superseded or disconnected while queued on runloop_thread;
+                // make sure we don't register stale presenters.
+                let orphan = {
+                    let mut slot = temp_dir_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref() == Some(&dir) {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(d) = orphan {
+                    std::thread::spawn(move || {
+                        let _ = std::fs::remove_dir_all(&d);
+                    });
+                }
+                return;
             }
-            live_presenters().lock().unwrap().insert(id, presenter);
-        }
 
-        publish_to_pasteboard(&top_level_urls, &self_cc);
-        info!(
-            roots = top_level_urls.len(),
-            presenters = presenter_count,
-            "lazy paste: presenters registered and pasteboard published"
-        );
+            // Serialize removal of previous presenters with registration of new
+            // ones right here on `runloop_thread` so LIVE_PRESENTERS is never
+            // torn across two threads.
+            drain_live_presenters_on_runloop();
+
+            {
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                for (id, state, _) in &staged {
+                    reg.insert(*id, Arc::clone(state));
+                }
+            }
+            {
+                let mut live = live_presenters().lock().unwrap_or_else(|e| e.into_inner());
+                for (id, _, presenter) in staged {
+                    unsafe {
+                        let proto: &ProtocolObject<dyn NSFilePresenter> =
+                            ProtocolObject::from_ref(&*presenter.0);
+                        NSFileCoordinator::addFilePresenter(proto);
+                    }
+                    live.insert(id, presenter);
+                }
+            }
+
+            publish_to_pasteboard(&top_level_urls, &self_cc);
+            info!(
+                roots = top_level_urls.len(),
+                presenters = presenter_count,
+                "lazy paste: presenters registered and pasteboard published"
+            );
+        });
     });
 
     true
 }
 
-fn cleanup_previous(current_temp_dir: &Arc<Mutex<Option<PathBuf>>>) {
-    if let Some(old) = current_temp_dir.lock().unwrap().take() {
-        let _ = std::fs::remove_dir_all(&old);
-    }
-    // Drain LIVE_PRESENTERS and removeFilePresenter: each on the runloop
-    // thread. Drop the REGISTRY entries here so any in-flight read sees
-    // "entry gone" and exits cleanly.
+/// Must only be called on `runloop_thread`: removes all currently registered
+/// `NSFilePresenter`s and drops their matching `REGISTRY` entries.
+fn drain_live_presenters_on_runloop() {
     let drained: Vec<(u64, SendRetained<LazyPresenter>)> = {
-        let mut g = live_presenters().lock().unwrap();
+        let mut g = live_presenters().lock().unwrap_or_else(|e| e.into_inner());
         g.drain().collect()
     };
     {
-        let mut reg = registry().lock().unwrap();
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         for (id, _) in &drained {
             reg.remove(id);
         }
     }
-    if drained.is_empty() {
-        return;
-    }
-    runloop_thread::submit(move || unsafe {
+    unsafe {
         for (_, p) in drained {
             let proto: &ProtocolObject<dyn NSFilePresenter> = ProtocolObject::from_ref(&*p.0);
             NSFileCoordinator::removeFilePresenter(proto);
         }
-    });
+    }
+}
+
+fn cleanup_previous(current_temp_dir: &Arc<Mutex<Option<PathBuf>>>, sync_wait: bool) {
+    // Advance generation first so any in-flight `spawn_blocking` prep or queued
+    // `runloop_thread` registration aborts before touching LIVE_PRESENTERS.
+    PASTE_GEN.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(old) = current_temp_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        if sync_wait {
+            let _ = std::fs::remove_dir_all(&old);
+        } else {
+            // Avoid blocking the Tokio disconnect Drop path on recursive disk I/O.
+            std::thread::spawn(move || {
+                let _ = std::fs::remove_dir_all(&old);
+            });
+        }
+    }
+
+    if sync_wait {
+        // Bounded barrier before `std::process::exit(0)` so `removeFilePresenter:`
+        // actually executes on `runloop_thread` prior to process termination.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        runloop_thread::submit(move || {
+            drain_live_presenters_on_runloop();
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+    } else {
+        runloop_thread::submit(|| {
+            drain_live_presenters_on_runloop();
+        });
+    }
 }
 
 /// Process-global handle to the live `MacCliprdr` factory's cleanup
@@ -473,7 +593,7 @@ pub fn register_shutdown_cleanup(
 /// run on signal exit. Safe to call multiple times.
 pub fn shutdown_cleanup() {
     if let Some((temp_dir, self_cc)) = SHUTDOWN_STATE.get() {
-        cleanup_on_disconnect(temp_dir, self_cc);
+        cleanup_inner(temp_dir, self_cc, true);
     }
 }
 
@@ -543,7 +663,15 @@ pub fn cleanup_on_disconnect(
     current_temp_dir: &Arc<Mutex<Option<PathBuf>>>,
     self_change_count: &SelfChangeCount,
 ) {
-    cleanup_previous(current_temp_dir);
+    cleanup_inner(current_temp_dir, self_change_count, false);
+}
+
+fn cleanup_inner(
+    current_temp_dir: &Arc<Mutex<Option<PathBuf>>>,
+    self_change_count: &SelfChangeCount,
+    sync_wait: bool,
+) {
+    cleanup_previous(current_temp_dir, sync_wait);
 
     // Only clear the pasteboard if its current changeCount still matches
     // what we set the last time we wrote — otherwise some other app (or

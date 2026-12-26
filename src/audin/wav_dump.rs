@@ -107,7 +107,14 @@ impl AudinSampleSink for WavDumpSink {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = dir.join(format!("macrdp-mic-{}-{}.wav", std::process::id(), nanos));
-        match File::create(&path) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&path) {
             Ok(mut f) => match write_wav_header(&mut f, format) {
                 Ok(()) => {
                     info!(

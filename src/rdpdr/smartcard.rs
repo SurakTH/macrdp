@@ -116,8 +116,23 @@ async fn serve(handle: RdpdrHandle, device_id: u32, listen_port: u16) -> Result<
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|e| anyhow!("accept: {e}"))?;
-                let uid = crate::scard_ipc::peer_uid(stream.as_raw_fd())?;
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        debug!(error = %e, "smart card: transient accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                // Handle peer_uid errors per-connection (`continue`) so a peer
+                // disconnecting before `getpeereid` never kills the accept loop.
+                let uid = match crate::scard_ipc::peer_uid(stream.as_raw_fd()) {
+                    Ok(uid) => uid,
+                    Err(e) => {
+                        debug!(error = %e, "smart card: peer_uid failed; dropping connection");
+                        continue;
+                    }
+                };
                 if !crate::scard_ipc::authorized_reader(uid, daemon_uid) || sessions.len() >= MAX_SESSIONS {
                     debug!(uid, "smart card: rejected unauthorized or excess local connection");
                     continue;

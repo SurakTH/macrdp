@@ -261,6 +261,10 @@ pub struct SharedMemSink {
     src_bits: u16,
     src_rate: u32,
     logged_unsupported: bool,
+    /// Trailing partial-frame bytes carried across unaligned MS-RDPEAI packets
+    /// so sample alignment is never corrupted when a packet splits a frame.
+    carry: [u8; 4],
+    carry_len: usize,
 }
 
 // The raw pointer inside `Segment` is only ever touched from the single audin
@@ -282,6 +286,8 @@ impl SharedMemSink {
             src_bits: 16,
             src_rate: RING_RATE,
             logged_unsupported: false,
+            carry: [0u8; 4],
+            carry_len: 0,
         }
     }
 }
@@ -292,6 +298,7 @@ impl AudinSampleSink for SharedMemSink {
         self.src_bits = format.bits_per_sample;
         self.src_rate = format.n_samples_per_sec;
         self.logged_unsupported = false;
+        self.carry_len = 0;
         if self.segment.is_none() {
             self.segment = Segment::create(&self.name);
         }
@@ -326,14 +333,24 @@ impl AudinSampleSink for SharedMemSink {
             }
             return;
         }
-        let src_ch = self.src_channels as usize;
+        let src_ch = (self.src_channels as usize).min(2);
         let bytes_per_frame = 2 * src_ch;
-        let frames = data.len() / bytes_per_frame;
-        if frames == 0 {
+        if data.is_empty() {
             return;
         }
 
         let ring = segment.ring;
+        let decode_frame = |frame: &[u8]| -> (f32, f32) {
+            if src_ch == 1 {
+                let s = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+                (s, s)
+            } else {
+                let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+                let r = i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0;
+                (l, r)
+            }
+        };
+
         // SAFETY: `ring` is a live MAP_SHARED mapping for the segment's lifetime;
         // `samples` is written only here (sole producer) via a raw pointer (no
         // `&` to the plain `[f32]` is formed), and `write_frames` is published
@@ -343,20 +360,39 @@ impl AudinSampleSink for SharedMemSink {
             let samples = addr_of_mut!((*ring).samples) as *mut f32;
             let wf = &(*ring).write_frames;
             let mut w = wf.load(Ordering::Relaxed); // sole writer owns it
-            for f in 0..frames {
-                let base = f * bytes_per_frame;
-                let (l, r) = if src_ch == 1 {
-                    let s = i16::from_le_bytes([data[base], data[base + 1]]) as f32 / 32768.0;
-                    (s, s)
-                } else {
-                    let l = i16::from_le_bytes([data[base], data[base + 1]]) as f32 / 32768.0;
-                    let r = i16::from_le_bytes([data[base + 2], data[base + 3]]) as f32 / 32768.0;
-                    (l, r)
-                };
+            let mut rest = data;
+
+            // Complete any partial frame carried over from the previous packet.
+            if self.carry_len > 0 {
+                let need = bytes_per_frame - self.carry_len;
+                if rest.len() < need {
+                    self.carry[self.carry_len..self.carry_len + rest.len()].copy_from_slice(rest);
+                    self.carry_len += rest.len();
+                    return;
+                }
+                self.carry[self.carry_len..bytes_per_frame].copy_from_slice(&rest[..need]);
+                let (l, r) = decode_frame(&self.carry[..bytes_per_frame]);
                 let idx = ((w % cap) as usize) * 2;
                 *samples.add(idx) = l;
                 *samples.add(idx + 1) = r;
                 w += 1;
+                self.carry_len = 0;
+                rest = &rest[need..];
+            }
+
+            let frames = rest.len() / bytes_per_frame;
+            for f in 0..frames {
+                let base = f * bytes_per_frame;
+                let (l, r) = decode_frame(&rest[base..base + bytes_per_frame]);
+                let idx = ((w % cap) as usize) * 2;
+                *samples.add(idx) = l;
+                *samples.add(idx + 1) = r;
+                w += 1;
+            }
+            let rem = rest.len() % bytes_per_frame;
+            if rem > 0 {
+                self.carry[..rem].copy_from_slice(&rest[frames * bytes_per_frame..]);
+                self.carry_len = rem;
             }
             wf.store(w, Ordering::Release);
         }

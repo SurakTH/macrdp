@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::BufReader;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +12,30 @@ use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 use x509_cert::Certificate;
+use zeroize::Zeroizing;
+
+#[cfg(target_os = "macos")]
+fn fd_has_extended_acl(file: &fs::File) -> bool {
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut c_void;
+        fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+    }
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if !acl.is_null() {
+        unsafe { acl_free(acl) };
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fd_has_extended_acl(_file: &fs::File) -> bool {
+    false
+}
 
 pub(crate) fn default_cert_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME not set")?;
@@ -31,8 +55,29 @@ fn load_pem_cert_and_key(
         return Err(anyhow!("no certificates in {}", cert_path.display()));
     }
 
-    let key_meta =
-        fs::metadata(key_path).with_context(|| format!("stat key {}", key_path.display()))?;
+    // Open the key first and validate via `fstat` on the open descriptor to
+    // eliminate TOCTOU between path metadata check and reading the key.
+    let key_file =
+        fs::File::open(key_path).with_context(|| format!("open key {}", key_path.display()))?;
+    let key_meta = key_file
+        .metadata()
+        .with_context(|| format!("fstat key {}", key_path.display()))?;
+    if !key_meta.is_file() {
+        return Err(anyhow!(
+            "private key {} is not a regular file",
+            key_path.display()
+        ));
+    }
+    // SAFETY: geteuid cannot fail.
+    let my_uid = unsafe { libc::geteuid() };
+    if key_meta.uid() != my_uid {
+        return Err(anyhow!(
+            "private key {} is owned by uid {}, expected uid {}",
+            key_path.display(),
+            key_meta.uid(),
+            my_uid
+        ));
+    }
     let mode = key_meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(anyhow!(
@@ -43,9 +88,14 @@ fn load_pem_cert_and_key(
             key_path.display(),
         ));
     }
+    if fd_has_extended_acl(&key_file) {
+        return Err(anyhow!(
+            "private key {} has an extended ACL; refusing to use it. Fix with: chmod -N {}",
+            key_path.display(),
+            key_path.display()
+        ));
+    }
 
-    let key_file =
-        fs::File::open(key_path).with_context(|| format!("open key {}", key_path.display()))?;
     let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
         .with_context(|| format!("parse key {}", key_path.display()))?
         .ok_or_else(|| anyhow!("no private key in {}", key_path.display()))?;
@@ -66,12 +116,13 @@ fn generate_and_persist(
             .context("generate self-signed cert")?;
 
     let cert_pem = cert.pem();
-    let key_pem = key_pair.serialize_pem();
+    let key_pem = Zeroizing::new(key_pair.serialize_pem());
 
     fs::write(cert_path, &cert_pem)
         .with_context(|| format!("write cert {}", cert_path.display()))?;
 
-    // Create key with 0600 from the start — never let it briefly exist 0644.
+    // Open with O_NOFOLLOW + 0600 and tighten fchmod BEFORE writing key bytes
+    // so a pre-existing looser file is never populated while group/world readable.
     {
         use std::io::Write as _;
         let mut f = fs::OpenOptions::new()
@@ -79,15 +130,14 @@ fn generate_and_persist(
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(key_path)
             .with_context(|| format!("create key {}", key_path.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("fchmod key {}", key_path.display()))?;
         f.write_all(key_pem.as_bytes())
             .with_context(|| format!("write key {}", key_path.display()))?;
     }
-    // If the file pre-existed with looser perms, OpenOptions::mode is a no-op
-    // on truncate — re-assert 0600 explicitly.
-    fs::set_permissions(key_path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod key {}", key_path.display()))?;
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::try_from(key_pair.serialize_der())
@@ -106,8 +156,8 @@ pub(crate) struct TlsMaterial {
     pub(crate) config: Arc<ServerConfig>,
     /// Cert DER, for building the lossy (`UdpFecL`) flow's DTLS context (Phase 2).
     pub(crate) cert_der: Vec<u8>,
-    /// Private-key DER, same purpose as `cert_der`.
-    pub(crate) key_der: Vec<u8>,
+    /// Private-key DER, same purpose as `cert_der` (wiped on drop).
+    pub(crate) key_der: Zeroizing<Vec<u8>>,
 }
 
 /// Expiry classification for an operator-supplied cert. Pure (testable) split
@@ -213,7 +263,7 @@ pub(crate) fn make_tls_acceptor(
     // Capture the cert + key DER before they're moved into the rustls config —
     // the lossy UDP flow's DTLS server (Phase 2) is built from the same bytes.
     let cert_der = cert_der_bytes.to_vec();
-    let key_der = key.secret_der().to_vec();
+    let key_der = Zeroizing::new(key.secret_der().to_vec());
 
     let mut config = ServerConfig::builder()
         .with_no_client_auth()

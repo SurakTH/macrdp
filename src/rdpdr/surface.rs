@@ -22,8 +22,8 @@
 #![cfg(target_os = "macos")]
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -55,6 +55,13 @@ const MOUNT_DEFER: Duration = Duration::from_secs(4);
 
 /// The `deadtimeout` mount option, in seconds (see [`run_mount`]).
 const DEAD_TIMEOUT_SECS: u32 = 60;
+
+/// Maximum time `/sbin/mount_nfs` is allowed to run before being killed.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Upper bound on cached NFS nodes per redirected drive so a malicious or huge
+/// remote filesystem cannot grow `FsCache` without bound.
+const MAX_CACHE_ENTRIES: usize = 65_536;
 
 /// One known node in the redirected tree.
 #[derive(Clone)]
@@ -98,7 +105,8 @@ impl FsCache {
     }
 
     /// Intern `path` (a child of `parent`), returning its stable fileid. Refreshes
-    /// the cached size/kind if the path is already known.
+    /// the cached size/kind if the path is already known. Enforces
+    /// [`MAX_CACHE_ENTRIES`] by evicting oldest leaf file entries when full.
     fn intern(&mut self, parent: fileid3, path: &str, is_dir: bool, size: u64) -> fileid3 {
         if let Some(&id) = self.path_to_id.get(path) {
             if let Some(n) = self.id_to_node.get_mut(&id) {
@@ -106,6 +114,9 @@ impl FsCache {
                 n.size = size;
             }
             return id;
+        }
+        if self.id_to_node.len() >= MAX_CACHE_ENTRIES {
+            self.evict_leaves(MAX_CACHE_ENTRIES / 4);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -120,6 +131,42 @@ impl FsCache {
         );
         self.path_to_id.insert(path.to_owned(), id);
         id
+    }
+
+    /// Evict up to `target` oldest non-directory leaf entries (and if still at
+    /// capacity, empty non-root directories) to bound memory usage.
+    fn evict_leaves(&mut self, target: usize) {
+        let mut victims: Vec<fileid3> = self
+            .id_to_node
+            .iter()
+            .filter(|(&id, n)| id != ROOT_ID && !n.is_dir)
+            .map(|(&id, _)| id)
+            .collect();
+        victims.sort_unstable();
+        let mut removed = 0usize;
+        for id in victims.into_iter().take(target) {
+            self.forget(id);
+            removed += 1;
+        }
+        if removed < target {
+            // Fall back to evicting non-root directories that currently have no
+            // cached children.
+            let parents: std::collections::HashSet<fileid3> = self
+                .id_to_node
+                .values()
+                .map(|n| n.parent)
+                .collect();
+            let mut dir_victims: Vec<fileid3> = self
+                .id_to_node
+                .iter()
+                .filter(|(&id, _)| id != ROOT_ID && !parents.contains(&id))
+                .map(|(&id, _)| id)
+                .collect();
+            dir_victims.sort_unstable();
+            for id in dir_victims.into_iter().take(target - removed) {
+                self.forget(id);
+            }
+        }
     }
 
     /// Drop a node from the cache (used after a successful delete/rename of the
@@ -192,6 +239,21 @@ fn join_remote(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}\\{name}")
     }
+}
+
+/// Validate a single NFS filename component before joining onto a Windows
+/// RDPDR backslash path. Rejects empty names, `.` / `..`, embedded `\`, `/`,
+/// and NUL bytes so a local or NFS-supplied filename cannot traverse outside
+/// its parent directory on the Windows side.
+fn validate_nfs_component(raw: &[u8]) -> Result<String, nfsstat3> {
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(nfsstat3::NFS3ERR_INVAL);
+    }
+    let name = std::str::from_utf8(raw).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+    if name == "." || name == ".." || name.contains('\\') || name.contains('/') {
+        return Err(nfsstat3::NFS3ERR_INVAL);
+    }
+    Ok(name.to_owned())
 }
 
 /// Map an `RdpdrHandle` error to the closest NFS status, logging the cause. When
@@ -331,11 +393,10 @@ impl NFSFileSystem for RdpdrFs {
     }
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
-        let name = String::from_utf8_lossy(&filename.0).into_owned();
-        if name == "." {
+        if filename.0.as_slice() == b"." {
             return Ok(dirid);
         }
-        if name == ".." {
+        if filename.0.as_slice() == b".." {
             let c = self.cache.lock().unwrap();
             return c
                 .id_to_node
@@ -343,6 +404,7 @@ impl NFSFileSystem for RdpdrFs {
                 .map(|n| n.parent)
                 .ok_or(nfsstat3::NFS3ERR_NOENT);
         }
+        let name = validate_nfs_component(&filename.0)?;
 
         // Fast path: already interned (e.g. from a prior readdir).
         let (dir_path, cached) = {
@@ -400,7 +462,8 @@ impl NFSFileSystem for RdpdrFs {
             .read_file(self.device_id, &remote_path, offset, count)
             .await
             .map_err(|e| nfs_err("read_file failed", &e))?;
-        let eof = offset + data.len() as u64 >= size;
+        let end = offset.saturating_add(data.len() as u64);
+        let eof = end >= size;
         Ok((data, eof))
     }
 
@@ -470,6 +533,9 @@ impl NFSFileSystem for RdpdrFs {
         if is_dir {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
+        let write_end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(nfsstat3::NFS3ERR_FBIG)?;
         self.handle
             .write_file(self.device_id, &remote_path, offset, data)
             .await
@@ -477,7 +543,7 @@ impl NFSFileSystem for RdpdrFs {
         let new_size = {
             let mut c = self.cache.lock().unwrap();
             let cur = c.id_to_node.get(&id).map(|n| n.size).unwrap_or(0);
-            let ns = cur.max(offset + data.len() as u64);
+            let ns = cur.max(write_end);
             c.set_size(id, ns);
             ns
         };
@@ -491,7 +557,7 @@ impl NFSFileSystem for RdpdrFs {
         _attr: sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
         let dir_path = self.dir_path_of(dirid)?;
-        let name = String::from_utf8_lossy(&filename.0).into_owned();
+        let name = validate_nfs_component(&filename.0)?;
         let child = join_remote(&dir_path, &name);
         self.handle
             .create_file(self.device_id, &child, false)
@@ -507,7 +573,7 @@ impl NFSFileSystem for RdpdrFs {
         filename: &filename3,
     ) -> Result<fileid3, nfsstat3> {
         let dir_path = self.dir_path_of(dirid)?;
-        let name = String::from_utf8_lossy(&filename.0).into_owned();
+        let name = validate_nfs_component(&filename.0)?;
         let child = join_remote(&dir_path, &name);
         self.handle
             .create_file(self.device_id, &child, true)
@@ -522,7 +588,7 @@ impl NFSFileSystem for RdpdrFs {
         dirname: &filename3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
         let dir_path = self.dir_path_of(dirid)?;
-        let name = String::from_utf8_lossy(&dirname.0).into_owned();
+        let name = validate_nfs_component(&dirname.0)?;
         let child = join_remote(&dir_path, &name);
         self.handle
             .create_dir(self.device_id, &child)
@@ -534,7 +600,7 @@ impl NFSFileSystem for RdpdrFs {
 
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
         let dir_path = self.dir_path_of(dirid)?;
-        let name = String::from_utf8_lossy(&filename.0).into_owned();
+        let name = validate_nfs_component(&filename.0)?;
         let child = join_remote(&dir_path, &name);
         // Resolve the target's id + kind; enumerate the parent if not yet cached.
         let mut resolved = {
@@ -572,8 +638,8 @@ impl NFSFileSystem for RdpdrFs {
     ) -> Result<(), nfsstat3> {
         let from_dir = self.dir_path_of(from_dirid)?;
         let to_dir = self.dir_path_of(to_dirid)?;
-        let from_name = String::from_utf8_lossy(&from_filename.0).into_owned();
-        let to_name = String::from_utf8_lossy(&to_filename.0).into_owned();
+        let from_name = validate_nfs_component(&from_filename.0)?;
+        let to_name = validate_nfs_component(&to_filename.0)?;
         let from_path = join_remote(&from_dir, &from_name);
         let to_path = join_remote(&to_dir, &to_name);
 
@@ -624,6 +690,17 @@ impl NFSFileSystem for RdpdrFs {
 // Surface — the mount lifecycle
 // ---------------------------------------------------------------------------
 
+/// Lifecycle coordination between `Surface::start`'s mount task and
+/// `Surface::Drop` so a disconnect while `/sbin/mount_nfs` is in flight never
+/// leaves an orphaned mount registered or opens a dead Finder window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountLifecycle {
+    Pending,
+    Mounting,
+    Mounted,
+    Cancelled,
+}
+
 /// A live NFS mount of one redirected drive. Dropping it unmounts the volume,
 /// stops the in-process NFS server, and removes the mountpoint.
 #[derive(Debug)]
@@ -631,6 +708,7 @@ pub struct Surface {
     mountpoint: Option<PathBuf>,
     /// The task running the NFS accept loop; aborting it stops the server.
     serve: Option<JoinHandle<()>>,
+    lifecycle: Arc<Mutex<MountLifecycle>>,
 }
 
 impl Surface {
@@ -647,10 +725,13 @@ impl Surface {
                 return Self {
                     mountpoint: None,
                     serve: None,
+                    lifecycle: Arc::new(Mutex::new(MountLifecycle::Cancelled)),
                 };
             }
         };
 
+        let lifecycle = Arc::new(Mutex::new(MountLifecycle::Pending));
+        let task_lifecycle = Arc::clone(&lifecycle);
         let mp = mountpoint.clone();
         let serve = tokio::spawn(async move {
             let fs = RdpdrFs::new(handle, device_id);
@@ -673,11 +754,39 @@ impl Surface {
             // (below) accepts it.
             tokio::time::sleep(MOUNT_DEFER).await;
             let mount_mp = mp.clone();
+            let mount_lc = Arc::clone(&task_lifecycle);
             tokio::task::spawn_blocking(move || {
-                if run_mount(port, &mount_mp) {
-                    // Track it so a signal-exit (process::exit skips Drop) can
-                    // still unmount it — see shutdown_cleanup().
-                    register_mount(&mount_mp);
+                {
+                    let mut st = mount_lc.lock().unwrap_or_else(|e| e.into_inner());
+                    if *st != MountLifecycle::Pending {
+                        return;
+                    }
+                    *st = MountLifecycle::Mounting;
+                }
+                let mounted = run_mount(port, &mount_mp);
+                let cancelled = {
+                    let mut st = mount_lc.lock().unwrap_or_else(|e| e.into_inner());
+                    if *st == MountLifecycle::Cancelled {
+                        true
+                    } else {
+                        if mounted {
+                            *st = MountLifecycle::Mounted;
+                            // Track it so a signal-exit (process::exit skips
+                            // Drop) can still unmount it — see shutdown_cleanup().
+                            register_mount(&mount_mp);
+                        } else {
+                            *st = MountLifecycle::Cancelled;
+                        }
+                        false
+                    }
+                };
+                if cancelled {
+                    // Disconnect happened while `mount_nfs` was running: undo
+                    // immediately and never register or open Finder.
+                    unmount_at(&mount_mp);
+                    return;
+                }
+                if mounted {
                     info!(mountpoint = ?mount_mp, "rdpdr nfs: drive mounted — opening in Finder (background)");
                     // `-g`: open the window WITHOUT bringing Finder to the
                     // foreground — foregrounding it mid-reflow steals focus and
@@ -685,9 +794,10 @@ impl Surface {
                     let _ = std::process::Command::new("/usr/bin/open")
                         .arg("-g")
                         .arg(&mount_mp)
-                        .spawn();
+                        .status();
                 } else {
                     warn!(mountpoint = ?mount_mp, "rdpdr nfs: mount_nfs failed");
+                    remove_mountpoint_dirs(&mount_mp);
                 }
             });
 
@@ -699,6 +809,7 @@ impl Surface {
         Self {
             mountpoint: Some(mountpoint),
             serve: Some(serve),
+            lifecycle,
         }
     }
 }
@@ -708,14 +819,23 @@ impl Drop for Surface {
         if let Some(h) = self.serve.take() {
             h.abort();
         }
+        let prev = {
+            let mut st = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *st, MountLifecycle::Cancelled)
+        };
         if let Some(mp) = self.mountpoint.take() {
-            // Unmount + remove the mountpoint off the async runtime (umount can
-            // block briefly). Detached: cleanup is best-effort on disconnect.
-            std::thread::spawn(move || {
-                unmount_at(&mp);
-                // Already handled here, so shutdown_cleanup needn't touch it.
-                unregister_mount(&mp);
-            });
+            if matches!(prev, MountLifecycle::Pending | MountLifecycle::Mounted) {
+                // Unmount + remove the mountpoint off the async runtime (umount
+                // can block briefly). Detached: cleanup is best-effort on
+                // disconnect. If `prev == Mounting`, the mount task will
+                // observe `Cancelled` as soon as `run_mount` returns and
+                // unmount immediately without racing `mount_nfs`.
+                std::thread::spawn(move || {
+                    unmount_at(&mp);
+                    // Already handled here, so shutdown_cleanup needn't touch it.
+                    unregister_mount(&mp);
+                });
+            }
         }
     }
 }
@@ -985,62 +1105,125 @@ fn run_mount(port: u16, mountpoint: &Path) -> bool {
     let opts = format!(
         "nolocks,vers=3,tcp,rsize=262144,wsize=262144,readahead=4,port={port},mountport={port},actimeo=5,deadtimeout={DEAD_TIMEOUT_SECS}"
     );
-    match std::process::Command::new("/sbin/mount_nfs")
-        .arg("-o")
+    let mut cmd = std::process::Command::new("/sbin/mount_nfs");
+    cmd.arg("-o")
         .arg(&opts)
         .arg("localhost:/")
-        .arg(mountpoint)
-        .status()
-    {
-        Ok(s) if s.success() => true,
-        Ok(s) => {
-            warn!(code = ?s.code(), "rdpdr nfs: mount_nfs exited nonzero");
+        .arg(mountpoint);
+    match run_with_timeout(cmd, MOUNT_TIMEOUT) {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            warn!(
+                code = ?out.status.code(),
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "rdpdr nfs: mount_nfs exited nonzero"
+            );
             false
         }
         Err(e) => {
-            warn!(error = %e, "rdpdr nfs: could not spawn mount_nfs");
+            warn!(error = %e, "rdpdr nfs: mount_nfs did not complete");
             false
         }
+    }
+}
+
+/// Ensure a per-pid mount root exists as a real, owner-only (`0700`) directory
+/// owned by `geteuid()` and is not a symlink.
+fn ensure_private_mount_root(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(root)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "mount root is not a real directory",
+                ));
+            }
+            // SAFETY: geteuid cannot fail.
+            let my_uid = unsafe { libc::geteuid() };
+            if meta.uid() != my_uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "mount root not owned by current user",
+                ));
+            }
+            if meta.permissions().mode() & 0o777 != 0o700 {
+                std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 
 /// Pick + create an empty mountpoint for `label`, preferring `/Volumes/<label>`
 /// (so it shows as a real volume in Finder's sidebar). Appends a numeric suffix
-/// on collision, and falls back to a temp dir if `/Volumes` isn't writable.
+/// on collision, and falls back to a private `0700` per-pid temp dir if
+/// `/Volumes` isn't writable. Rejects any label that is not strictly a single
+/// normal path component.
 fn prepare_mountpoint(label: &str) -> std::io::Result<PathBuf> {
-    let base = Path::new("/Volumes");
-    let mut candidate = base.join(label);
-    let mut n = 1;
-    while candidate.exists() && n < 50 {
-        candidate = base.join(format!("{label}-{n}"));
-        n += 1;
-    }
-    match std::fs::create_dir(&candidate) {
-        Ok(()) => Ok(candidate),
-        Err(_) => {
-            let tmp = std::env::temp_dir()
-                .join(format!("macrdp-rdpdr-{}", std::process::id()))
-                .join(label);
-            std::fs::create_dir_all(&tmp)?;
-            Ok(tmp)
+    let mut comps = Path::new(label).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid mount label",
+            ));
         }
     }
+    let base = Path::new("/Volumes");
+    for n in 0..50usize {
+        let candidate = if n == 0 {
+            base.join(label)
+        } else {
+            base.join(format!("{label}-{n}"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("macrdp-rdpdr-{}", std::process::id()));
+    ensure_private_mount_root(&root)?;
+    for n in 0..50usize {
+        let leaf = if n == 0 {
+            root.join(label)
+        } else {
+            root.join(format!("{label}-{n}"))
+        };
+        match std::fs::create_dir(&leaf) {
+            Ok(()) => return Ok(leaf),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted mountpoint suffixes",
+    ))
 }
 
-/// Make a drive label safe for a single path component (no `/`, `:` etc.).
+/// Make a drive label safe for a single normal path component (no `/`, `\`,
+/// `:`, NUL/control chars, or dot-only names like `.` / `..`).
 fn sanitize_label(label: &str) -> String {
-    let trimmed = label.trim().trim_end_matches(':');
+    let trimmed = label.trim().trim_end_matches(':').trim();
     let cleaned: String = trimmed
         .chars()
         .map(|c| {
-            if c == '/' || c == '\\' || c == ':' || c.is_control() {
+            if c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control() {
                 '_'
             } else {
                 c
             }
         })
+        .take(64)
         .collect();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         "drive".to_owned()
     } else {
         cleaned
@@ -1185,5 +1368,50 @@ mod tests {
         assert!(unmount_at(&mp));
         assert!(!mp.exists());
         assert!(!parent.exists(), "the emptied per-pid parent is pruned");
+    }
+
+    #[test]
+    fn sanitize_label_rejects_dot_traversal_and_separators() {
+        assert_eq!(sanitize_label("."), "drive");
+        assert_eq!(sanitize_label(".."), "drive");
+        assert_eq!(sanitize_label("..."), "drive");
+        assert_eq!(sanitize_label(" .. : "), "drive");
+        assert_eq!(sanitize_label(""), "drive");
+        assert_eq!(sanitize_label("C:"), "C");
+        assert_eq!(sanitize_label("a/b\\c:d"), "a_b_c_d");
+    }
+
+    #[test]
+    fn prepare_mountpoint_rejects_non_normal_labels() {
+        assert!(prepare_mountpoint("..").is_err());
+        assert!(prepare_mountpoint(".").is_err());
+        assert!(prepare_mountpoint("/tmp/evil").is_err());
+        assert!(prepare_mountpoint("a/b").is_err());
+    }
+
+    #[test]
+    fn validate_nfs_component_rejects_backslash_slash_nul_and_dots() {
+        assert!(validate_nfs_component(b"").is_err());
+        assert!(validate_nfs_component(b".").is_err());
+        assert!(validate_nfs_component(b"..").is_err());
+        assert!(validate_nfs_component(b"..\\secret").is_err());
+        assert!(validate_nfs_component(b"a/b").is_err());
+        assert!(validate_nfs_component(b"bad\0name").is_err());
+        assert_eq!(validate_nfs_component(b"hello.txt").unwrap(), "hello.txt");
+    }
+
+    #[test]
+    fn ensure_private_mount_root_rejects_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "macrdp-rdpdr-symtest-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let target = base.join("target");
+        let link = base.join("link");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_private_mount_root(&link).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

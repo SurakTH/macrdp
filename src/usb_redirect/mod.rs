@@ -124,18 +124,33 @@ impl UrbdrcServerFactory for MacUsb {
 /// Limitation (multi-device is a deferred milestone): two *different* drives of the
 /// identical model+revision share a key and only one presents. Distinguishing them
 /// needs the iSerialNumber string — added when true multi-device lands.
+/// Hard cap on simultaneously presented virtual USB controllers so a client
+/// cannot spawn unbounded UserHCI controllers.
+const MAX_USB_CONTROLLERS: usize = 4;
+
+/// Maximum time to wait for a redirected USB device's initial descriptor fetch.
+const USB_DESCRIPTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 static PRESENTED_DEVICES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Claim the presenting slot for hardware-identity `key`. Returns `true` if this
-/// call won it (present the device), `false` if another announce already holds it.
+/// call won it (present the device), `false` if another announce already holds it
+/// or the global controller cap has been reached.
 fn claim_device(key: &str) -> bool {
-    PRESENTED_DEVICES.lock().unwrap().insert(key.to_owned())
+    let mut set = PRESENTED_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    if set.contains(key) || set.len() >= MAX_USB_CONTROLLERS {
+        return false;
+    }
+    set.insert(key.to_owned())
 }
 
 /// Release the presenting slot for `key` (its controller went away).
 fn release_device(key: &str) {
-    PRESENTED_DEVICES.lock().unwrap().remove(key);
+    PRESENTED_DEVICES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
 }
 
 /// Presenting-side driver for one redirected USB device, called (with a
@@ -150,12 +165,21 @@ fn drive_device(handle: UsbHandle) {
     tokio::spawn(async move {
         // Fetch the descriptor BEFORE claiming: the dedup key is the device's stable
         // hardware identity, which only the descriptor carries (the client's instance
-        // id varies per announce — see PRESENTED_DEVICES). This read is cheap and was
-        // already on the path.
-        let desc = match handle.device_descriptor().await {
-            Ok(d) => d,
-            Err(e) => {
+        // id varies per announce — see PRESENTED_DEVICES). Bounded with a timeout so
+        // a stalling peer cannot leak tasks.
+        let desc = match tokio::time::timeout(USB_DESCRIPTOR_TIMEOUT, handle.device_descriptor())
+            .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
                 warn!(error = %e, "USB redirection: device-descriptor fetch failed");
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    timeout = ?USB_DESCRIPTOR_TIMEOUT,
+                    "USB redirection: device-descriptor fetch timed out"
+                );
                 return;
             }
         };

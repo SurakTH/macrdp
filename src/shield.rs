@@ -1,8 +1,10 @@
 //! Shield-window IPC client.
 //!
 //! Drives the `macrdpshield` helper process, which draws an opaque black window
-//! over each physical panel for the headless blanking modes. The helper LISTENS
-//! on `127.0.0.1:$MACRDP_SHIELD_PORT` (default 40244); we CONNECT and push.
+//! over each physical panel for the headless blanking modes. The helper listens
+//! on a private `0600` `AF_UNIX` socket inside a `0700` per-process directory
+//! (`MACRDP_SHIELD_SOCKET`), preventing any other local user or sandboxed app
+//! from dropping privacy shields or squatting a fixed loopback TCP port.
 //!
 //! **This is deliberately NOT modelled on [`crate::switcher_hud`].** The HUD is
 //! cosmetic, so it fires and forgets onto a bounded channel and drops commands
@@ -11,80 +13,58 @@
 //! believes it is blanked. So every call here is **synchronous, waits for the
 //! helper's reply, and returns the number of displays actually shielded**.
 //!
-//! Waiting for the reply is the whole point and was a real bug when it was
-//! missing: a successful `write_all` proves only that bytes reached a kernel
-//! socket buffer. It does *not* prove the helper read them (its accept loop can
-//! be wedged by an unrelated peer), that it is even listening (a stale helper or
-//! a squatter may hold the port), or that any display was covered (a display
-//! absent from `NSScreen.screens` is skipped). All three of those return a
-//! cheerful `Ok` from a write-only protocol while the desktop stays fully
-//! visible. The achieved count closes that gap.
-//!
-//! Failure mode on helper death is *fail-open*: the panel becomes visible.
-//! Fail-open is the right default — the alternative, a black screen with no live
-//! process to dismiss it, would strand the machine. But be precise about what it
-//! is **not** equivalent to: when a `--capture-primary` macrdp is SIGKILLed its
-//! gamma reverts *and the session ends with it*. Here macrdp keeps serving the
-//! remote user while the local panel goes clear, and **nothing supervises or
-//! restarts the helper**. That asymmetry is a real gap, not a wash.
-//!
 //! Wire framing mirrors [`crate::switcher_hud`] (opcode `u8` + big-endian):
 //!   SHOW(1): [exclude_count:u16] then exclude_count×[display_id:u32]
 //!            → reply [status:u8][shielded_count:u16]
 //!   HIDE(3): (no payload) → reply [status:u8][shielded_count:u16=0]
-//!
-//! SHOW carries an **exclude** list (the virtual display), not an include list,
-//! so the helper can re-derive "everything else" whenever the screen layout
-//! changes — which is what covers a monitor plugged in mid-session. An include
-//! list is a snapshot and silently misses those.
 
 use anyhow::{anyhow, Context, Result};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-const DEFAULT_PORT: u16 = 40244;
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
-/// Bounded so a wedged helper cannot hang the caller (which is a tokio worker).
+/// Bounded so a wedged helper cannot hang the caller.
 const READ_TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// Retry budget for reaching the helper.
-///
-/// **Kept deliberately small because these calls block a tokio worker.**
-/// `ShieldedPrimary::install` is invoked from `spawn_primary_overlay_watcher`,
-/// which is a `tokio::spawn`ed task (see main.rs) — so every millisecond spent
-/// here is a millisecond a runtime worker is not serving anything else. The
-/// worst case is `CONNECT_ATTEMPTS × (CONNECT_TIMEOUT + CONNECT_RETRY_DELAY)`,
-/// which at these values is ~1 s, in line with the `TX_SETTLE` sleeps the same
-/// path already performs.
-///
-/// A generous budget would be pointless anyway: the helper is spawned at
-/// **startup**, long before the first client connects, so by the time anything
-/// calls `show` its listener has been up for seconds-to-hours. The retries only
-/// cover a cold race, not a slow start.
-const CONNECT_ATTEMPTS: usize = 3;
+const CONNECT_ATTEMPTS: usize = 6;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-fn port() -> u16 {
-    std::env::var("MACRDP_SHIELD_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_PORT)
+static SOCKET_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn socket_path_slot() -> &'static Mutex<Option<PathBuf>> {
+    SOCKET_PATH.get_or_init(|| Mutex::new(None))
 }
 
-fn addr() -> SocketAddr {
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port()))
+/// Set the private `AF_UNIX` socket path for the active `macrdpshield` helper.
+/// Called by `spawn_shield_helper` right before spawning the child process.
+pub fn set_socket_path(path: PathBuf) {
+    *socket_path_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 
-fn connect() -> Result<TcpStream> {
-    let a = addr();
+fn current_socket_path() -> Option<PathBuf> {
+    if let Some(p) = socket_path_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Some(p);
+    }
+    std::env::var_os("MACRDP_SHIELD_SOCKET")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn connect() -> Result<UnixStream> {
+    let path = current_socket_path()
+        .ok_or_else(|| anyhow!("macrdpshield socket path is not configured"))?;
     let mut last: Option<std::io::Error> = None;
     for attempt in 0..CONNECT_ATTEMPTS {
-        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+        match UnixStream::connect(&path) {
             Ok(s) => {
                 s.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
-                s.set_nodelay(true).ok();
                 return Ok(s);
             }
             Err(e) => {
@@ -96,7 +76,8 @@ fn connect() -> Result<TcpStream> {
         }
     }
     Err(anyhow!(
-        "could not reach the macrdpshield helper on {a} after {CONNECT_ATTEMPTS} attempts: {}",
+        "could not reach the macrdpshield helper on {} after {CONNECT_ATTEMPTS} attempts: {}",
+        path.display(),
         last.map(|e| e.to_string())
             .unwrap_or_else(|| "unknown".into())
     ))
