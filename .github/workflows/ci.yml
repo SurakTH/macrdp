@@ -111,7 +111,7 @@ jobs:
 
   test-macos:
     name: test (macos)
-    runs-on: macos-latest   # Apple Silicon (macOS 26)
+    runs-on: macos-15       # Apple Silicon (macOS 15; avoids macos-26 queue saturation)
     timeout-minutes: 45
     steps:
       - name: Harden runner
@@ -168,7 +168,7 @@ jobs:
   # (it runs the macOS server binary) and needs FreeRDP, so it's its own job.
   audit-integration:
     name: audit log (macos integration)
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 35
     steps:
       - name: Harden runner

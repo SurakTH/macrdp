@@ -77,7 +77,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest   # Apple Silicon (macOS 26)
+          - runner: macos-15       # Apple Silicon (macOS 15; avoids macos-26 queue saturation)
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
