@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import ControllerCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -42,8 +41,6 @@ struct StatusView: View {
     private var externalServer: Bool { !stats.running && (live?.processId ?? 0) > 0 }
     @State private var connectTarget = "—"
     @State private var copiedAddress = false
-    // Only ticks while this pane is on screen (subscription cancels on disappear).
-    private let tick = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Form {
@@ -231,41 +228,54 @@ struct StatusView: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear(perform: refresh)
-        .onReceive(tick) { _ in refresh() }
+        .task {
+            while !Task.isCancelled {
+                await refreshAsync()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
     }
 
     private func refresh() {
-        // Gather off the main thread — serverStats/currentConnection/liveStats each
-        // shell out (launchctl/ps/lsof/nc); doing that on the main thread every 2 s
-        // would jank the UI. Publish the results back on main.
+        Task { await refreshAsync() }
+    }
+
+    @MainActor
+    private func refreshAsync() async {
+        // Gather off the main thread with a single agentState/config/logTail
+        // snapshot per tick so the Status view doesn't spawn redundant subprocesses.
         guard !refreshing else { return }
         refreshing = true
         let controller = model.controller
-        DispatchQueue.global(qos: .utility).async {
-            let s = controller.serverStats()
-            let c = controller.currentConnection()
-            let l = (c.connected || !s.running) ? controller.liveStats() : nil
-            let target = controller.connectionTarget()
-            let credential = s.running ? CredentialStatus.latest(for: s.pid, in: controller.logTail()) : nil
-            let permissions = s.running ? controller.permissionStatus() : (screen: nil, accessibility: nil)
-            let hasPassword = controller.hasKeychainPassword()
-            let ver = controller.versionComparison()
-            DispatchQueue.main.async {
-                refreshing = false
-                versionInfo = ver
-                credentialStatus = credential
-                screenPermission = permissions.screen
-                inputPermission = permissions.accessibility
-                stats = s
-                conn = c
-                live = l
-                if connectTarget != target { copiedAddress = false }
-                connectTarget = target
-                model.updateKeychainPasswordPresent(hasPassword)
-                model.updateServerRunning(s.running)
+        let snapshot = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let st = controller.agentState()
+                let config = controller.readConfig()
+                let logs = controller.logTail()
+                let s = st.pid.map { controller.serverStats(forPID: $0) } ?? .stopped
+                let c = st.pid.map { controller.currentConnection(pid: $0, config: config, logLines: logs) } ?? .none
+                let l = (c.connected || !s.running) ? controller.liveStats() : nil
+                let target = controller.connectionTarget(config: config)
+                let credential = st.pid.flatMap { CredentialStatus.latest(for: $0, in: logs) }
+                let permissions = st.pid != nil ? controller.permissionStatus(logLines: logs) : (screen: nil, accessibility: nil)
+                let hasPassword = controller.hasKeychainPassword()
+                let ver = controller.versionComparison()
+                continuation.resume(returning: (s, c, l, target, credential, permissions, hasPassword, ver))
             }
         }
+        refreshing = false
+        let (s, c, l, target, credential, permissions, hasPassword, ver) = snapshot
+        versionInfo = ver
+        credentialStatus = credential
+        screenPermission = permissions.screen
+        inputPermission = permissions.accessibility
+        stats = s
+        conn = c
+        live = l
+        if connectTarget != target { copiedAddress = false }
+        connectTarget = target
+        model.updateKeychainPasswordPresent(hasPassword)
+        model.updateServerRunning(s.running)
     }
 
     private func checkForUpdates() {

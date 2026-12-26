@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 import Charts
 
@@ -9,9 +8,6 @@ struct PerformanceTab: View {
     @State private var process = ServerStats.stopped
     @State private var updated: Date?
     @State private var pending = false
-    @State private var visible = false
-    @State private var epoch = UUID()
-    private let tick = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var availability: PerformanceAvailability {
         .resolve(checked: updated != nil, running: process.running,
@@ -28,7 +24,7 @@ struct PerformanceTab: View {
                             .font(.caption).foregroundColor(.secondary)
                     }
                     Spacer()
-                    Button("Refresh", action: refresh).disabled(pending)
+                    Button("Refresh") { Task { await refreshAsync() } }.disabled(pending)
                 }
                 if let live {
                     let preference = VideoCodecPreference(config: model.saved)
@@ -176,29 +172,33 @@ struct PerformanceTab: View {
                 }
             }.padding(22)
         }
-        .onAppear { visible = true; refresh() }
-        .onDisappear { visible = false; epoch = UUID(); pending = false }
-        .onReceive(tick) { _ in refresh() }
-    }
-
-    private func refresh() {
-        guard visible, !pending else { return }
-        pending = true
-        let requestEpoch = epoch
-        let controller = model.controller
-        DispatchQueue.global(qos: .utility).async {
-            let next = controller.liveStats()
-            let stats = controller.serverStats(processID: next.flatMap { $0.processId > 0 ? $0.processId : nil })
-            DispatchQueue.main.async {
-                guard visible, epoch == requestEpoch else { return }
-                pending = false
-                let now = Date()
-                updated = now
-                live = next
-                process = stats
-                history.record(next, at: now)
+        .task {
+            while !Task.isCancelled {
+                await refreshAsync()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
+    }
+
+    @MainActor
+    private func refreshAsync() async {
+        guard !pending else { return }
+        pending = true
+        let controller = model.controller
+        let snapshot = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let next = controller.liveStats()
+                let stats = controller.serverStats(processID: next.flatMap { $0.processId > 0 ? $0.processId : nil })
+                continuation.resume(returning: (next, stats))
+            }
+        }
+        pending = false
+        guard !Task.isCancelled else { return }
+        let now = Date()
+        updated = now
+        live = snapshot.0
+        process = snapshot.1
+        history.record(snapshot.0, at: now)
     }
 
     private func value(_ number: Double?, unit: String) -> String {

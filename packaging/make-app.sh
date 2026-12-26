@@ -63,11 +63,20 @@ echo "==> staging bundle at $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 
-sed -e "s#__VERSION__#$VERSION#g" \
-    -e "s#__DISPLAY_VERSION__#$DISPLAY_VERSION#g" \
-    -e "s#__GIT_COMMIT__#$GIT_COMMIT#g" \
-    -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" \
-    "$PKG_DIR/Info.plist" > "$STAGE/Contents/Info.plist"
+python3 - "$PKG_DIR/Info.plist" "$STAGE/Contents/Info.plist" \
+    "$VERSION" "$DISPLAY_VERSION" "$GIT_COMMIT" "$BUNDLE_ID" <<'PYPLIST'
+import plistlib, sys
+src, dst, version, display_version, git_commit, bundle_id = sys.argv[1:7]
+with open(src, 'rb') as f:
+    pl = plistlib.load(f)
+pl['CFBundleVersion'] = version
+pl['CFBundleShortVersionString'] = version
+pl['MacRDPDisplayVersion'] = display_version
+pl['MacRDPGitCommit'] = git_commit
+pl['CFBundleIdentifier'] = bundle_id
+with open(dst, 'wb') as f:
+    plistlib.dump(pl, f)
+PYPLIST
 cp "$BIN" "$STAGE/Contents/MacOS/macrdp"
 chmod +x "$STAGE/Contents/MacOS/macrdp"
 # No wrapper script: the LaunchAgent runs this signed binary directly with
@@ -101,7 +110,8 @@ if [ "$IDENTITY" = "-" ] || [ "$IDENTITY" = "macrdp-dev" ]; then TS="--timestamp
 # The entitlement set MUST be a subset of the profile's, or codesign fails.
 PROVISION_PROFILE="${PROVISION_PROFILE:-}"
 ENTITLEMENTS="${ENTITLEMENTS:-}"
-ENT_ARG=""
+ENT_ARGS=()
+ENT_LABEL=""
 if [ -n "$PROVISION_PROFILE" ]; then
     [ -f "$PROVISION_PROFILE" ] || { echo "PROVISION_PROFILE not found: $PROVISION_PROFILE" >&2; exit 1; }
     [ "$IDENTITY" != "-" ] || { echo "PROVISION_PROFILE needs a real CODESIGN_IDENTITY (not ad-hoc)" >&2; exit 1; }
@@ -109,7 +119,8 @@ if [ -n "$PROVISION_PROFILE" ]; then
 fi
 if [ -n "$ENTITLEMENTS" ]; then
     [ -f "$ENTITLEMENTS" ] || { echo "ENTITLEMENTS not found: $ENTITLEMENTS" >&2; exit 1; }
-    ENT_ARG="--entitlements $ENTITLEMENTS"
+    ENT_ARGS=(--entitlements "$ENTITLEMENTS")
+    ENT_LABEL=", entitlements"
 fi
 
 # 2c. Embed the PC/SC IFD handler bundle (smart-card redirection,
@@ -125,8 +136,18 @@ IFD_DYLIB="$REPO_ROOT/ifd-handler/target/release/libifd_macrdp.dylib"
 if [ -f "$IFD_DYLIB" ]; then
     IFD_BUNDLE="$STAGE/Contents/Resources/ifd-macrdp.bundle"
     mkdir -p "$IFD_BUNDLE/Contents/MacOS"
-    sed -e "s/__VERSION__/$VERSION/g" -e "s#__BUNDLE_ID__#$BUNDLE_ID.ifd#g" \
-        "$PKG_DIR/ifd-Info.plist" > "$IFD_BUNDLE/Contents/Info.plist"
+    python3 - "$PKG_DIR/ifd-Info.plist" "$IFD_BUNDLE/Contents/Info.plist" \
+        "$VERSION" "$BUNDLE_ID.ifd" <<'PYPLIST'
+import plistlib, sys
+src, dst, version, bundle_id = sys.argv[1:5]
+with open(src, 'rb') as f:
+    pl = plistlib.load(f)
+pl['CFBundleVersion'] = version
+pl['CFBundleShortVersionString'] = version
+pl['CFBundleIdentifier'] = bundle_id
+with open(dst, 'wb') as f:
+    plistlib.dump(pl, f)
+PYPLIST
     cp "$IFD_DYLIB" "$IFD_BUNDLE/Contents/MacOS/libifd_macrdp.dylib"
     # Sign the loadable dylib then the nested bundle with the app's identity +
     # flags, so it passes notarization and slotd loads it (slotd loads
@@ -200,12 +221,12 @@ if [ -n "$PROVISION_PROFILE" ]; then
     cp "$PROVISION_PROFILE" "$STAGE/Contents/embedded.provisionprofile"
     echo "==> embedded provisioning profile"
 fi
-echo "==> codesign (hardened runtime, ts: $TS${ENT_ARG:+, entitlements})"
+echo "==> codesign (hardened runtime, ts: $TS$ENT_LABEL)"
 # Entitlements go on the main executable (which actually runs) and the bundle.
 # The other signed items (IFD dylib/bundle, macrdphud, macrdpshield) deliberately
 # get NO entitlements — only macrdp needs the USB host-controller capability.
-codesign --force --options runtime $TS $ENT_ARG -s "$IDENTITY" "$STAGE/Contents/MacOS/macrdp"
-codesign --force --options runtime $TS $ENT_ARG -s "$IDENTITY" "$STAGE"
+codesign --force --options runtime "$TS" ${ENT_ARGS[@]+"${ENT_ARGS[@]}"} -s "$IDENTITY" "$STAGE/Contents/MacOS/macrdp"
+codesign --force --options runtime "$TS" ${ENT_ARGS[@]+"${ENT_ARGS[@]}"} -s "$IDENTITY" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 
 # 3b. Optional notarization (NOTARIZE=1, real Developer ID + NOTARY_PROFILE).

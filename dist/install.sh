@@ -5,7 +5,7 @@
 #   1. Builds the release binary if needed.
 #   2. Ad-hoc signs it so TCC grants persist across rebuilds.
 #   3. Copies it to ~/.local/bin (override with $MACRDP_BIN_DIR).
-#   4. Stores the Mac password in the macOS Keychain under service "macrdp".
+#   4. Stores the Mac password in the macOS Keychain under service "s-macrdp".
 #   5. Writes ~/Library/LaunchAgents/com.user.macrdp.plist with the
 #      resolved binary path.
 #   6. Loads the agent with launchctl.
@@ -19,7 +19,7 @@ BIN_DIR="${MACRDP_BIN_DIR:-$HOME/.local/bin}"
 BIN_PATH="$BIN_DIR/macrdp"
 PLIST_PATH="$HOME/Library/LaunchAgents/com.user.macrdp.plist"
 LABEL="com.user.macrdp"
-KEYCHAIN_SERVICE="macrdp"
+KEYCHAIN_SERVICE="s-macrdp"
 
 echo "==> Building release binary"
 (cd "$REPO_ROOT" && cargo build --release)

@@ -520,12 +520,12 @@ final class SettingsModel: ObservableObject {
     /// background sampler without shelling out during SwiftUI body evaluation.
     func updateServerRunning(_ running: Bool) {
         guard !serverBusy else { return }
-        serverRunning = running
-        serverStatusKnown = true
+        if serverRunning != running { serverRunning = running }
+        if !serverStatusKnown { serverStatusKnown = true }
     }
 
     func updateKeychainPasswordPresent(_ present: Bool) {
-        hasKeychainPassword = present
+        if hasKeychainPassword != present { hasKeychainPassword = present }
     }
 
     // MARK: - Typed value access + SwiftUI bindings
@@ -707,7 +707,16 @@ final class SettingsModel: ObservableObject {
         setString("BIND", "\(host):\(port)")
     }
 
-    var allowNetwork: Bool { bindDisplay.hasPrefix("0.0.0.0") }
+    var allowNetwork: Bool {
+        let host: String
+        if let colon = bindDisplay.lastIndex(of: ":") {
+            host = String(bindDisplay[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            host = bindDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let normalized = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        return !normalized.isEmpty && normalized != "127.0.0.1" && normalized != "::1" && normalized != "localhost"
+    }
 
     func setAllowNetwork(_ on: Bool) {
         let port = portNumber
@@ -753,8 +762,10 @@ final class SettingsModel: ObservableObject {
         if replace && selectedPersonalPreset == nil { return }
         var values = Dictionary(uniqueKeysWithValues: PersonalPreset.allowedKeys.map { ($0, draft[$0] ?? PerformanceProfile.settingFallback($0)) })
         // Materialize legacy flags so a preset does not depend on EXTRA_FLAGS.
+        // Preserve empty BITRATE (e.g. bitmap presets) via bitrateInput rather
+        // than injecting the H.264 default ("6").
         values["FPS"] = frameRate
-        values["BITRATE"] = bitrateMbps
+        values["BITRATE"] = bitrateInput
         values["H264_FRAMES_IN_FLIGHT"] = encoderQueueDepth
         values["FLUSH_INTERVAL_MS"] = fastFlushInterval
         values["H264_MAX_UNACKED_FRAMES"] = tcpPacingLimit
@@ -926,6 +937,7 @@ final class SettingsModel: ObservableObject {
     func setCustomCaptureSize(_ value: String) {
         customCaptureSelected = true
         draft["CAPTURE_SIZE"] = value.trimmingCharacters(in: .whitespaces).lowercased()
+        cleanExtraFlags(["--width", "--height", "--hidpi", "--no-client-resolution"])
     }
 
     private static func validCaptureSize(_ value: String) -> Bool {

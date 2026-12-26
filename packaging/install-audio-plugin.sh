@@ -26,19 +26,18 @@ APP_DIR="${APP_DIR:-/Applications}"
 
 HAL_DIR="/Library/Audio/Plug-Ins/HAL"
 DEST="$HAL_DIR/macrdp-mic.driver"
-
-# GUI admin prompt so no manual sudo is needed. $1 must be pre-escaped by callers.
-run_admin() {
-    /usr/bin/osascript -e "do shell script \"$1\" with administrator privileges" >/dev/null
-}
-
-# Restart coreaudiod so it drops the old plug-in and rescans the HAL dir. launchd
-# respawns it immediately; a brief (~1 s) glitch on other audio is expected.
-RESTART_COREAUDIO="launchctl kill SIGTERM system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod 2>/dev/null || true"
+STAGE_DIR=""
+trap 'rm -rf "${STAGE_DIR:-}"' EXIT
 
 if [ "${1:-}" = "--uninstall" ]; then
     echo "==> removing $DEST + restarting coreaudiod"
-    run_admin "rm -rf '$DEST'; $RESTART_COREAUDIO"
+    /usr/bin/osascript - "$DEST" <<'OSA' >/dev/null
+on run argv
+    set destPath to item 1 of argv
+    set cmd to "rm -rf " & quoted form of destPath & "; launchctl kill SIGTERM system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod 2>/dev/null || true"
+    do shell script cmd with administrator privileges
+end run
+OSA
     echo "    done — 'macrdp Microphone' will disappear from input pickers."
     exit 0
 fi
@@ -63,15 +62,23 @@ if [ -z "$SRC" ]; then
 fi
 echo "==> installing $SRC"
 
-# Stage a clean copy (strip quarantine + any xattrs the copy might carry), then
-# install it root-owned in one privileged step.
-STAGE_DIR="$(mktemp -d)"
+# Stage a clean copy in /tmp (readable by root without TCC gates; strip
+# quarantine + any xattrs the copy might carry), then install root-owned in one
+# privileged step with AppleScript argv quoting (no string interpolation).
+STAGE_DIR="$(mktemp -d /tmp/macrdp-audio-stage.XXXXXX)"
 STAGED="$STAGE_DIR/macrdp-mic.driver"
 cp -R "$SRC" "$STAGED"
 xattr -cr "$STAGED" 2>/dev/null || true
 
-run_admin "mkdir -p '$HAL_DIR' && rm -rf '$DEST' && cp -R '$STAGED' '$DEST' && chown -R root:wheel '$DEST' && $RESTART_COREAUDIO"
-rm -rf "$STAGE_DIR"
+/usr/bin/osascript - "$HAL_DIR" "$STAGED" "$DEST" <<'OSA' >/dev/null
+on run argv
+    set halDir to item 1 of argv
+    set stagedPath to item 2 of argv
+    set destPath to item 3 of argv
+    set cmd to "mkdir -p " & quoted form of halDir & " && rm -rf " & quoted form of destPath & " && cp -R " & quoted form of stagedPath & " " & quoted form of destPath & " && chown -R root:wheel " & quoted form of destPath & " && (launchctl kill SIGTERM system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod 2>/dev/null || true)"
+    do shell script cmd with administrator privileges
+end run
+OSA
 
 echo ""
 echo "==> installed $DEST"

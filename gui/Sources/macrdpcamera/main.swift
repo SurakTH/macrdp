@@ -98,12 +98,13 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var _streamSink: MacrdpCameraStreamSink!
     private var _streamingCounter: UInt32 = 0
     private var _sinkCounter: UInt32 = 0
-    // True once a producer (macrdp.app) is feeding real webcam frames into the
-    // sink — the test-pattern timer stands down so the live picture shows through.
-    // Read on the timer queue, written on the CMIO client queue; a benign race just
-    // costs one extra test frame.
+    private var _sinkGeneration: UInt64 = 0
+    // Protected by _stateLock: true while a producer is feeding real webcam frames
+    // into the sink, during which the test-pattern timer is suspended.
     private var _sinkActive = false
     private var _timer: DispatchSourceTimer?
+    private var _timerSuspended = false
+    private let _stateLock = NSLock()
     private let _timerQueue = DispatchQueue(
         label: "io.github.surakth.macrdp.camera.timer", qos: .userInteractive)
     private var _videoDescription: CMFormatDescription!
@@ -181,29 +182,76 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     func setDeviceProperties(_ deviceProperties: CMIOExtensionDeviceProperties) throws {}
 
     // A source-stream consumer started. Ref-count so overlapping consumers share
-    // one timer; start the test-pattern generator on the first.
+    // one timer; start the test-pattern generator on the first (suspended if a
+    // live sink producer is already active).
     func startStreaming() {
         guard _bufferPool != nil else { return }
+        var createdTimer = false
+        _stateLock.lock()
         _streamingCounter += 1
-        if _timer != nil { return }
-        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: _timerQueue)
-        timer.schedule(
-            deadline: .now(), repeating: 1.0 / Double(kFrameRate), leeway: .seconds(0))
-        timer.setEventHandler { [weak self] in self?.emitTestFrame() }
-        _timer = timer
-        timer.resume()
-        os_log(.info, log: logger, "streaming started (test pattern)")
+        if _timer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: _timerQueue)
+            timer.schedule(
+                deadline: .now(), repeating: 1.0 / Double(kFrameRate), leeway: .milliseconds(2))
+            timer.setEventHandler { [weak self] in self?.emitTestFrame() }
+            _timer = timer
+            if _sinkActive {
+                _timerSuspended = true
+            } else {
+                _timerSuspended = false
+                timer.resume()
+            }
+            createdTimer = true
+        }
+        _stateLock.unlock()
+        if createdTimer {
+            os_log(.info, log: logger, "streaming started (test pattern)")
+        }
     }
 
     func stopStreaming() {
+        var timerToCancel: DispatchSourceTimer?
+        var wasSuspended = false
+        var stopped = false
+        _stateLock.lock()
         if _streamingCounter > 1 {
             _streamingCounter -= 1
         } else {
             _streamingCounter = 0
-            _timer?.cancel()
+            timerToCancel = _timer
+            wasSuspended = _timerSuspended
             _timer = nil
+            _timerSuspended = false
+            stopped = true
+        }
+        _stateLock.unlock()
+        if let timerToCancel {
+            // A suspended DispatchSourceTimer must be resumed before cancelling.
+            if wasSuspended { timerToCancel.resume() }
+            timerToCancel.cancel()
+        }
+        if stopped {
             os_log(.info, log: logger, "streaming stopped")
         }
+    }
+
+    private func setSinkActive(_ active: Bool) {
+        _stateLock.lock()
+        if _sinkActive != active {
+            _sinkActive = active
+            if active {
+                if let timer = _timer, !_timerSuspended {
+                    timer.suspend()
+                    _timerSuspended = true
+                }
+            } else {
+                if let timer = _timer, _timerSuspended, _streamingCounter > 0 {
+                    _timerSuspended = false
+                    timer.resume()
+                }
+            }
+        }
+        _stateLock.unlock()
     }
 
     // MARK: sink (producer → source) — Phase 3b
@@ -211,36 +259,65 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     // A producer (macrdp.app) started feeding the sink. Ref-count concurrent
     // producers and kick off the consume loop on the first.
     func startStreamingFromSink(_ client: CMIOExtensionClient) {
+        var startGeneration: UInt64?
+        _stateLock.lock()
         _sinkCounter += 1
         if _sinkCounter == 1 {
-            consumeBuffer(client)
+            _sinkGeneration &+= 1
+            startGeneration = _sinkGeneration
+        }
+        _stateLock.unlock()
+        if let generation = startGeneration {
+            consumeBuffer(client, generation: generation, consecutiveErrors: 0)
             os_log(.info, log: logger, "sink producer connected — forwarding real frames")
         }
     }
 
     func stopStreamingFromSink() {
+        var disconnected = false
+        _stateLock.lock()
         if _sinkCounter > 1 {
             _sinkCounter -= 1
         } else {
             _sinkCounter = 0
-            _sinkActive = false
+            _sinkGeneration &+= 1
+            disconnected = true
+        }
+        _stateLock.unlock()
+        if disconnected {
+            setSinkActive(false)
             os_log(.info, log: logger, "sink producer disconnected — back to test pattern")
         }
     }
 
     // Pull one buffer the producer enqueued to the sink and re-send it on the
-    // source stream apps consume; re-arm for the next. Self-recursive completion
-    // loop (the SinkCam pattern).
-    private func consumeBuffer(_ client: CMIOExtensionClient) {
-        guard _sinkCounter >= 1 else { return }
+    // source stream apps consume; re-arm asynchronously for the next. Bounded
+    // backoff on errors avoids tight CPU spins or unbounded recursion when a
+    // producer disconnects abruptly.
+    private func consumeBuffer(
+        _ client: CMIOExtensionClient,
+        generation: UInt64,
+        consecutiveErrors: Int
+    ) {
+        _stateLock.lock()
+        let active = _sinkCounter >= 1 && _sinkGeneration == generation
+        _stateLock.unlock()
+        guard active else { return }
+
         _streamSink.stream.consumeSampleBuffer(from: client) {
             [weak self] sbuf, seq, _, _, err in
             guard let self = self else { return }
+            self._stateLock.lock()
+            let stillActive = self._sinkCounter >= 1 && self._sinkGeneration == generation
+            let hasConsumers = self._streamingCounter > 0
+            self._stateLock.unlock()
+            guard stillActive else { return }
+
             if let sbuf = sbuf {
-                self._sinkActive = true
+                self.setSinkActive(true)
                 let now = CMClockGetTime(CMClockGetHostTimeClock())
                 let hostNs = UInt64(now.seconds * Double(NSEC_PER_SEC))
-                if self._streamingCounter > 0 {
+                if hasConsumers {
                     self._streamSource.stream.send(
                         sbuf, discontinuity: [], hostTimeInNanoseconds: hostNs)
                 }
@@ -248,18 +325,33 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
                 self._streamSink.stream.notifyScheduledOutputChanged(
                     CMIOExtensionScheduledOutput(
                         sequenceNumber: seq, hostTimeInNanoseconds: hostNs))
-            } else if let err = err {
+                self.consumeBuffer(client, generation: generation, consecutiveErrors: 0)
+                return
+            }
+
+            if let err = err {
                 os_log(.debug, log: logger, "sink consume ended: %{public}@", err.localizedDescription)
             }
-            self.consumeBuffer(client)
+            let nextErrors = consecutiveErrors + 1
+            if nextErrors >= 5 {
+                self.setSinkActive(false)
+                os_log(.info, log: logger, "stopping sink consume loop after %d empty/error callbacks", nextErrors)
+                return
+            }
+            self._timerQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                self?.consumeBuffer(client, generation: generation, consecutiveErrors: nextErrors)
+            }
         }
     }
 
     // Draw one test-pattern frame (gray field, a white stripe sweeping down) and
     // send it on the source stream — only while NO producer is feeding the sink
-    // (once macrdp pushes real webcam frames, `_sinkActive` stands this down).
+    // (once macrdp pushes real webcam frames, `_sinkActive` suspends this timer).
     private func emitTestFrame() {
-        if _sinkActive { return }
+        _stateLock.lock()
+        let skip = _sinkActive || _streamingCounter == 0
+        _stateLock.unlock()
+        if skip { return }
         var pixelBuffer: CVPixelBuffer?
         let err = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
             kCFAllocatorDefault, _bufferPool,
@@ -294,12 +386,13 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
             decodeTimeStamp: .invalid)
         var fmt: CMFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &fmt)
         guard
+            CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &fmt) == noErr,
+            let formatDesc = fmt,
             CMSampleBufferCreateForImageBuffer(
                 allocator: kCFAllocatorDefault, imageBuffer: pb, dataReady: true,
-                makeDataReadyCallback: nil, refcon: nil, formatDescription: fmt!,
+                makeDataReadyCallback: nil, refcon: nil, formatDescription: formatDesc,
                 sampleTiming: &timing, sampleBufferOut: &sbuf) == noErr,
             let sampleBuffer = sbuf
         else { return }
@@ -378,6 +471,7 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
     private(set) var stream: CMIOExtensionStream!
     let device: CMIOExtensionDevice
     private let _streamFormat: CMIOExtensionStreamFormat
+    private let _clientLock = NSLock()
     private var _client: CMIOExtensionClient?
 
     init(
@@ -448,22 +542,30 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
         os_log(
             .default, log: logger, "sink authorizedToStartStream: signingID=%{public}@ pid=%d",
             client.signingID ?? "nil", client.pid)
+        _clientLock.lock()
         _client = client
+        _clientLock.unlock()
         return true
     }
 
 
     func startStream() throws {
+        _clientLock.lock()
+        let client = _client
+        _clientLock.unlock()
         os_log(
             .default, log: logger, "sink startStream called (client=%{public}@)",
-            _client == nil ? "nil" : "set")
+            client == nil ? "nil" : "set")
         guard let deviceSource = device.source as? MacrdpCameraDeviceSource,
-            let client = _client
+            let client = client
         else { return }
         deviceSource.startStreamingFromSink(client)
     }
 
     func stopStream() throws {
+        _clientLock.lock()
+        _client = nil
+        _clientLock.unlock()
         guard let deviceSource = device.source as? MacrdpCameraDeviceSource else { return }
         deviceSource.stopStreamingFromSink()
     }

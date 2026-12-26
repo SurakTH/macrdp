@@ -32,8 +32,12 @@ public struct CodecProfileStore {
 
     public func load() throws -> [String: [String: String]] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
-        let data = try Data(contentsOf: url)
-        guard data.count <= 262_144 else { throw failure("Codec profile cache is too large.") }
+        let data = try ConfigurationFile.readBoundedData(
+            from: url,
+            maxBytes: 262_144,
+            domain: "macrdp.codecProfiles",
+            tooLargeMessage: "Codec profile cache is too large."
+        )
         let document = try JSONDecoder().decode(Document.self, from: data)
         guard document.version == 1 else { throw failure("Unsupported codec profile cache version.") }
         var filtered: [String: [String: String]] = [:]
@@ -57,13 +61,7 @@ public struct CodecProfileStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(Document(profiles: sanitized))
         guard data.count <= 262_144 else { throw failure("Codec profile cache is too large.") }
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try data.write(to: url, options: [.atomic])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try ConfigurationFile.writePrivateAtomically(data, to: url)
     }
 
     private func failure(_ message: String) -> NSError {

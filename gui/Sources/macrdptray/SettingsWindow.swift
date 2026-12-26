@@ -353,9 +353,11 @@ private struct ConnectionTab: View {
                         .disabled(model.personalPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                   || model.validationError != nil)
                     Menu("Manage") {
+                        let nameEmpty = model.personalPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         Button("Replace with Current Draft") { model.savePersonalPreset(replace: true) }
-                            .disabled(model.validationError != nil)
+                            .disabled(model.validationError != nil || nameEmpty)
                         Button("Rename") { model.renamePersonalPreset() }
+                            .disabled(nameEmpty)
                         Button("Delete…") {
                             let alert = NSAlert()
                             alert.messageText = "Delete this preset?"
@@ -365,7 +367,7 @@ private struct ConnectionTab: View {
                             if alert.runModal() == .alertFirstButtonReturn { model.deletePersonalPreset() }
                         }
                     }
-                    .disabled(model.selectedPersonalPreset == nil || model.personalPresetName.isEmpty)
+                    .disabled(model.selectedPersonalPreset == nil)
                 }
                 if let error = model.presetError {
                     Label(error, systemImage: "exclamationmark.triangle").foregroundColor(.red).font(.caption)
@@ -483,19 +485,32 @@ private func logCapture(_ line: String, _ pattern: String) -> String? {
 extension AppController {
     /// Address to type into an RDP client. For an all-interface bind, resolve
     /// the active default-route interface so the UI shows a useful LAN address
-    /// instead of the non-connectable 0.0.0.0 wildcard.
-    func connectionTarget() -> String {
-        let config = readConfig()
-        let bind = config["BIND"] ?? "127.0.0.1:3390"
-        let port = bind.split(separator: ":").last.map(String.init) ?? "3390"
-        guard bind.hasPrefix("0.0.0.0:") else { return bind }
+    /// instead of the non-connectable 0.0.0.0 wildcard. Results are cached for
+    /// 30 seconds per (BIND, ALLOW_IP) pair to avoid spawning route/ipconfig on
+    /// every status refresh.
+    func connectionTarget(config: [String: String]? = nil) -> String {
+        let cfg = config ?? readConfig()
+        let bind = cfg["BIND"] ?? "127.0.0.1:3390"
+        let allowIP = cfg["ALLOW_IP"] ?? ""
+        let cacheKey = "\(bind)|\(allowIP)"
+        if let cached = readCachedConnectionTarget(forKey: cacheKey) {
+            return cached
+        }
+        let port = RDPListener.port(fromBind: bind).map(String.init) ?? "3390"
+        let isWildcard = bind.hasPrefix("0.0.0.0:") || bind.hasPrefix("[::]:")
+        guard isWildcard else {
+            storeCachedConnectionTarget(bind, forKey: cacheKey)
+            return bind
+        }
         // Prefer the interface actually routed to an allowed Windows client;
         // the internet default route may be on another LAN or a VPN.
-        let clients = (config["ALLOW_IP"] ?? "").split(separator: ",")
+        let clients = allowIP.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { IPv4Address($0) != nil }
         let preferred = clients.lazy.compactMap { self.localLANAddress(to: $0) }.first
-        return "\(preferred ?? localLANAddress() ?? "<Mac LAN IP>"):\(port)"
+        let resolved = "\(preferred ?? localLANAddress() ?? "<Mac LAN IP>"):\(port)"
+        storeCachedConnectionTarget(resolved, forKey: cacheKey)
+        return resolved
     }
 
     private func localLANAddress(to client: String = "default") -> String? {
@@ -518,6 +533,12 @@ extension AppController {
     /// Live RSS / CPU / uptime of the server process (via `ps`).
     func serverStats(processID: Int? = nil) -> ServerStats {
         guard let pid = processID ?? agentState().pid, pid > 0 else { return .stopped }
+        return serverStats(forPID: pid)
+    }
+
+    /// Live RSS / CPU / uptime for a known PID without re-querying launchctl.
+    func serverStats(forPID pid: Int) -> ServerStats {
+        guard pid > 0 else { return .stopped }
         let out = run("/bin/ps", ["-o", "rss=,%cpu=,etime=,%mem=", "-p", String(pid)])
         let f = out.stdout.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).map(String.init)
         guard f.count >= 4 else {
@@ -530,10 +551,14 @@ extension AppController {
 
     /// The connected RDP client, if any (established TCP on the RDP port via
     /// `lsof`, with client name/build best-effort from the server log).
-    func currentConnection() -> ConnectionInfo {
-        guard let pid = agentState().pid else { return .none }
-        let rawPort = (readConfig()["BIND"] ?? "127.0.0.1:3390").split(separator: ":").last
-        guard let rawPort, let port = UInt16(rawPort), port != 0 else { return .none }
+    func currentConnection(
+        pid providedPID: Int? = nil,
+        config: [String: String]? = nil,
+        logLines: [String]? = nil
+    ) -> ConnectionInfo {
+        guard let pid = providedPID ?? agentState().pid else { return .none }
+        let bind = (config ?? readConfig())["BIND"] ?? "127.0.0.1:3390"
+        guard let port = RDPListener.port(fromBind: bind) else { return .none }
         // lsof ORs selection filters by default. Combine PID and TCP state.
         let out = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:ESTABLISHED", "-Fn"], timeout: 1)
         guard out.code == 0, let clientIP = establishedRDPHost(in: out.stdout, localPort: port) else {
@@ -541,26 +566,64 @@ extension AppController {
         }
         var name: String?
         var build: String?
-        for line in logTail() where line.contains("client fingerprint client_name=") {
+        for line in logLines ?? logTail() where line.contains("client fingerprint client_name=") {
             name = logCapture(line, #"client_name=(\S+)"#)   // later lines win
             build = logCapture(line, #"client_build=(\d+)"#)
         }
         return ConnectionInfo(connected: true, ip: clientIP, name: name, build: build)
     }
 
-    /// Live H.264 telemetry from the server's opt-in loopback stats endpoint
-    /// (nil if it isn't enabled / not reachable). `nc` reads the single JSON line
-    /// the endpoint writes on connect, then exits when the server closes; `</dev/null`
-    /// so it never waits on stdin and `-w 1` caps it if the port isn't listening.
+    /// Live H.264/HEVC telemetry read directly in-process over the server's
+    /// owner-only (`0600`) `AF_UNIX` socket (`~/Library/Application Support/s-macrdp/stats.sock`),
+    /// eliminating `/bin/bash` + `nc` subprocess spawns and loopback TCP exposure.
     func liveStats() -> LiveStats? {
-        // The port is interpolated into a shell command below, and config.env is
-        // user-editable — so validate it's a real port number (digits, 1…65535).
-        // A non-numeric value can never reach the shell; it falls back to 40245.
-        let raw = readConfig()["STATS_PORT"]?.trimmingCharacters(in: .whitespaces) ?? ""
-        let port = UInt16(raw).flatMap { $0 == 0 ? nil : String($0) } ?? "40245"
-        let out = run("/bin/bash", ["-c", "/usr/bin/nc -w 1 127.0.0.1 \(port) </dev/null 2>/dev/null"])
-        guard out.code == 0, let data = out.stdout.data(using: .utf8) else { return nil }
+        let sockPath = ProcessInfo.processInfo.environment["MACRDP_STATS_SOCKET"]
+            .flatMap { $0.isEmpty ? nil : $0 }
+            ?? configURL.deletingLastPathComponent().appendingPathComponent("stats.sock").path
+        guard let data = readUnixSocketOnce(path: sockPath, maxBytes: 64 * 1024, timeoutSecs: 1) else {
+            return nil
+        }
         return LiveStats.decode(data)
+    }
+
+    private func readUnixSocketOnce(path: String, maxBytes: Int, timeoutSecs: Int) -> Data? {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var one: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: timeoutSecs, tv_usec: 0)
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(path.utf8)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        guard !pathBytes.isEmpty && pathBytes.count <= maxPathLen else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for i in 0..<pathBytes.count {
+                raw[i] = pathBytes[i]
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while out.count < maxBytes {
+            let n = chunk.withUnsafeMutableBytes { raw -> Int in
+                Darwin.recv(fd, raw.baseAddress!, min(raw.count, maxBytes - out.count), 0)
+            }
+            if n <= 0 { break }
+            out.append(chunk, count: n)
+        }
+        return out.isEmpty ? nil : out
     }
 
     /// The standard macOS About panel, populated with the app version + a short

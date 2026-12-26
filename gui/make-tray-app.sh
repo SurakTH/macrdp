@@ -75,30 +75,31 @@ echo "==> staging $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 
-cat > "$STAGE/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleName</key><string>S' MacRDP Controller</string>
-    <key>CFBundleDisplayName</key><string>S' MacRDP Controller</string>
-    <key>CFBundleIdentifier</key><string>$CONTROLLER_ID</string>
-    <key>CFBundleExecutable</key><string>macrdptray</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>$VERSION</string>
-    <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>MacRDPDisplayVersion</key><string>$DISPLAY_VERSION</string>
-    <key>MacRDPGitCommit</key><string>$GIT_COMMIT</string>
-    <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-    <key>LSMinimumSystemVersion</key><string>13.0</string>
-    <key>LSMultipleInstancesProhibited</key><true/>
-    <key>LSUIElement</key><true/>
-    <key>NSHighResolutionCapable</key><true/>
-    <key>NSHumanReadableCopyright</key><string>macrdp contributors; MIT OR Apache-2.0</string>
-</dict>
-</plist>
-PLIST
+python3 - "$STAGE/Contents/Info.plist" \
+    "$CONTROLLER_ID" "$VERSION" "$DISPLAY_VERSION" "$GIT_COMMIT" <<'PYPLIST'
+import plistlib, sys
+dst, controller_id, version, display_version, git_commit = sys.argv[1:6]
+spec = {
+    'CFBundleName': "S' MacRDP Controller",
+    'CFBundleDisplayName': "S' MacRDP Controller",
+    'CFBundleIdentifier': controller_id,
+    'CFBundleExecutable': 'macrdptray',
+    'CFBundlePackageType': 'APPL',
+    'CFBundleVersion': version,
+    'CFBundleShortVersionString': version,
+    'MacRDPDisplayVersion': display_version,
+    'MacRDPGitCommit': git_commit,
+    'CFBundleDevelopmentRegion': 'en',
+    'LSApplicationCategoryType': 'public.app-category.utilities',
+    'LSMinimumSystemVersion': '13.0',
+    'LSMultipleInstancesProhibited': True,
+    'LSUIElement': True,
+    'NSHighResolutionCapable': True,
+    'NSHumanReadableCopyright': 'macrdp contributors; MIT OR Apache-2.0',
+}
+with open(dst, 'wb') as f:
+    plistlib.dump(spec, f)
+PYPLIST
 
 cp "$BIN" "$STAGE/Contents/MacOS/macrdptray"
 chmod +x "$STAGE/Contents/MacOS/macrdptray"
@@ -125,7 +126,8 @@ if [ "$IDENTITY" = "-" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
 # SystemExtensions/, and signs THIS controller with the system-extension.install
 # entitlement + a provisioning profile so OSSystemExtensionRequest can activate it.
 # Unset (the normal controller build) → no extension, no entitlements, unchanged.
-CTRL_ENT_ARG=""
+CTRL_ENT_ARGS=()
+CTRL_ENT_LABEL=""
 if [ "${CAMERA_EXTENSION:-0}" = "1" ]; then
     [ "$IDENTITY" != "-" ] || echo "==> WARNING: ad-hoc camera-extension build won't activate (Developer ID + profiles needed)" >&2
     TEAM_ID="${TEAM_ID:-$(printf '%s' "$IDENTITY" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p')}"
@@ -143,7 +145,8 @@ if [ "${CAMERA_EXTENSION:-0}" = "1" ]; then
     echo "==> embedded $(basename "$EXT_SRC")"
     # Controller entitlements: just system-extension.install (unsandboxed, no App
     # Group — the group lives only on the extension; see macrdp-controller.entitlements).
-    CTRL_ENT_ARG="--entitlements $REPO_ROOT/packaging/macrdp-controller.entitlements"
+    CTRL_ENT_ARGS=(--entitlements "$REPO_ROOT/packaging/macrdp-controller.entitlements")
+    CTRL_ENT_LABEL=", entitlements"
     # Embed the controller's own provisioning profile (system-extension capability).
     if [ -n "${PROVISION_PROFILE:-}" ]; then
         [ -f "$PROVISION_PROFILE" ] || { echo "PROVISION_PROFILE not found: $PROVISION_PROFILE" >&2; exit 1; }
@@ -154,12 +157,12 @@ if [ "${CAMERA_EXTENSION:-0}" = "1" ]; then
     fi
 fi
 
-echo "==> codesign (hardened runtime, ts: $TS${CTRL_ENT_ARG:+, entitlements})"
-codesign --force --options runtime $TS $CTRL_ENT_ARG -s "$IDENTITY" "$STAGE/Contents/MacOS/macrdptray"
+echo "==> codesign (hardened runtime, ts: $TS$CTRL_ENT_LABEL)"
+codesign --force --options runtime "$TS" ${CTRL_ENT_ARGS[@]+"${CTRL_ENT_ARGS[@]}"} -s "$IDENTITY" "$STAGE/Contents/MacOS/macrdptray"
 # NOTE: no --deep on the sign — the embedded .systemextension is already signed
 # with its OWN entitlements; a --deep re-sign would strip them. Signing the outer
 # bundle seals the pre-signed extension by reference.
-codesign --force --options runtime $TS $CTRL_ENT_ARG -s "$IDENTITY" "$STAGE"
+codesign --force --options runtime "$TS" ${CTRL_ENT_ARGS[@]+"${CTRL_ENT_ARGS[@]}"} -s "$IDENTITY" "$STAGE"
 codesign --verify --strict "$STAGE"
 
 # Optional notarization (NOTARIZE=1, real Developer ID + NOTARY_PROFILE).

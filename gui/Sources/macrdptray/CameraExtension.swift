@@ -50,22 +50,22 @@ final class CameraExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
         return FileManager.default.fileExists(atPath: url.path)
     }
 
-    private var onResult: ((Result<String, Error>) -> Void)?
+    private var pendingCallbacks: [ObjectIdentifier: (Result<String, Error>) -> Void] = [:]
 
     func activate(_ completion: @escaping (Result<String, Error>) -> Void) {
-        onResult = completion
         os_log(.info, log: camLog, "requesting activation of %{public}@", extensionIdentifier)
         let req = OSSystemExtensionRequest.activationRequest(
             forExtensionWithIdentifier: extensionIdentifier, queue: .main)
+        pendingCallbacks[ObjectIdentifier(req)] = completion
         req.delegate = self
         OSSystemExtensionManager.shared.submitRequest(req)
     }
 
     func deactivate(_ completion: @escaping (Result<String, Error>) -> Void) {
-        onResult = completion
         os_log(.info, log: camLog, "requesting deactivation of %{public}@", extensionIdentifier)
         let req = OSSystemExtensionRequest.deactivationRequest(
             forExtensionWithIdentifier: extensionIdentifier, queue: .main)
+        pendingCallbacks[ObjectIdentifier(req)] = completion
         req.delegate = self
         OSSystemExtensionManager.shared.submitRequest(req)
     }
@@ -86,8 +86,9 @@ final class CameraExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
         os_log(.info, log: camLog, "activation needs user approval")
-        onResult?(.success("needs-approval"))
-        onResult = nil
+        let key = ObjectIdentifier(request)
+        let cb = pendingCallbacks.removeValue(forKey: key)
+        cb?(.success("needs-approval"))
     }
 
     func request(
@@ -95,15 +96,22 @@ final class CameraExtensionManager: NSObject, OSSystemExtensionRequestDelegate {
         didFinishWithResult result: OSSystemExtensionRequest.Result
     ) {
         os_log(.info, log: camLog, "request finished: %{public}d", result.rawValue)
-        onResult?(.success(result == .willCompleteAfterReboot ? "reboot-required" : "active"))
-        onResult = nil
+        let key = ObjectIdentifier(request)
+        let cb = pendingCallbacks.removeValue(forKey: key)
+        cb?(.success(result == .willCompleteAfterReboot ? "reboot-required" : "completed"))
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         os_log(.error, log: camLog, "request failed: %{public}@", error.localizedDescription)
-        onResult?(.failure(error))
-        onResult = nil
+        let key = ObjectIdentifier(request)
+        let cb = pendingCallbacks.removeValue(forKey: key)
+        cb?(.failure(error))
     }
+}
+
+private enum CameraExtensionAction {
+    case activate
+    case deactivate
 }
 
 // The menu action lives on AppController (Swift lets a class be extended across
@@ -126,17 +134,17 @@ extension AppController {
             return
         }
         CameraExtensionManager.shared.activate { [weak self] result in
-            DispatchQueue.main.async { self?.presentCameraResult(result) }
+            DispatchQueue.main.async { self?.presentCameraResult(result, action: .activate) }
         }
     }
 
     @objc func disableCameraRedirection() {
         CameraExtensionManager.shared.deactivate { [weak self] result in
-            DispatchQueue.main.async { self?.presentCameraResult(result) }
+            DispatchQueue.main.async { self?.presentCameraResult(result, action: .deactivate) }
         }
     }
 
-    private func presentCameraResult(_ result: Result<String, Error>) {
+    private func presentCameraResult(_ result: Result<String, Error>, action: CameraExtensionAction) {
         let alert = NSAlert()
         switch result {
         case .success("needs-approval"):
@@ -157,18 +165,27 @@ extension AppController {
             }
         case .success("reboot-required"):
             alert.messageText = "Restart to finish"
-            alert.informativeText =
-                "The macrdp Camera extension will finish installing after you restart the Mac."
+            alert.informativeText = action == .activate
+                ? "The macrdp Camera extension will finish installing after you restart the Mac."
+                : "The macrdp Camera extension will finish uninstalling after you restart the Mac."
             alert.runModal()
         case .success:
-            alert.messageText = "macrdp Camera enabled"
-            alert.informativeText =
-                "“macrdp Camera” is now available in Photo Booth / Zoom / FaceTime. It shows a "
-                + "test pattern until a client redirects a webcam."
+            if action == .activate {
+                alert.messageText = "macrdp Camera enabled"
+                alert.informativeText =
+                    "“macrdp Camera” is now available in Photo Booth / Zoom / FaceTime. It shows a "
+                    + "test pattern until a client redirects a webcam."
+            } else {
+                alert.messageText = "macrdp Camera disabled"
+                alert.informativeText =
+                    "“macrdp Camera” has been deactivated and will no longer appear as a virtual camera."
+            }
             alert.runModal()
         case .failure(let error):
             alert.alertStyle = .warning
-            alert.messageText = "Couldn’t enable macrdp Camera"
+            alert.messageText = action == .activate
+                ? "Couldn’t enable macrdp Camera"
+                : "Couldn’t disable macrdp Camera"
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }

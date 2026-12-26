@@ -28,38 +28,22 @@ SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SELF_DIR/.." && pwd)"
 APP_DIR="${APP_DIR:-/Applications}"
 BUNDLE_PREFIX="${BUNDLE_PREFIX:-io.github.surakth}"
+TMP_PARENT=""
+STAGE_DIR=""
+trap 'rm -rf "${TMP_PARENT:-}" "${STAGE_DIR:-}"' EXIT
 
-# Run a shell command as root via one GUI auth prompt. Paths are single-quoted
-# by callers; AppleScript string is double-quoted, so no escaping clash.
-run_admin() {
-    /usr/bin/osascript -e "do shell script \"$1\" with administrator privileges" >/dev/null
-}
-
-# Restart the PC/SC reader daemon so it drops any cached driver dylib (slotd keeps
-# loaded IFD drivers in memory for its whole lifetime, so replacing the file isn't
-# enough — it must be restarted; launchd respawns it). MUST be SIGKILL: slotd
-# ignores SIGTERM, and `killall` can't match it (its process `comm` is truncated
-# past 15 chars).
-#
-# CRITICAL: do NOT run `pkill -f com.apple.ifdreader` inside the privileged
-# command. When the install runs via `osascript … do shell script "…" with
-# administrator privileges`, that osascript's OWN command line literally contains
-# the string "com.apple.ifdreader", so `pkill -f` matches and SIGKILLs its own
-# osascript (exit 137 → the install falsely reports failure even though the copy
-# already happened). Instead resolve slotd's PID(s) HERE with pgrep (which excludes
-# its own process and runs before any osascript exists) and SIGKILL those explicit
-# numeric PIDs in the privileged command — nothing there for it to self-match.
-# Best-effort + grouped so it never masks a failed copy (a separate `&&` step).
-SLOTD_PIDS="$(pgrep -f com.apple.ifdreader 2>/dev/null | tr '\n' ' ' || true)"
-if [ -n "${SLOTD_PIDS// /}" ]; then
-    RESTART_SLOTD="{ kill -9 $SLOTD_PIDS 2>/dev/null || true; }"
-else
-    RESTART_SLOTD="true"
-fi
-
+# Restart the PC/SC reader daemon via launchd (never pgrep -f + kill -9, which
+# risks PID-reuse or matching unrelated processes). slotd ignores SIGTERM, so
+# SIGKILL / kickstart -k forces launchd to respawn it with the new driver.
 if [ "${1:-}" = "--uninstall" ]; then
     echo "==> Removing $DEST (admin required)"
-    run_admin "rm -rf '$DEST'; rm -f '/Library/Application Support/macrdp/ifd-server.uid'; $RESTART_SLOTD"
+    /usr/bin/osascript - "$DEST" <<'OSA' >/dev/null
+on run argv
+    set destPath to item 1 of argv
+    set cmd to "rm -rf " & quoted form of destPath & "; rm -f '/Library/Application Support/macrdp/ifd-server.uid'; (launchctl kill SIGKILL system/com.apple.ifdreader 2>/dev/null || launchctl kickstart -k system/com.apple.ifdreader 2>/dev/null || true)"
+    do shell script cmd with administrator privileges
+end run
+OSA
     echo "Removed. (slotd restarted; the reader is gone on its next load.)"
     exit 0
 fi
@@ -87,8 +71,17 @@ if [ -z "$SRC" ]; then
     VERSION="$(grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)"
     SRC="$REPO_ROOT/target/ifd-macrdp.bundle"
     rm -rf "$SRC"; mkdir -p "$SRC/Contents/MacOS"
-    sed -e "s/__VERSION__/$VERSION/g" -e "s#__BUNDLE_ID__#$BUNDLE_PREFIX.macrdp.ifd#g" \
-        "$REPO_ROOT/packaging/ifd-Info.plist" > "$SRC/Contents/Info.plist"
+    python3 - "$REPO_ROOT/packaging/ifd-Info.plist" "$SRC/Contents/Info.plist" \
+        "$VERSION" "$BUNDLE_PREFIX.macrdp.ifd" <<'PYPLIST'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    pl = plistlib.load(f)
+pl['CFBundleVersion'] = sys.argv[3]
+pl['CFBundleShortVersionString'] = sys.argv[3]
+pl['CFBundleIdentifier'] = sys.argv[4]
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(pl, f)
+PYPLIST
     cp "$DY" "$SRC/Contents/MacOS/libifd_macrdp.dylib"
     codesign -s - --force "$SRC/Contents/MacOS/libifd_macrdp.dylib" "$SRC"
 fi
@@ -105,9 +98,22 @@ if [ -z "${IFD_VID:-}" ] && [ -z "${IFD_PID:-}" ] && [ -t 0 ] && [ -x "$SELF_DIR
 fi
 
 # 2. Optionally rebind the USB trigger VID/PID (patch a temp copy + re-sign, so
-#    we don't mutate the signed, read-only app resource).
+#    we don't mutate the signed, read-only app resource). Validate strictly as
+#    4-digit 0x-prefixed hex before passing to PlistBuddy.
+if [ -n "${IFD_VID:-}" ]; then
+    [[ "$IFD_VID" =~ ^0x[0-9a-fA-F]{4}$ ]] || {
+        echo "Invalid IFD_VID '$IFD_VID' (expected 0xXXXX hex)" >&2
+        exit 1
+    }
+fi
+if [ -n "${IFD_PID:-}" ]; then
+    [[ "$IFD_PID" =~ ^0x[0-9a-fA-F]{4}$ ]] || {
+        echo "Invalid IFD_PID '$IFD_PID' (expected 0xXXXX hex)" >&2
+        exit 1
+    }
+fi
 if [ -n "${IFD_VID:-}" ] || [ -n "${IFD_PID:-}" ]; then
-    TMP_PARENT="$(mktemp -d)"
+    TMP_PARENT="$(mktemp -d /tmp/macrdp-ifd-patch.XXXXXX)"
     SRC_PATCHED="$TMP_PARENT/ifd-macrdp.bundle"
     cp -R "$SRC" "$SRC_PATCHED"
     PL="$SRC_PATCHED/Contents/Info.plist"
@@ -134,7 +140,7 @@ fi
 #    (or another TCC-protected location), and the root `cp` spawned by osascript
 #    can't read those — it would silently create an empty bundle. /tmp is always
 #    readable by root with no TCC gate.
-STAGE_DIR="$(mktemp -d)"
+STAGE_DIR="$(mktemp -d /tmp/macrdp-ifd-stage.XXXXXX)"
 STAGED="$STAGE_DIR/ifd-macrdp.bundle"
 cp -R "$SRC" "$STAGED"
 xattr -cr "$STAGED" 2>/dev/null || true
@@ -144,12 +150,19 @@ SERVER_UID="${SUDO_UID:-$(id -u)}"
 [[ "$SERVER_UID" =~ ^[0-9]+$ ]] || { echo "Invalid server UID" >&2; exit 1; }
 printf '%s\n' "$SERVER_UID" > "$STAGE_DIR/server-uid"
 
-# 5. Install (privileged): copy in, fix ownership, restart slotd. The copy/chown
-#    are &&-guarded (a failure aborts and surfaces via osascript's nonzero exit —
-#    NOT masked); only the slotd restart is best-effort.
+# 5. Install (privileged): copy in, fix ownership, restart slotd. All dynamic
+#    paths are passed via osascript argv + quoted form of (no string injection).
 echo "==> Installing to $DEST (admin required)"
-run_admin "mkdir -p '$DRIVERS' && rm -rf '$DEST' && cp -R '$STAGED' '$DEST' && chown -R root:wheel '$DEST' && mkdir -p '/Library/Application Support/macrdp' && chown root:wheel '/Library/Application Support/macrdp' && chmod 755 '/Library/Application Support/macrdp' && rm -f '/Library/Application Support/macrdp/ifd-server.uid' && cp '$STAGE_DIR/server-uid' '/Library/Application Support/macrdp/ifd-server.uid' && chown root:wheel '/Library/Application Support/macrdp/ifd-server.uid' && chmod 644 '/Library/Application Support/macrdp/ifd-server.uid' && $RESTART_SLOTD"
-rm -rf "$STAGE_DIR"
+/usr/bin/osascript - "$DRIVERS" "$STAGED" "$DEST" "$STAGE_DIR/server-uid" <<'OSA' >/dev/null
+on run argv
+    set driversDir to item 1 of argv
+    set stagedPath to item 2 of argv
+    set destPath to item 3 of argv
+    set uidFile to item 4 of argv
+    set cmd to "mkdir -p " & quoted form of driversDir & " && rm -rf " & quoted form of destPath & " && cp -R " & quoted form of stagedPath & " " & quoted form of destPath & " && chown -R root:wheel " & quoted form of destPath & " && mkdir -p '/Library/Application Support/macrdp' && chown root:wheel '/Library/Application Support/macrdp' && chmod 755 '/Library/Application Support/macrdp' && rm -f '/Library/Application Support/macrdp/ifd-server.uid' && cp " & quoted form of uidFile & " '/Library/Application Support/macrdp/ifd-server.uid' && chown root:wheel '/Library/Application Support/macrdp/ifd-server.uid' && chmod 644 '/Library/Application Support/macrdp/ifd-server.uid' && (launchctl kill SIGKILL system/com.apple.ifdreader 2>/dev/null || launchctl kickstart -k system/com.apple.ifdreader 2>/dev/null || true)"
+    do shell script cmd with administrator privileges
+end run
+OSA
 
 # Verify the copy actually landed (osascript can mask some failures).
 [ -f "$DEST/Contents/MacOS/libifd_macrdp.dylib" ] || {
