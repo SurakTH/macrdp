@@ -1436,7 +1436,7 @@ mod macos {
                 // The modifier that held an open Cmd+Tab or Option+Tab switcher is gone, so close it.
                 CMD_RELEASE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 SWITCHER_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
-                submit_hotkey_work(commit_cycle_session);
+                submit_hotkey_commit(commit_cycle_session);
             }
         }
 
@@ -1587,7 +1587,7 @@ mod macos {
                     if SWITCHER_ARMED.swap(false, std::sync::atomic::Ordering::Relaxed)
                         || cycle_session_active()
                     {
-                        submit_hotkey_work(commit_cycle_session);
+                        submit_hotkey_commit(commit_cycle_session);
                     }
                 }
                 return;
@@ -2632,6 +2632,7 @@ mod macos {
                 }
                 None => {
                     *guard = None;
+                    SWITCHER_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
                     (quit_pid, None)
                 }
             }
@@ -3069,9 +3070,18 @@ mod macos {
     /// 500-PID enumeration and 6-second macOS AX IPC timeouts never stall the
     /// single-threaded RDP input/event loop.
     fn submit_hotkey_work(job: impl FnOnce() + Send + 'static) {
+        submit_hotkey_work_inner(job, false);
+    }
+
+    /// High-priority commit variant that falls back to a short blocking send
+    /// (never silently drops a Cmd/Opt release commit, so the HUD cannot stick).
+    fn submit_hotkey_commit(job: impl FnOnce() + Send + 'static) {
+        submit_hotkey_work_inner(job, true);
+    }
+
+    fn submit_hotkey_work_inner(job: impl FnOnce() + Send + 'static, critical: bool) {
         use std::sync::{mpsc, OnceLock};
-        static TX: OnceLock<mpsc::SyncSender<Box<dyn FnOnce() + Send + 'static>>> =
-            OnceLock::new();
+        static TX: OnceLock<mpsc::SyncSender<Box<dyn FnOnce() + Send + 'static>>> = OnceLock::new();
         let tx = TX.get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(64);
             let _ = std::thread::Builder::new()
@@ -3085,7 +3095,22 @@ mod macos {
                 });
             tx
         });
-        let _ = tx.try_send(Box::new(job));
+        match tx.try_send(Box::new(job)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(boxed)) if critical => {
+                // Spawn a tiny fallback waiter so we never block the input
+                // thread while still guaranteeing the HUD commit runs.
+                let tx_clone = tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("macrdp-hotkey-commit".into())
+                    .spawn(move || {
+                        let _ = tx_clone.send(boxed);
+                    });
+            }
+            Err(_) => {
+                tracing::debug!("hotkey worker queue full; dropping non-critical hotkey job");
+            }
+        }
     }
 
     /// Spawn a one-shot helper command and reap it on a detached thread so it
@@ -3609,6 +3634,7 @@ mod macos {
                 );
             }
             if regular.is_empty() {
+                SWITCHER_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
                 warn!("cycle_apps: no regular apps running");
                 return;
             }
@@ -3712,6 +3738,7 @@ mod macos {
 
             if snapshot.is_empty() {
                 *session_guard = None;
+                SWITCHER_ARMED.store(false, std::sync::atomic::Ordering::Relaxed);
                 if super::APP_SWITCHER_HUD.load(std::sync::atomic::Ordering::Relaxed) {
                     crate::switcher_hud::hide();
                 }

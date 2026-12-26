@@ -27,25 +27,29 @@ public enum ConfigurationFile {
     }
 
     /// Write `data` atomically to `url` with `0600` permissions from creation
-    /// inside a `0700` parent directory (temp file `O_EXCL|O_NOFOLLOW` +
-    /// `fsync` + `rename(2)`), so secrets/config never exist world-readable.
+    /// (temp file `O_EXCL|O_NOFOLLOW` + `fsync` + `rename(2)`), so config never
+    /// exists world-readable. Newly created parent directories (and `s-macrdp`
+    /// support dirs) are kept `0700`.
     public static func writePrivateAtomically(_ data: Data, to url: URL) throws {
         let parent = url.deletingLastPathComponent()
+        let existed = FileManager.default.fileExists(atPath: parent.path)
         try FileManager.default.createDirectory(
             at: parent,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        // Re-assert 0700 if the directory already existed with looser perms.
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        if !existed || parent.lastPathComponent == "s-macrdp" {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        }
 
         let tmpURL = parent.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
         guard fd >= 0 else {
+            let err = errno
             throw NSError(
                 domain: NSPOSIXErrorDomain,
-                code: Int(errno),
-                userInfo: [NSLocalizedDescriptionKey: "Could not create temporary file: \(String(cString: strerror(errno)))"]
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: "Could not create temporary file: \(String(cString: strerror(err)))"]
             )
         }
         var closed = false
@@ -61,11 +65,12 @@ public enum ConfigurationFile {
             while written < raw.count {
                 let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
                 if n < 0 {
-                    if errno == EINTR { continue }
+                    let err = errno
+                    if err == EINTR { continue }
                     throw NSError(
                         domain: NSPOSIXErrorDomain,
-                        code: Int(errno),
-                        userInfo: [NSLocalizedDescriptionKey: "Write failed: \(String(cString: strerror(errno)))"]
+                        code: Int(err),
+                        userInfo: [NSLocalizedDescriptionKey: "Write failed: \(String(cString: strerror(err)))"]
                     )
                 }
                 written += n
@@ -76,26 +81,44 @@ public enum ConfigurationFile {
         closed = true
 
         guard Darwin.rename(tmpURL.path, url.path) == 0 else {
+            let err = errno
             throw NSError(
                 domain: NSPOSIXErrorDomain,
-                code: Int(errno),
-                userInfo: [NSLocalizedDescriptionKey: "Atomic rename failed: \(String(cString: strerror(errno)))"]
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: "Atomic rename failed: \(String(cString: strerror(err)))"]
             )
         }
         renamed = true
     }
 
-    /// Check file size via `stat` before loading into memory so a huge or
-    /// corrupted store file cannot cause an OOM.
+    /// Open `url` with `O_NOFOLLOW | O_NONBLOCK`, verify regular-file + size
+    /// via `fstat(fd)`, and read up to `maxBytes` directly from the open fd
+    /// (eliminating TOCTOU symlink swaps and OOM on oversized files).
     public static func readBoundedData(
         from url: URL,
         maxBytes: Int,
         domain: String,
         tooLargeMessage: String
     ) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            let err = errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(err))]
+            )
+        }
+        defer { Darwin.close(fd) }
+
         var st = stat()
-        guard Darwin.lstat(url.path, &st) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        guard Darwin.fstat(fd, &st) == 0 else {
+            let err = errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(err))]
+            )
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw NSError(
@@ -107,15 +130,49 @@ public enum ConfigurationFile {
         guard st.st_size >= 0 && Int64(st.st_size) <= Int64(maxBytes) else {
             throw NSError(domain: domain, code: 1, userInfo: [NSLocalizedDescriptionKey: tooLargeMessage])
         }
-        let data = try Data(contentsOf: url)
-        guard data.count <= maxBytes else {
-            throw NSError(domain: domain, code: 1, userInfo: [NSLocalizedDescriptionKey: tooLargeMessage])
+
+        var out = Data()
+        if st.st_size > 0 {
+            out.reserveCapacity(Int(st.st_size))
         }
-        return data
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n == 0 { break }
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(err),
+                    userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(err))]
+                )
+            }
+            if out.count + n > maxBytes {
+                throw NSError(domain: domain, code: 1, userInfo: [NSLocalizedDescriptionKey: tooLargeMessage])
+            }
+            out.append(buf, count: n)
+        }
+        return out
     }
 
     public static func save(changes: [String: String], to url: URL) throws {
-        let text = try String(contentsOf: url, encoding: .utf8)
+        let data = try readBoundedData(
+            from: url,
+            maxBytes: 1_048_576,
+            domain: "macrdp.Configuration",
+            tooLargeMessage: "config.env is larger than 1 MB and cannot be safely edited."
+        )
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw NSError(
+                domain: "macrdp.Configuration",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "config.env is not valid UTF-8."]
+            )
+        }
         let updated = try merging(changes: changes, into: text)
         try writePrivateAtomically(Data(updated.utf8), to: url)
     }

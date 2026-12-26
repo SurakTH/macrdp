@@ -21,9 +21,10 @@ WORK="$(mktemp -d /tmp/macrdp-smoke.XXXXXX)"
 SRV_PID=""
 HUD_PID=""
 SHIELD_PID=""
+DUMMY_PARENT=""
 
 cleanup() {
-    for p in "$SRV_PID" "$HUD_PID" "$SHIELD_PID"; do
+    for p in "$SRV_PID" "$HUD_PID" "$SHIELD_PID" "$DUMMY_PARENT"; do
         if [[ -n "$p" ]]; then
             kill "$p" 2>/dev/null || true
             wait "$p" 2>/dev/null || true
@@ -183,11 +184,13 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.settimeout(2)
     s.connect(shield_sock)
     s.sendall(struct.pack(">BH", 1, 99))
-# Follow-up valid HIDE (opcode 2) proves helper is still alive and serving.
+# Follow-up valid HIDE (opcode 3) must return the 3-byte ack [0, 0, 0].
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.settimeout(2)
     s.connect(shield_sock)
-    s.sendall(b"\x02")
+    s.sendall(b"\x03")
+    reply = s.recv(3)
+    assert reply == b"\x00\x00\x00", f"unexpected shield HIDE reply: {reply!r}"
 PY
 kill -0 "$HUD_PID" 2>/dev/null || fail "macrdphud crashed on oversized frame"
 kill -0 "$SHIELD_PID" 2>/dev/null || fail "macrdpshield crashed on oversized frame"
@@ -195,6 +198,7 @@ pass "macrdphud & macrdpshield reject oversized frames and remain healthy"
 
 kill "$DUMMY_PARENT" 2>/dev/null || true
 wait "$DUMMY_PARENT" 2>/dev/null || true
+DUMMY_PARENT=""
 for _ in $(seq 1 40); do
     if ! kill -0 "$HUD_PID" 2>/dev/null && ! kill -0 "$SHIELD_PID" 2>/dev/null; then
         break

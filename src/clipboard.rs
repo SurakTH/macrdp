@@ -746,9 +746,7 @@ impl CliprdrBackendFactory for MacCliprdr {
             initial_remote_copy_pending: true,
             fetch_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             format_req_tx: None,
-            file_contents_sem: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_FILE_CONTENTS,
-            )),
+            file_contents_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_CONTENTS)),
             file_contents_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
@@ -842,7 +840,7 @@ struct MacCliprdrBackend {
     fetch_gen: Arc<std::sync::atomic::AtomicU64>,
     // FIFO queue for offloaded `on_format_data_request` work (preserves reply
     // order while keeping heavy PNG/TIFF→DIB transcoding off Tokio workers).
-    format_req_tx: Option<mpsc::UnboundedSender<FormatDataWork>>,
+    format_req_tx: Option<mpsc::Sender<FormatDataWork>>,
     // Concurrency cap + inflight counter for offloaded `on_file_contents_request`.
     file_contents_sem: Arc<tokio::sync::Semaphore>,
     file_contents_inflight: Arc<std::sync::atomic::AtomicUsize>,
@@ -1367,6 +1365,10 @@ impl CliprdrBackend for MacCliprdrBackend {
             }));
             return;
         }
+        if pb::is_remote_clipboard() {
+            debug!("on_ready: pasteboard carries remote paste; skipping re-advertise");
+            return;
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             if pb::has_files() {
                 let top_paths = pb::read_file_urls();
@@ -1389,6 +1391,10 @@ impl CliprdrBackend for MacCliprdrBackend {
     }
 
     fn on_request_format_list(&mut self) {
+        if pb::is_remote_clipboard() {
+            debug!("on_request_format_list: pasteboard carries remote paste; skipping");
+            return;
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             if pb::has_files() {
                 let top_paths = pb::read_file_urls();
@@ -1603,7 +1609,9 @@ impl CliprdrBackend for MacCliprdrBackend {
                 matches!(work, FormatDataWork::EncodeDib(_)) || self.format_req_tx.is_some();
             if needs_worker {
                 let tx = self.format_req_tx.get_or_insert_with(|| {
-                    let (tx, mut rx) = mpsc::unbounded_channel::<FormatDataWork>();
+                    // Bounded queue caps concurrent in-flight PNG/TIFF buffers
+                    // against a peer flooding CF_DIB requests.
+                    let (tx, mut rx) = mpsc::channel::<FormatDataWork>(8);
                     let sender = self.sender.clone();
                     rt.spawn(async move {
                         while let Some(item) = rx.recv().await {
@@ -1620,7 +1628,12 @@ impl CliprdrBackend for MacCliprdrBackend {
                     });
                     tx
                 });
-                let _ = tx.send(work);
+                if tx.try_send(work).is_err() {
+                    warn!("clipboard format-data worker queue full; returning error response");
+                    self.push(ClipboardMessage::SendFormatData(
+                        OwnedFormatDataResponse::new_error(),
+                    ));
+                }
                 return;
             }
         }
@@ -1705,7 +1718,9 @@ impl CliprdrBackend for MacCliprdrBackend {
                         rt.spawn(async move {
                             let decoded = tokio::task::spawn_blocking(move || dib_to_png(&owned))
                                 .await
-                                .unwrap_or_else(|e| Err(anyhow::anyhow!("DIB decode panicked: {e}")));
+                                .unwrap_or_else(|e| {
+                                    Err(anyhow::anyhow!("DIB decode panicked: {e}"))
+                                });
                             match decoded {
                                 Ok(png) => got.png = Some(png),
                                 Err(e) => warn!("DIB decode failed: {e}"),
@@ -1789,7 +1804,10 @@ impl CliprdrBackend for MacCliprdrBackend {
                 })
                 .await
                 .unwrap_or_else(|_| FileContentsResponse::new_error(stream_id));
-                push_event(&sender, ClipboardMessage::SendFileContentsResponse(response));
+                push_event(
+                    &sender,
+                    ClipboardMessage::SendFileContentsResponse(response),
+                );
             });
             return;
         }
@@ -2374,6 +2392,12 @@ mod pb {
     pub fn read_files() -> Vec<FileEntry> {
         Vec::new()
     }
+    pub fn read_file_urls() -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+    pub fn expand_file_paths(_: Vec<std::path::PathBuf>) -> Vec<FileEntry> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -2528,9 +2552,7 @@ mod tests {
             initial_remote_copy_pending: false,
             fetch_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             format_req_tx: None,
-            file_contents_sem: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_FILE_CONTENTS,
-            )),
+            file_contents_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_CONTENTS)),
             file_contents_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         (backend, rx)

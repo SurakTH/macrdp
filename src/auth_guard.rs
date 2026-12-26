@@ -213,15 +213,19 @@ pub enum Outcome {
 /// rate-limit attempt).
 ///
 /// Before authentication (`authenticated == false`):
-/// - Any errored disconnect (regardless of how long the peer held the socket
-///   open) is [`Outcome::Failure`], closing the slow-disconnect lockout bypass.
-/// - A clean unauthenticated disconnect is [`Outcome::Neutral`] so it neither
-///   falsely locks out benign probes nor resets an attacker's failure counter.
+/// - Fast errored disconnects (`duration < failfast_window`) are [`Outcome::Failure`].
+/// - Slow errored disconnects (without an explicit `on_authenticated(false)` strike,
+///   e.g. TLS-only sessions, user cancelling a cert dialog, or an incumbent whose
+///   `last_peer` slot was overlapped by a preemption probe) and clean closes are
+///   [`Outcome::Neutral`] so they neither falsely lock out benign sessions nor reset
+///   an attacker's consecutive failure streak.
+/// - Explicit CredSSP failures are recorded immediately as [`Outcome::Failure`] in
+///   `AuthGuardHandler::on_authenticated(false, ...)` regardless of duration.
 pub fn classify_outcome(
     errored: bool,
     authenticated: bool,
-    _duration: Duration,
-    _failfast_window: Duration,
+    duration: Duration,
+    failfast_window: Duration,
 ) -> Outcome {
     if authenticated {
         if errored {
@@ -229,7 +233,7 @@ pub fn classify_outcome(
         } else {
             Outcome::Authenticated
         }
-    } else if errored {
+    } else if errored && duration < failfast_window {
         Outcome::Failure
     } else {
         Outcome::Neutral
@@ -730,6 +734,13 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
                 self.authenticated.insert(peer);
                 self.auth_failed.remove(&peer);
             } else {
+                // Record explicit CredSSP failures immediately so slow auth
+                // failures AND failed preemption probes (which never fire
+                // `on_disconnected`) still accrue lockout strikes without
+                // double-counting when `on_disconnected` later runs.
+                if let Some(core) = self.core.as_mut() {
+                    core.record_outcome(Instant::now(), peer.ip(), Outcome::Failure);
+                }
                 if self.auth_failed.len() >= MAX_AUTHENTICATED_PEERS {
                     self.auth_failed.clear();
                 }
@@ -770,13 +781,16 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
             .core
             .as_ref()
             .map_or(Duration::from_secs(3), |c| c.failfast_window());
-        let outcome = if auth_failed && !authenticated {
+        let already_recorded_failure = auth_failed && !authenticated;
+        let outcome = if already_recorded_failure {
             Outcome::Failure
         } else {
             classify_outcome(error.is_some(), authenticated, duration, window)
         };
-        if let Some(core) = self.core.as_mut() {
-            core.record_outcome(Instant::now(), peer.ip(), outcome);
+        if !already_recorded_failure {
+            if let Some(core) = self.core.as_mut() {
+                core.record_outcome(Instant::now(), peer.ip(), outcome);
+            }
         }
         audit_disconnect(peer.ip(), peer.port(), duration, outcome);
         // The guard must never halt the server.
@@ -803,8 +817,7 @@ mod tests {
     #[test]
     fn classify_outcome_only_counts_fast_errored_connections() {
         let w = Duration::from_secs(3);
-        // Any unauthenticated errored disconnect — fast OR slow — is a Failure
-        // (closes the slow-disconnect lockout bypass).
+        // Fast unauthenticated errored disconnects count as Failure.
         assert_eq!(
             classify_outcome(true, false, Duration::from_millis(1), w),
             Outcome::Failure
@@ -813,16 +826,18 @@ mod tests {
             classify_outcome(true, false, Duration::from_millis(900), w),
             Outcome::Failure
         );
+        // Slow unauthenticated errored disconnects (without an explicit
+        // `on_authenticated(false)` strike) and clean closes are Neutral:
+        // they neither lock out TLS-only / cert-rejected sessions nor reset
+        // an attacker's consecutive failure streak.
         assert_eq!(
             classify_outcome(true, false, Duration::from_secs(7), w),
-            Outcome::Failure
+            Outcome::Neutral
         );
         assert_eq!(
             classify_outcome(true, false, Duration::from_millis(3001), w),
-            Outcome::Failure
+            Outcome::Neutral
         );
-        // Unauthenticated clean disconnects are Neutral: neither count as a
-        // failure nor reset an existing failure streak.
         assert_eq!(
             classify_outcome(false, false, Duration::from_millis(1), w),
             Outcome::Neutral
@@ -960,21 +975,35 @@ mod tests {
 
     #[test]
     fn slow_unauthenticated_failure_and_clean_close_cannot_bypass_lockout() {
-        let mut c = core();
-        let t0 = Instant::now();
-        let peer = ip(29);
-        let w = c.failfast_window();
+        use ironrdp_server::ConnectionHandler;
+        let _audit = AUDIT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handler = AuthGuardHandler {
+            core: Some(AuthGuardCore::with_config(test_cfg())),
+            allow_ips: Default::default(),
+            last_peer: None,
+            authenticated: Default::default(),
+            auth_failed: Default::default(),
+        };
+        let peer_ip = ip(29);
         // 4 fast failures followed by a clean unauthenticated close (Neutral)
         // must NOT reset the failure streak.
-        for _ in 0..4 {
-            c.record_outcome(t0, peer, classify_outcome(true, false, Duration::from_millis(50), w));
+        for port in 50000..50004u16 {
+            let addr = std::net::SocketAddr::new(peer_ip, port);
+            assert!(handler.on_accept(addr));
+            handler.on_authenticated(false, Some("bad creds"));
+            handler.on_disconnected(addr, Duration::from_millis(50), None);
         }
-        c.record_outcome(t0, peer, classify_outcome(false, false, Duration::from_secs(10), w));
-        // 5th failure (even if slow!) must trip the lockout.
-        c.record_outcome(t0, peer, classify_outcome(true, false, Duration::from_secs(10), w));
+        let clean_addr = std::net::SocketAddr::new(peer_ip, 50004);
+        assert!(handler.on_accept(clean_addr));
+        handler.on_disconnected(clean_addr, Duration::from_secs(10), None);
+        // 5th explicit auth failure — even held open 10s — must trip lockout!
+        let slow_addr = std::net::SocketAddr::new(peer_ip, 50005);
+        assert!(handler.on_accept(slow_addr));
+        handler.on_authenticated(false, Some("slow bad creds"));
+        handler.on_disconnected(slow_addr, Duration::from_secs(10), None);
         assert!(
-            matches!(c.decide(t0, peer), Decision::RejectCooldown { .. }),
-            "slow unauth error / clean close must not bypass lockout"
+            !handler.on_accept(std::net::SocketAddr::new(peer_ip, 50006)),
+            "slow auth failure / clean close must not bypass lockout"
         );
     }
 

@@ -708,13 +708,24 @@ final class SettingsModel: ObservableObject {
     }
 
     var allowNetwork: Bool {
+        let trimmed = bindDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let host: String
-        if let colon = bindDisplay.lastIndex(of: ":") {
-            host = String(bindDisplay[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") {
+            if let closeBracket = trimmed.firstIndex(of: "]") {
+                host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket])
+            } else {
+                host = trimmed
+            }
         } else {
-            host = bindDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+            let colons = trimmed.filter { $0 == ":" }.count
+            if colons == 1, let colon = trimmed.firstIndex(of: ":") {
+                host = String(trimmed[..<colon])
+            } else {
+                // Bare IPv6 literal without brackets/port (e.g. "::1") or hostname without port.
+                host = trimmed
+            }
         }
-        let normalized = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !normalized.isEmpty && normalized != "127.0.0.1" && normalized != "::1" && normalized != "localhost"
     }
 

@@ -1135,7 +1135,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 field.stringValue = ""
                 return false
             }
-            let result = AccountPassword.verifyAndSave(account: NSUserName(), password: field.stringValue)
+            let serverBinPath = locateServerApp()?
+                .appendingPathComponent("Contents/MacOS/macrdp").path
+            let result = AccountPassword.verifyAndSave(
+                account: NSUserName(),
+                password: field.stringValue,
+                save: { account, pw in
+                    PasswordKeychain.save(
+                        account: account,
+                        password: pw,
+                        serverAppPath: serverBinPath,
+                        replaceACL: true
+                    )
+                }
+            )
             field.stringValue = ""
             switch result {
             case .saved:
@@ -1490,29 +1503,74 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // child (and any inherited subprocesses) exit.
         try? pipe.fileHandleForWriting.close()
 
-        // Drain concurrently so a verbose child can't fill the pipe and
-        // deadlock. Use monotonic DispatchTime + terminationHandler instead of
-        // wall-clock Date() + usleep polling.
+        // Drain concurrently with a single-owner POSIX poll/read loop so:
+        // (1) verbose children never deadlock on a full pipe buffer,
+        // (2) we never call deprecated `readDataToEndOfFile()` or close the
+        //     same FileHandle from two threads (which throws an uncaught ObjC
+        //     `NSFileHandleOperationException` / SIGABRT), and
+        // (3) a grandchild holding stdout open past child exit cannot leak the
+        //     reader thread past the 1 s drain window.
+        final class StopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() {
+                lock.lock(); value = true; lock.unlock()
+            }
+            func get() -> Bool {
+                lock.lock(); defer { lock.unlock() }; return value
+            }
+        }
         let output = ProcessOutputBuffer()
         let readerDone = DispatchSemaphore(value: 0)
+        let stopFlag = StopFlag()
+        let readHandle = pipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            try? pipe.fileHandleForReading.close()
-            output.store(data)
-            readerDone.signal()
+            defer {
+                try? readHandle.close()
+                readerDone.signal()
+            }
+            let fd = readHandle.fileDescriptor
+            var collected = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            while true {
+                let pr = Darwin.poll(&pfd, 1, 100)
+                if pr > 0 {
+                    let n = chunk.withUnsafeMutableBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return 0 }
+                        return Darwin.read(fd, base, raw.count)
+                    }
+                    if n > 0 {
+                        collected.append(chunk, count: n)
+                        continue
+                    }
+                    if n == 0 { break }
+                    if errno == EINTR { continue }
+                    break
+                } else if pr < 0 {
+                    if errno == EINTR { continue }
+                    break
+                } else if stopFlag.get() {
+                    break
+                }
+            }
+            output.store(collected)
         }
 
         let timedOut = exited.wait(timeout: .now() + timeout) == .timedOut
         if timedOut {
             p.terminate()
             if exited.wait(timeout: .now() + 0.5) == .timedOut {
-                Darwin.kill(p.processIdentifier, SIGKILL)
+                if p.isRunning, p.processIdentifier > 0 {
+                    Darwin.kill(p.processIdentifier, SIGKILL)
+                }
                 _ = exited.wait(timeout: .now() + 0.5)
             }
         }
         p.waitUntilExit()
         if readerDone.wait(timeout: .now() + 1) == .timedOut {
-            try? pipe.fileHandleForReading.close()
+            stopFlag.set()
+            _ = readerDone.wait(timeout: .now() + 0.3)
         }
         return (timedOut ? 124 : p.terminationStatus, output.string())
     }

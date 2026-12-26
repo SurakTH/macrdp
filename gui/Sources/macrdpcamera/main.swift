@@ -330,15 +330,25 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             }
 
             if let err = err {
-                os_log(.debug, log: logger, "sink consume ended: %{public}@", err.localizedDescription)
+                os_log(.debug, log: logger, "sink consume callback error: %{public}@", err.localizedDescription)
             }
-            let nextErrors = consecutiveErrors + 1
-            if nextErrors >= 5 {
+            // Keep polling with capped backoff while the sink stream remains
+            // active so startup latency (before the first client IDR arrives) or
+            // temporary network/webcam pauses never wedge the virtual camera.
+            let nextErrors = min(consecutiveErrors + 1, 100)
+            if nextErrors == 5 {
                 self.setSinkActive(false)
-                os_log(.info, log: logger, "stopping sink consume loop after %d empty/error callbacks", nextErrors)
-                return
+                os_log(.info, log: logger, "sink idle — falling back to test pattern while waiting for frames")
             }
-            self._timerQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+            let delayMs: Int
+            if nextErrors < 5 {
+                delayMs = 50
+            } else if nextErrors < 15 {
+                delayMs = 200
+            } else {
+                delayMs = 500
+            }
+            self._timerQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
                 self?.consumeBuffer(client, generation: generation, consecutiveErrors: nextErrors)
             }
         }

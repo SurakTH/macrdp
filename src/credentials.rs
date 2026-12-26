@@ -137,14 +137,18 @@ pub(crate) fn check_password_file_access(mode: u32, owner: u32, euid: u32) -> Re
 
 /// Read the generic-password Keychain item (`service = "s-macrdp"`,
 /// `account = username`) directly in-process via macOS `Security.framework`
-/// (`SecItemCopyMatching`), avoiding any `/usr/bin/security` subprocess or
-/// broad CLI ACL trust. Temporary secret bytes are copied directly into a
-/// `Zeroizing` buffer and the `CFDataRef` is released immediately.
+/// Read the user's macOS account password from the login Keychain directly via
+/// `Security.framework` (`SecItemCopyMatching`) with `kSecUseAuthenticationUIFail`
+/// so headless LaunchAgent startup never blocks on a modal prompt.
+///
+/// For ad-hoc / Homebrew upgrades where the new binary's CDHash is not yet in
+/// the item's Keychain ACL (`errSecInteractionNotAllowed` / `errSecAuthFailed`),
+/// falls back once to `/usr/bin/security find-generic-password` so existing
+/// upgrades do not lock users out until they next save their password in
+/// S' MacRDP Controller.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<String>> {
-    use core_foundation::base::{
-        kCFAllocatorDefault, CFGetTypeID, CFRelease, CFTypeRef, TCFType,
-    };
+    use core_foundation::base::{kCFAllocatorDefault, CFGetTypeID, CFRelease, CFTypeRef, TCFType};
     use core_foundation::boolean::CFBoolean;
     use core_foundation::data::{CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID, CFDataRef};
     use core_foundation::dictionary::{
@@ -164,10 +168,14 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
         static kSecReturnData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
+        static kSecUseAuthenticationUI: CFStringRef;
+        static kSecUseAuthenticationUIFail: CFStringRef;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
     }
 
     const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 
     let service = CFString::new("s-macrdp");
     let account = CFString::new(username);
@@ -175,19 +183,21 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
 
     let mut result: CFTypeRef = ptr::null();
     let status = unsafe {
-        let keys: [*const c_void; 5] = [
+        let keys: [*const c_void; 6] = [
             kSecClass as *const c_void,
             kSecAttrService as *const c_void,
             kSecAttrAccount as *const c_void,
             kSecReturnData as *const c_void,
             kSecMatchLimit as *const c_void,
+            kSecUseAuthenticationUI as *const c_void,
         ];
-        let values: [*const c_void; 5] = [
+        let values: [*const c_void; 6] = [
             kSecClassGenericPassword as *const c_void,
             service.as_concrete_TypeRef() as *const c_void,
             account.as_concrete_TypeRef() as *const c_void,
             return_data.as_concrete_TypeRef() as *const c_void,
             kSecMatchLimitOne as *const c_void,
+            kSecUseAuthenticationUIFail as *const c_void,
         ];
         let query = CFDictionaryCreate(
             kCFAllocatorDefault,
@@ -204,6 +214,21 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
         CFRelease(query as CFTypeRef);
         st
     };
+
+    if status == ERR_SEC_INTERACTION_NOT_ALLOWED || status == ERR_SEC_AUTH_FAILED {
+        if !result.is_null() {
+            unsafe { CFRelease(result) };
+        }
+        tracing::warn!(
+            status,
+            "direct Keychain lookup denied by ACL (re-save password in S' MacRDP Controller to refresh ACL); trying /usr/bin/security fallback"
+        );
+        return read_password_via_security_cli(username).with_context(|| {
+            format!(
+                "keychain entry inaccessible (direct OSStatus {status}; re-save password in S' MacRDP Controller)"
+            )
+        });
+    }
 
     if status != ERR_SEC_SUCCESS {
         if !result.is_null() {
@@ -237,11 +262,46 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
     };
 
     let raw = std::mem::take(&mut *bytes);
-    let mut s = match String::from_utf8(raw) {
+    let s = match String::from_utf8(raw) {
         Ok(s) => Zeroizing::new(s),
         Err(e) => {
             drop(Zeroizing::new(e.into_bytes()));
             return Err(anyhow!("keychain returned non-UTF8 bytes"));
+        }
+    };
+    if s.is_empty() {
+        return Err(anyhow!("keychain entry for s-macrdp is empty"));
+    }
+    Ok(s)
+}
+
+#[cfg(target_os = "macos")]
+fn read_password_via_security_cli(username: &str) -> Result<Zeroizing<String>> {
+    let out = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "s-macrdp",
+            "-a",
+            username,
+            "-w",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("spawn /usr/bin/security")?;
+    let mut stdout = Zeroizing::new(out.stdout);
+    if !out.status.success() {
+        return Err(anyhow!(
+            "/usr/bin/security exited with status {}",
+            out.status
+        ));
+    }
+    let raw = std::mem::take(&mut *stdout);
+    let mut s = match String::from_utf8(raw) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            drop(Zeroizing::new(e.into_bytes()));
+            return Err(anyhow!("/usr/bin/security returned non-UTF8 bytes"));
         }
     };
     if s.ends_with('\n') {
@@ -258,5 +318,7 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn read_password_from_keychain(_username: &str) -> Result<Zeroizing<String>> {
-    Err(anyhow!("keychain credential lookup is only supported on macOS"))
+    Err(anyhow!(
+        "keychain credential lookup is only supported on macOS"
+    ))
 }

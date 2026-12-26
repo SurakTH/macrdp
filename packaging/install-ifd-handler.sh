@@ -48,6 +48,21 @@ OSA
     exit 0
 fi
 
+# Validate optional IFD_VID / IFD_PID strictly up front (before any build or
+# bundle lookup) so malformed input fails fast without side effects.
+if [ -n "${IFD_VID:-}" ]; then
+    [[ "$IFD_VID" =~ ^0x[0-9a-fA-F]{4}$ ]] || {
+        echo "Invalid IFD_VID '$IFD_VID' (expected 0xXXXX hex)" >&2
+        exit 1
+    }
+fi
+if [ -n "${IFD_PID:-}" ]; then
+    [[ "$IFD_PID" =~ ^0x[0-9a-fA-F]{4}$ ]] || {
+        echo "Invalid IFD_PID '$IFD_PID' (expected 0xXXXX hex)" >&2
+        exit 1
+    }
+fi
+
 # 1. Locate the handler bundle: embedded next to this script (DMG/app install),
 #    then the installed app, then a staged build, else build one from the repo.
 SRC=""
@@ -98,8 +113,8 @@ if [ -z "${IFD_VID:-}" ] && [ -z "${IFD_PID:-}" ] && [ -t 0 ] && [ -x "$SELF_DIR
 fi
 
 # 2. Optionally rebind the USB trigger VID/PID (patch a temp copy + re-sign, so
-#    we don't mutate the signed, read-only app resource). Validate strictly as
-#    4-digit 0x-prefixed hex before passing to PlistBuddy.
+#    we don't mutate the signed, read-only app resource). Re-validate in case
+#    interactive select-usb-trigger.sh populated them.
 if [ -n "${IFD_VID:-}" ]; then
     [[ "$IFD_VID" =~ ^0x[0-9a-fA-F]{4}$ ]] || {
         echo "Invalid IFD_VID '$IFD_VID' (expected 0xXXXX hex)" >&2

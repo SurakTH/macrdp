@@ -26,7 +26,8 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use tracing_subscriber::fmt::MakeWriter;
@@ -49,15 +50,16 @@ const ROTATE_ERROR_BACKOFF: Duration = Duration::from_secs(30);
 /// or panic handling can never hang on a wedged disk.
 const FLUSH_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 
-static ACTIVE_SINKS: OnceLock<Mutex<Vec<Arc<LogChannel>>>> = OnceLock::new();
+static ACTIVE_SINKS: OnceLock<Mutex<Vec<Weak<LogChannel>>>> = OnceLock::new();
 
-fn active_sinks() -> &'static Mutex<Vec<Arc<LogChannel>>> {
+fn active_sinks() -> &'static Mutex<Vec<Weak<LogChannel>>> {
     ACTIVE_SINKS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn register_sink(sink: Arc<LogChannel>) {
+fn register_sink(sink: &Arc<LogChannel>) {
     let mut sinks = active_sinks().lock().unwrap_or_else(|e| e.into_inner());
-    sinks.push(sink);
+    sinks.retain(|w| w.strong_count() > 0);
+    sinks.push(Arc::downgrade(sink));
 }
 
 /// Synchronously flush all active background file log sinks (bounded by
@@ -65,8 +67,9 @@ fn register_sink(sink: Arc<LogChannel>) {
 /// `SIGINT`/`SIGTERM` handler immediately before `std::process::exit(0)`.
 pub fn flush_sync() {
     let sinks: Vec<Arc<LogChannel>> = {
-        let guard = active_sinks().lock().unwrap_or_else(|e| e.into_inner());
-        guard.clone()
+        let mut guard = active_sinks().lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.iter().filter_map(Weak::upgrade).collect()
     };
     for sink in sinks {
         sink.flush_sync(FLUSH_SYNC_TIMEOUT);
@@ -255,7 +258,7 @@ fn build_audit_layer(
     std::fs::create_dir_all(&dir)?;
     let max_bytes = env_u64("MACRDP_AUDIT_LOG_MAX_BYTES", DEFAULT_MAX_BYTES);
     let max_files = env_usize("MACRDP_AUDIT_LOG_MAX_FILES", DEFAULT_MAX_FILES);
-    let writer = RotatingWriter::with_base(&dir, base, max_bytes, max_files)?;
+    let writer = RotatingWriter::with_base_format(&dir, base, max_bytes, max_files, true)?;
 
     let layer = tracing_subscriber::fmt::layer()
         .json()
@@ -431,10 +434,11 @@ struct LogChannel {
     not_empty: Condvar,
     flushed_cv: Condvar,
     max_queued: usize,
+    worker_tid: OnceLock<ThreadId>,
 }
 
 impl LogChannel {
-    fn spawn(mut rot: Rotator, max_queued: usize) -> io::Result<Arc<Self>> {
+    fn spawn(mut rot: Rotator, max_queued: usize, json_format: bool) -> io::Result<Arc<Self>> {
         let ch = Arc::new(Self {
             queue: Mutex::new(LogQueue {
                 buf: VecDeque::with_capacity(64),
@@ -446,12 +450,14 @@ impl LogChannel {
             not_empty: Condvar::new(),
             flushed_cv: Condvar::new(),
             max_queued: max_queued.max(1),
+            worker_tid: OnceLock::new(),
         });
         let worker_ch = Arc::clone(&ch);
         let thread_name = format!("macrdp-log-{}", rot.base);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
+                let _ = worker_ch.worker_tid.set(std::thread::current().id());
                 let mut last_flushed = 0u64;
                 loop {
                     let (batch, dropped, target_flush, closed) = {
@@ -472,9 +478,15 @@ impl LogChannel {
                     };
 
                     if dropped > 0 {
-                        let notice = format!(
-                            "[macrdp] dropped {dropped} log event(s) because the log queue was full\n"
-                        );
+                        let notice = if json_format {
+                            format!(
+                                "{{\"level\":\"WARN\",\"target\":\"macrdp::audit\",\"event\":\"log_queue_dropped\",\"dropped\":{dropped}}}\n"
+                            )
+                        } else {
+                            format!(
+                                "[macrdp] dropped {dropped} log event(s) because the log queue was full\n"
+                            )
+                        };
                         let _ = rot.write_all(notice.as_bytes());
                     }
                     for line in batch {
@@ -494,6 +506,7 @@ impl LogChannel {
                     }
                 }
             })?;
+        let _ = ch.worker_tid.set(handle.thread().id());
         Ok(ch)
     }
 
@@ -514,6 +527,11 @@ impl LogChannel {
     }
 
     fn flush_sync(&self, timeout: Duration) {
+        // Avoid self-deadlocking for 500 ms if the panic hook fires on this
+        // sink's own background writer thread.
+        if self.worker_tid.get() == Some(&std::thread::current().id()) {
+            return;
+        }
         let deadline = Instant::now() + timeout;
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
@@ -570,9 +588,19 @@ impl RotatingWriter {
         max_bytes: u64,
         max_files: usize,
     ) -> io::Result<Self> {
+        Self::with_base_format(dir, base, max_bytes, max_files, false)
+    }
+
+    fn with_base_format(
+        dir: &Path,
+        base: String,
+        max_bytes: u64,
+        max_files: usize,
+        json_format: bool,
+    ) -> io::Result<Self> {
         let rot = Rotator::open(dir.to_path_buf(), base, max_bytes, max_files)?;
-        let ch = LogChannel::spawn(rot, MAX_QUEUED_LINES)?;
-        register_sink(Arc::clone(&ch));
+        let ch = LogChannel::spawn(rot, MAX_QUEUED_LINES, json_format)?;
+        register_sink(&ch);
         Ok(Self(ch))
     }
 
@@ -821,7 +849,7 @@ mod tests {
         let dir = unique_dir("drop-count");
         let rot = Rotator::open(dir.clone(), BASE.to_string(), 64 * 1024, 2).unwrap();
         // Hold the queue lock while enqueuing past capacity (2) so drops are deterministic.
-        let ch = LogChannel::spawn(rot, 2).unwrap();
+        let ch = LogChannel::spawn(rot, 2, false).unwrap();
         {
             let mut q = ch.queue.lock().unwrap();
             q.buf.push_back(b"line1\n".to_vec());

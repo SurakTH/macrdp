@@ -163,7 +163,7 @@ struct PerformanceTab: View {
                     } else if availability == .disabled || availability == .unavailable {
                         Button("Show Live Statistics Setting") { model.section = .advanced }
                     }
-                    Text("If a terminal server uses a custom statistics port, set the same port in Advanced. This page reads local telemetry only; it does not change settings or restart the server.")
+                    Text("Live telemetry is read over the server's private local Unix socket (stats.sock; override with MACRDP_STATS_SOCKET). This page reads local telemetry only; it does not change settings or restart the server.")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 if let updated {

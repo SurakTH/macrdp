@@ -225,7 +225,11 @@ struct ConnectionContext {
     conn_id: u64,
     server_handle: GfxServerHandle,
     encoder_worker: Option<EncodeWorker>,
-    setup_failed: Option<(u16, u16, bool)>,
+    /// Tracks recent VideoToolbox setup failure for `(width, height, hevc420)`
+    /// with a retry backoff deadline and consecutive failure count so transient
+    /// init errors recover without a 60 Hz storm, and repeated failures fall
+    /// back to legacy bitmaps instead of permanently blacking out the screen.
+    setup_failed: Option<((u16, u16, bool), Instant, u32)>,
     surface_id: Option<u16>,
     is_ready: bool,
     epoch: Instant,
@@ -2534,10 +2538,18 @@ impl Gfx {
                     self.desktop_size.get()
                 };
                 let setup_key = (width, height, ctx.hevc420);
-                if ctx.setup_failed == Some(setup_key) {
-                    // Already failed for this (dims, codec); avoid a 60 Hz
-                    // VideoToolbox session creation storm.
-                    return Ok(Deferred);
+                if let Some((failed_key, retry_at, failures)) = ctx.setup_failed {
+                    if failed_key == setup_key {
+                        if failures >= 3 {
+                            // Repeated VideoToolbox setup failures for this
+                            // mode: fall back to legacy bitmaps rather than
+                            // leaving the session permanently black.
+                            return Ok(Inactive);
+                        }
+                        if Instant::now() < retry_at {
+                            return Ok(Deferred);
+                        }
+                    }
                 }
                 let conn_id = ctx.conn_id;
                 let hevc420 = ctx.hevc420;
@@ -2824,8 +2836,7 @@ impl Gfx {
             let watch_tcp = ctx.encoder_worker.as_ref().is_some_and(|w| w.is_avc420)
                 && self.tcp_max_frame_lag > 0
                 && !self.egfx_on_udp.load(Ordering::Relaxed);
-            if watch_tcp && ctx.tcp_dispatch.is_stalled(TCP_DISPATCH_STALL) {
-                ctx.tcp_dispatch.mark_capture_deferred();
+            if watch_tcp && ctx.tcp_dispatch.defer_if_stalled(TCP_DISPATCH_STALL) {
                 if let Some(stats) = crate::stats::global() {
                     stats.encode_tcp_write_stall.fetch_add(1, Ordering::Relaxed);
                     stats
@@ -3390,7 +3401,16 @@ impl Gfx {
                     .as_mut()
                     .filter(|c| c.conn_id == conn_id)
                 {
-                    ctx.setup_failed = Some((width, height, hevc420));
+                    let setup_key = (width, height, hevc420);
+                    let prev_failures = ctx
+                        .setup_failed
+                        .filter(|(k, _, _)| *k == setup_key)
+                        .map_or(0, |(_, _, n)| n);
+                    ctx.setup_failed = Some((
+                        setup_key,
+                        Instant::now() + Duration::from_secs(3),
+                        prev_failures.saturating_add(1),
+                    ));
                 }
                 return Err(error);
             }
@@ -3398,9 +3418,17 @@ impl Gfx {
 
         let mut guard = self.ctx.lock().unwrap();
         let Some(ctx) = guard.as_mut().filter(|c| {
+            let expected_dims = if c.surface_id.is_some() {
+                c.dims
+            } else {
+                self.desktop_size.get()
+            };
+            let current_avc444 = !hevc420 && self.avc444_enabled && c.client_supports_avc444;
             c.conn_id == conn_id
                 && c.is_ready
                 && c.hevc420 == hevc420
+                && current_avc444 == use_avc444
+                && expected_dims == (width, height)
                 && (c.surface_id.is_none() || c.encoder_worker.is_none())
         }) else {
             return Ok(false);
@@ -3853,7 +3881,8 @@ impl Gfx {
                     }
                 }
                 None => {
-                    let (bitmap, payload_len) = avc420_bitmap_payload(f, &regions, self.wire_format);
+                    let (bitmap, payload_len) =
+                        avc420_bitmap_payload(f, &regions, self.wire_format);
                     PreparedFrame::Avc420 {
                         bitmap,
                         payload_len,
@@ -3992,64 +4021,90 @@ impl Gfx {
 
 /// Lock-free TCP dispatch probe state shared between the capture hot path,
 /// the `egfx-ship` thread, and the single persistent probe worker task.
+struct TcpDispatchInner {
+    pending_started: Option<Instant>,
+    capture_deferred: bool,
+    retired: bool,
+}
+
+/// Leaf-locked TCP dispatch probe state (never nested with `ctx.lock()`).
+/// Holding `pending_started` and `capture_deferred` under one tiny leaf mutex
+/// makes stall-detection + defer-marking atomic against probe completion, so
+/// `resumed.notify_one()` can never be lost and timestamps before any epoch
+/// are never clamped.
 struct TcpDispatchState {
-    epoch: Instant,
-    /// Nanoseconds since `epoch` (+1 so 0 means idle / no probe in flight).
-    pending_started_ns: AtomicU64,
-    capture_deferred: AtomicBool,
-    retired: AtomicBool,
+    inner: Mutex<TcpDispatchInner>,
     resumed: tokio::sync::Notify,
 }
 
 impl TcpDispatchState {
     fn new() -> Self {
         Self {
-            epoch: Instant::now(),
-            pending_started_ns: AtomicU64::new(0),
-            capture_deferred: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
+            inner: Mutex::new(TcpDispatchInner {
+                pending_started: None,
+                capture_deferred: false,
+                retired: false,
+            }),
             resumed: tokio::sync::Notify::new(),
         }
     }
 
-    fn encode_instant(&self, at: Instant) -> u64 {
-        let ns = at
-            .checked_duration_since(self.epoch)
-            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX - 1));
-        ns.saturating_add(1)
-    }
-
     fn mark_started(&self, start: Instant) {
-        self.capture_deferred.store(false, Ordering::Relaxed);
-        self.pending_started_ns
-            .store(self.encode_instant(start), Ordering::Release);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.capture_deferred = false;
+        inner.pending_started = Some(start);
     }
 
-    fn is_stalled(&self, threshold: Duration) -> bool {
-        let started = self.pending_started_ns.load(Ordering::Acquire);
-        if started == 0 {
-            return false;
+    fn clear_pending(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.pending_started = None;
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_started
+            .is_some()
+    }
+
+    fn defer_if_stalled(&self, threshold: Duration) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .pending_started
+            .is_some_and(|started| started.elapsed() >= threshold)
+        {
+            inner.capture_deferred = true;
+            true
+        } else {
+            false
         }
-        let now_ns = self.encode_instant(Instant::now());
-        let elapsed_ns = now_ns.saturating_sub(started);
-        elapsed_ns >= u64::try_from(threshold.as_nanos()).unwrap_or(u64::MAX)
-    }
-
-    fn mark_capture_deferred(&self) {
-        self.capture_deferred.store(true, Ordering::Release);
     }
 
     fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
-        self.pending_started_ns.store(0, Ordering::Release);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retired = true;
+        inner.pending_started = None;
+        if inner.capture_deferred {
+            inner.capture_deferred = false;
+            drop(inner);
+            self.resumed.notify_one();
+        }
     }
 
     fn finish(&self, dispatched: bool, on_udp: &AtomicBool) -> bool {
-        self.pending_started_ns.store(0, Ordering::Release);
-        let active = dispatched
-            && !self.retired.load(Ordering::Acquire)
-            && !on_udp.load(Ordering::Relaxed);
-        if active && self.capture_deferred.swap(false, Ordering::AcqRel) {
+        let (active, should_notify) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending_started = None;
+            let active = dispatched && !inner.retired && !on_udp.load(Ordering::Relaxed);
+            let should_notify = active && inner.capture_deferred;
+            if should_notify {
+                inner.capture_deferred = false;
+            }
+            (active, should_notify)
+        };
+        if should_notify {
             self.resumed.notify_one();
         }
         active
@@ -4126,7 +4181,7 @@ impl TcpDispatchProbe {
         self.in_flight.store(true, Ordering::Release);
         self.state.mark_started(start);
         if self.tx.try_send((start, response)).is_err() {
-            self.state.pending_started_ns.store(0, Ordering::Release);
+            self.state.clear_pending();
             self.in_flight.store(false, Ordering::Release);
         }
     }
@@ -7748,7 +7803,7 @@ mod tests {
             };
             assert_eq!(stats.tcp_dispatch.sample_count(), u64::from(retire_surface));
             assert!(probe.sample_start(&gfx.egfx_on_udp).is_none());
-            assert_ne!(tcp_state.pending_started_ns.load(Ordering::Acquire), 0);
+            assert!(tcp_state.is_pending());
             if retire_surface {
                 gfx.reset_for_live_resize();
             }
@@ -7767,7 +7822,7 @@ mod tests {
                 assert!(probe.sample_start(&gfx.egfx_on_udp).is_some());
                 probe.watch_tcp = false;
                 assert!(probe.sample_start(&gfx.egfx_on_udp).is_none());
-                assert_eq!(tcp_state.pending_started_ns.load(Ordering::Acquire), 0);
+                assert!(!tcp_state.is_pending());
             }
         }
     }
@@ -7787,7 +7842,9 @@ mod tests {
     async fn assert_stalled_tcp_resumes_capture(
         codec: crate::videotoolbox::PictureCodec,
     ) -> anyhow::Result<()> {
-        use super::{EncodeWorker, FrameSubmission, TcpDispatchProbe, VideoEncoder, TCP_DISPATCH_STALL};
+        use super::{
+            EncodeWorker, FrameSubmission, TcpDispatchProbe, VideoEncoder, TCP_DISPATCH_STALL,
+        };
         use screencapturekit::cv::CVPixelBuffer;
 
         let mut gfx = gfx_with_context();
@@ -7863,10 +7920,9 @@ mod tests {
             assert_eq!(ctx.submitted.load(Ordering::Relaxed), 1);
             assert!(!ctx.need_keyframe);
         }
-        let encoded = tokio::task::spawn_blocking(move || {
-            out_rx.recv_timeout(Duration::from_secs(2))
-        })
-        .await??;
+        let encoded =
+            tokio::task::spawn_blocking(move || out_rx.recv_timeout(Duration::from_secs(2)))
+                .await??;
         let super::EncodeOutput::Picture(frame) = encoded else {
             panic!("expected encoded keyframe picture");
         };
@@ -7970,7 +8026,10 @@ mod tests {
         let guard = gfx.ctx.lock().unwrap();
         let ctx = guard.as_ref().unwrap();
         assert_eq!(clocks(ctx), [started; 11]);
-        assert_eq!(ctx.surface_id, None, "H.264 surface must reset on re-advertise");
+        assert_eq!(
+            ctx.surface_id, None,
+            "H.264 surface must reset on re-advertise"
+        );
         assert!(ctx.need_keyframe);
     }
 

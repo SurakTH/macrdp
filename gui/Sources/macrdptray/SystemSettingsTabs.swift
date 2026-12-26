@@ -190,8 +190,6 @@ struct AdvancedTab: View {
             }
             Section("Diagnostics") {
                 Toggle("Live statistics endpoint", isOn: model.boolBinding("STATS_ENDPOINT"))
-                TextField("Statistics port", text: model.stringBinding("STATS_PORT"), prompt: Text("40245"))
-                    .disabled(!model.bool("STATS_ENDPOINT"))
                 Text("Lets the Status and Performance tabs read live video bitrate, link RTT and frame-rate "
                     + "over a private owner-only Unix socket (stats.sock), read-only with no disk writes. "
                     + "Takes effect after Apply.")

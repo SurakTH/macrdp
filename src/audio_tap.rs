@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn macrdp_audio_tap_open(error: *mut i32) -> *mut c_void;
     fn macrdp_audio_tap_close(tap: *mut c_void);
     fn macrdp_audio_tap_notify_fd(tap: *mut c_void) -> i32;
+    fn macrdp_audio_tap_clear_signal(tap: *mut c_void);
     fn macrdp_audio_tap_output_running() -> bool;
     fn macrdp_audio_tap_read(
         tap: *mut c_void,
@@ -48,7 +49,7 @@ impl CoreAudioTap {
                 // `AsyncFd` is dropped and deregistered from the reactor.
                 unsafe {
                     let owned = OwnedFd::from_raw_fd(dup_fd);
-                    AsyncFd::register(owned).ok()
+                    AsyncFd::register_with_interest(owned, tokio::io::Interest::READABLE).ok()
                 }
             } else {
                 None
@@ -124,21 +125,59 @@ impl CoreAudioTap {
             }
             // Event-driven wakeup via the non-blocking pipe signalled by
             // `receiveAudio`, bounded by `next_silence_at` (zero 500 Hz polling).
+            // Clear `pipeSignaled` (SeqCst) and re-check the ring once before
+            // sleeping so a concurrent callback cannot lose a wakeup.
             if let Some(ref notify) = self.notify_fd {
+                unsafe { macrdp_audio_tap_clear_signal(self.native.as_ptr()) };
+                let recheck = unsafe {
+                    macrdp_audio_tap_read(
+                        self.native.as_ptr(),
+                        self.left_scratch.as_mut_ptr(),
+                        self.right_scratch.as_mut_ptr(),
+                        MAX_FRAMES as u32,
+                        &mut age_nanos,
+                    )
+                } as usize;
+                if recheck != 0 {
+                    let now = Instant::now();
+                    self.next_silence_at = now + Duration::from_millis(25);
+                    self.last_health_check = now;
+                    self.missing_while_playing = false;
+                    if let Some(stats) = stats {
+                        if age_nanos <= Duration::from_secs(10).as_nanos() as u64 {
+                            stats
+                                .audio_capture_age
+                                .record(Duration::from_nanos(age_nanos));
+                        }
+                    }
+                    return Some((
+                        self.left_scratch[..recheck].to_vec(),
+                        self.right_scratch[..recheck].to_vec(),
+                    ));
+                }
                 if let Ok(Ok(mut guard)) =
                     tokio::time::timeout_at(self.next_silence_at.into(), notify.readable()).await
                 {
                     let fd = notify.get_ref().as_raw_fd();
                     let mut drain = [0u8; 64];
                     loop {
-                        let n = unsafe {
-                            libc::read(fd, drain.as_mut_ptr().cast(), drain.len())
-                        };
-                        if n <= 0 {
+                        let n = unsafe { libc::read(fd, drain.as_mut_ptr().cast(), drain.len()) };
+                        if n > 0 {
+                            continue;
+                        }
+                        if n == 0 {
+                            guard.clear_ready();
                             break;
                         }
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            guard.clear_ready();
+                        }
+                        break;
                     }
-                    guard.clear_ready();
                 }
             } else {
                 tokio::time::sleep(Duration::from_millis(2)).await;

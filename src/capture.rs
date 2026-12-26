@@ -530,9 +530,7 @@ fn adopt_client_size(
     current: (u16, u16),
     client: DesktopSize,
 ) -> Option<DesktopSize> {
-    if !auto_size
-        || !(200..=8192).contains(&client.width)
-        || !(200..=8192).contains(&client.height)
+    if !auto_size || !(200..=8192).contains(&client.width) || !(200..=8192).contains(&client.height)
     {
         return None;
     }
@@ -2270,11 +2268,6 @@ mod macos {
                                 continue;
                             }
                         } else {
-                            if self.was_suppressed {
-                                // Discard any pre-minimize samples still queued
-                                // so the resume IDR encodes fresh desktop pixels.
-                                self.stream.drain_samples();
-                            }
                             self.suppressed_since = None;
                         }
                     }

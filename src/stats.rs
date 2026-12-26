@@ -372,7 +372,9 @@ pub fn shutdown_cleanup() {
 
 /// Default Unix domain socket path for live telemetry:
 /// `MACRDP_STATS_SOCKET` if explicitly set, else
-/// `~/Library/Application Support/s-macrdp/stats.sock`.
+/// `~/Library/Application Support/s-macrdp/stats.sock` (falling back to a
+/// per-user `0700` subdirectory under `temp_dir()` when `$HOME` is unset or
+/// the path would exceed macOS's 104-byte `sun_path` limit).
 pub fn default_socket_path() -> PathBuf {
     if let Some(p) = std::env::var_os("MACRDP_STATS_SOCKET").filter(|s| !s.is_empty()) {
         return PathBuf::from(p);
@@ -384,7 +386,16 @@ pub fn default_socket_path() -> PathBuf {
             return p;
         }
     }
-    std::env::temp_dir().join("s-macrdp-stats.sock")
+    // SAFETY: geteuid cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let candidate = std::env::temp_dir()
+        .join(format!("macrdp-stats-{uid}"))
+        .join("stats.sock");
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        PathBuf::from(format!("/tmp/macrdp-stats-{uid}/stats.sock"))
+    }
 }
 
 /// Ensure the parent directory exists as a non-symlink `0700` dir owned by
@@ -392,10 +403,22 @@ pub fn default_socket_path() -> PathBuf {
 fn prepare_socket_path(sock_path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     let parent = sock_path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket path has no parent")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path has no parent",
+        )
     })?;
     if !parent.exists() {
-        std::fs::create_dir_all(parent)?;
+        if let Some(grandparent) = parent.parent() {
+            if !grandparent.as_os_str().is_empty() && !grandparent.exists() {
+                std::fs::create_dir_all(grandparent)?;
+            }
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
     let dir_meta = std::fs::symlink_metadata(parent)?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
@@ -414,9 +437,8 @@ fn prepare_socket_path(sock_path: &Path) -> std::io::Result<()> {
     }
     if dir_meta.permissions().mode() & 0o777 != 0o700 {
         // Keep the directory owner-only so other local users cannot connect.
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
-    let _ = std::fs::DirBuilder::new().mode(0o700);
     if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
         if meta.file_type().is_socket() && meta.uid() == my_uid {
             std::fs::remove_file(sock_path)?;

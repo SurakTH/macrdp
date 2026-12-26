@@ -208,7 +208,12 @@ impl AacEncoder {
             if num_packets == 0 {
                 break;
             }
-            let start = usize::try_from(pkt_desc.m_start_offset).unwrap_or(0);
+            let Ok(start) = usize::try_from(pkt_desc.m_start_offset) else {
+                bail!(
+                    "AudioConverter returned negative start offset ({})",
+                    pkt_desc.m_start_offset
+                );
+            };
             let size = pkt_desc.m_data_byte_size as usize;
             let size = if size == 0 {
                 buffer_list.m_buffers[0].m_data_byte_size as usize

@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -20,7 +21,14 @@ def default_socket_path():
     env_path = os.environ.get("MACRDP_STATS_SOCKET", "").strip()
     if env_path:
         return Path(env_path)
-    return Path.home() / "Library" / "Application Support" / "s-macrdp" / "stats.sock"
+    primary = Path.home() / "Library" / "Application Support" / "s-macrdp" / "stats.sock"
+    if len(str(primary).encode("utf-8")) < 100:
+        return primary
+    uid = os.geteuid()
+    fallback = Path(tempfile.gettempdir()) / f"macrdp-stats-{uid}" / "stats.sock"
+    if len(str(fallback).encode("utf-8")) < 100:
+        return fallback
+    return Path(f"/tmp/macrdp-stats-{uid}/stats.sock")
 
 
 def read_snapshot(sock_path):

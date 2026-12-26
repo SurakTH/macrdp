@@ -72,10 +72,7 @@ const MACRDP_CAMERA_DEVICE_UID: &str = "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F0";
 /// (`decode.rs`) — the Phase-2b path that produces `CVPixelBuffer`s for Phase 3.
 #[cfg(target_os = "macos")]
 struct CameraDecodeWorker {
-    queue: std::sync::Arc<(
-        std::sync::Mutex<CameraDecodeQueue>,
-        std::sync::Condvar,
-    )>,
+    queue: std::sync::Arc<(std::sync::Mutex<CameraDecodeQueue>, std::sync::Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -115,6 +112,11 @@ impl CameraDecodeWorker {
                     Ok(d) => d,
                     Err(e) => {
                         tracing::warn!(error = %e, "camera: VideoToolbox decoder init failed");
+                        let (lock, _) = &*worker_queue;
+                        if let Ok(mut q) = lock.lock() {
+                            q.closed = true;
+                            q.frames.clear();
+                        }
                         return;
                     }
                 };

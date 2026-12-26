@@ -72,6 +72,8 @@ struct Node {
     size: u64,
     /// Parent's fileid, for `..` resolution (root is its own parent).
     parent: fileid3,
+    /// Monotonic access tick for LRU eviction when the cache reaches capacity.
+    last_access: u64,
 }
 
 /// Bidirectional path↔fileid map. NFS addresses everything by an opaque u64
@@ -79,6 +81,7 @@ struct Node {
 /// stable id and remembers its metadata so `getattr` needn't re-stat.
 struct FsCache {
     next_id: fileid3,
+    access_tick: u64,
     id_to_node: HashMap<fileid3, Node>,
     path_to_id: HashMap<String, fileid3>,
 }
@@ -94,32 +97,49 @@ impl FsCache {
                 is_dir: true,
                 size: 0,
                 parent: ROOT_ID,
+                last_access: 0,
             },
         );
         path_to_id.insert("\\".to_owned(), ROOT_ID);
         Self {
             next_id: ROOT_ID + 1,
+            access_tick: 1,
             id_to_node,
             path_to_id,
         }
     }
 
+    fn touch(&mut self, id: fileid3) {
+        self.access_tick = self.access_tick.saturating_add(1);
+        let tick = self.access_tick;
+        if let Some(n) = self.id_to_node.get_mut(&id) {
+            n.last_access = tick;
+        }
+    }
+
     /// Intern `path` (a child of `parent`), returning its stable fileid. Refreshes
     /// the cached size/kind if the path is already known. Enforces
-    /// [`MAX_CACHE_ENTRIES`] by evicting oldest leaf file entries when full.
+    /// [`MAX_CACHE_ENTRIES`] by evicting least-recently-used leaf entries when full,
+    /// never evicting `parent`.
     fn intern(&mut self, parent: fileid3, path: &str, is_dir: bool, size: u64) -> fileid3 {
+        self.touch(parent);
         if let Some(&id) = self.path_to_id.get(path) {
+            self.access_tick = self.access_tick.saturating_add(1);
+            let tick = self.access_tick;
             if let Some(n) = self.id_to_node.get_mut(&id) {
                 n.is_dir = is_dir;
                 n.size = size;
+                n.last_access = tick;
             }
             return id;
         }
         if self.id_to_node.len() >= MAX_CACHE_ENTRIES {
-            self.evict_leaves(MAX_CACHE_ENTRIES / 4);
+            self.evict_leaves(MAX_CACHE_ENTRIES / 4, parent);
         }
         let id = self.next_id;
         self.next_id += 1;
+        self.access_tick = self.access_tick.saturating_add(1);
+        let tick = self.access_tick;
         self.id_to_node.insert(
             id,
             Node {
@@ -127,43 +147,42 @@ impl FsCache {
                 is_dir,
                 size,
                 parent,
+                last_access: tick,
             },
         );
         self.path_to_id.insert(path.to_owned(), id);
         id
     }
 
-    /// Evict up to `target` oldest non-directory leaf entries (and if still at
-    /// capacity, empty non-root directories) to bound memory usage.
-    fn evict_leaves(&mut self, target: usize) {
-        let mut victims: Vec<fileid3> = self
+    /// Evict up to `target` least-recently-used non-directory leaf entries (and
+    /// if still at capacity, empty non-root directories), never evicting
+    /// `protect` (the live parent directory currently being interned).
+    fn evict_leaves(&mut self, target: usize, protect: fileid3) {
+        let mut victims: Vec<(u64, fileid3)> = self
             .id_to_node
             .iter()
-            .filter(|(&id, n)| id != ROOT_ID && !n.is_dir)
-            .map(|(&id, _)| id)
+            .filter(|(&id, n)| id != ROOT_ID && id != protect && !n.is_dir)
+            .map(|(&id, n)| (n.last_access, id))
             .collect();
         victims.sort_unstable();
         let mut removed = 0usize;
-        for id in victims.into_iter().take(target) {
+        for (_, id) in victims.into_iter().take(target) {
             self.forget(id);
             removed += 1;
         }
         if removed < target {
             // Fall back to evicting non-root directories that currently have no
-            // cached children.
-            let parents: std::collections::HashSet<fileid3> = self
-                .id_to_node
-                .values()
-                .map(|n| n.parent)
-                .collect();
-            let mut dir_victims: Vec<fileid3> = self
+            // cached children (excluding `protect`).
+            let parents: std::collections::HashSet<fileid3> =
+                self.id_to_node.values().map(|n| n.parent).collect();
+            let mut dir_victims: Vec<(u64, fileid3)> = self
                 .id_to_node
                 .iter()
-                .filter(|(&id, _)| id != ROOT_ID && !parents.contains(&id))
-                .map(|(&id, _)| id)
+                .filter(|(&id, _)| id != ROOT_ID && id != protect && !parents.contains(&id))
+                .map(|(&id, n)| (n.last_access, id))
                 .collect();
             dir_victims.sort_unstable();
-            for id in dir_victims.into_iter().take(target - removed) {
+            for (_, id) in dir_victims.into_iter().take(target - removed) {
                 self.forget(id);
             }
         }
@@ -1106,10 +1125,7 @@ fn run_mount(port: u16, mountpoint: &Path) -> bool {
         "nolocks,vers=3,tcp,rsize=262144,wsize=262144,readahead=4,port={port},mountport={port},actimeo=5,deadtimeout={DEAD_TIMEOUT_SECS}"
     );
     let mut cmd = std::process::Command::new("/sbin/mount_nfs");
-    cmd.arg("-o")
-        .arg(&opts)
-        .arg("localhost:/")
-        .arg(mountpoint);
+    cmd.arg("-o").arg(&opts).arg("localhost:/").arg(mountpoint);
     match run_with_timeout(cmd, MOUNT_TIMEOUT) {
         Ok(out) if out.status.success() => true,
         Ok(out) => {

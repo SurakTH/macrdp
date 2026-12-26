@@ -27,6 +27,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <math.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -100,13 +101,13 @@ static UInt32 gIOClientsRunning = 0;   // # of StartIO not yet balanced by StopI
 static Boolean gDeviceRunning = false;
 
 // Host-clock anchor for GetZeroTimeStamp (set on the first StartIO).
-// Protected by a lock-free seqlock (`gClockSeq`: odd while updating) so the
+// Protected by a C11-race-free seqlock (`gClockSeq`: odd while updating) so the
 // real-time GetZeroTimeStamp thread reads a consistent (anchor, seed) snapshot
 // without taking `gStateMutex`.
 static _Atomic uint32_t gClockSeq = 0;
-static UInt64 gAnchorHostTime = 0;
+static _Atomic UInt64 gAnchorHostTime = 0;
 static Float64 gHostTicksPerFrame = 0.0;
-static UInt64 gClockSeed = 1;
+static _Atomic UInt64 gClockSeed = 1;
 
 // Shared-memory feed from macrdp. The mapping is managed entirely off the
 // real-time IO thread by a 1 s timer on gFeedQueue (feed_tick), which is
@@ -878,11 +879,15 @@ static OSStatus MacRDPMic_StartIO(AudioServerPlugInDriverRef inDriver, AudioObje
     }
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientsRunning == 0) {
-        // Seqlock write: odd sequence while updating (gAnchorHostTime, gClockSeed).
+        // Compute anchor time BEFORE entering the odd seqlock window so the
+        // RT reader spin window stays a handful of instructions.
+        UInt64 nowAnchor = mach_absolute_time();
         uint32_t seq = atomic_load_explicit(&gClockSeq, memory_order_relaxed);
-        atomic_store_explicit(&gClockSeq, seq + 1, memory_order_release);
-        gAnchorHostTime = mach_absolute_time();
-        gClockSeed++;
+        UInt64 prevSeed = atomic_load_explicit(&gClockSeed, memory_order_relaxed);
+        atomic_store_explicit(&gClockSeq, seq + 1, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&gAnchorHostTime, nowAnchor, memory_order_relaxed);
+        atomic_store_explicit(&gClockSeed, prevSeed + 1, memory_order_relaxed);
         atomic_store_explicit(&gClockSeq, seq + 2, memory_order_release);
         gDeviceRunning = true;
         // Resume the feed timer and look for the feed immediately.
@@ -924,10 +929,11 @@ static OSStatus MacRDPMic_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, 
     for (;;) {
         uint32_t s1 = atomic_load_explicit(&gClockSeq, memory_order_acquire);
         if ((s1 & 1u) != 0) {
+            sched_yield();
             continue;
         }
-        anchor = gAnchorHostTime;
-        seed = gClockSeed;
+        anchor = atomic_load_explicit(&gAnchorHostTime, memory_order_relaxed);
+        seed = atomic_load_explicit(&gClockSeed, memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         uint32_t s2 = atomic_load_explicit(&gClockSeq, memory_order_relaxed);
         if (s1 == s2) {

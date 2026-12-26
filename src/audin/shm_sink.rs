@@ -322,18 +322,20 @@ impl AudinSampleSink for SharedMemSink {
         let Some(segment) = &self.segment else {
             return;
         };
-        // 16-bit PCM only. Other depths need a converter — log once.
-        if self.src_bits != 16 {
+        // 16-bit mono or stereo PCM only. Other depths/channel counts need a
+        // converter — log once and drop rather than miscomputing frame stride.
+        if self.src_bits != 16 || (self.src_channels != 1 && self.src_channels != 2) {
             if !self.logged_unsupported {
                 warn!(
                     bits = self.src_bits,
-                    "mic feed: only 16-bit PCM is handled — dropping"
+                    channels = self.src_channels,
+                    "mic feed: only 16-bit mono/stereo PCM is handled — dropping"
                 );
                 self.logged_unsupported = true;
             }
             return;
         }
-        let src_ch = (self.src_channels as usize).min(2);
+        let src_ch = self.src_channels as usize;
         let bytes_per_frame = 2 * src_ch;
         if data.is_empty() {
             return;

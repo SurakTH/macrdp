@@ -264,6 +264,7 @@ struct StatusView: View {
             }
         }
         refreshing = false
+        guard !Task.isCancelled else { return }
         let (s, c, l, target, credential, permissions, hasPassword, ver) = snapshot
         versionInfo = ver
         credentialStatus = credential

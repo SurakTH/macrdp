@@ -508,8 +508,10 @@ extension AppController {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { IPv4Address($0) != nil }
         let preferred = clients.lazy.compactMap { self.localLANAddress(to: $0) }.first
-        let resolved = "\(preferred ?? localLANAddress() ?? "<Mac LAN IP>"):\(port)"
-        storeCachedConnectionTarget(resolved, forKey: cacheKey)
+        let lanIP = preferred ?? localLANAddress()
+        let resolved = "\(lanIP ?? "<Mac LAN IP>"):\(port)"
+        // Avoid caching transient "<Mac LAN IP>" fallback for 30 s right after wake/Wi-Fi join.
+        storeCachedConnectionTarget(resolved, forKey: cacheKey, ttl: lanIP == nil ? 2 : 30)
         return resolved
     }
 
@@ -574,16 +576,30 @@ extension AppController {
     }
 
     /// Live H.264/HEVC telemetry read directly in-process over the server's
-    /// owner-only (`0600`) `AF_UNIX` socket (`~/Library/Application Support/s-macrdp/stats.sock`),
+    /// owner-only (`0600`) `AF_UNIX` socket (`~/Library/Application Support/s-macrdp/stats.sock`,
+    /// or per-user `$TMPDIR/macrdp-stats-<uid>/stats.sock` when `$HOME` is long),
     /// eliminating `/bin/bash` + `nc` subprocess spawns and loopback TCP exposure.
     func liveStats() -> LiveStats? {
-        let sockPath = ProcessInfo.processInfo.environment["MACRDP_STATS_SOCKET"]
-            .flatMap { $0.isEmpty ? nil : $0 }
-            ?? configURL.deletingLastPathComponent().appendingPathComponent("stats.sock").path
+        let sockPath = defaultStatsSocketPath()
         guard let data = readUnixSocketOnce(path: sockPath, maxBytes: 64 * 1024, timeoutSecs: 1) else {
             return nil
         }
         return LiveStats.decode(data)
+    }
+
+    private func defaultStatsSocketPath() -> String {
+        if let env = ProcessInfo.processInfo.environment["MACRDP_STATS_SOCKET"], !env.isEmpty {
+            return env
+        }
+        let primary = configURL.deletingLastPathComponent().appendingPathComponent("stats.sock").path
+        if primary.utf8.count < 100 {
+            return primary
+        }
+        let uid = geteuid()
+        let fallback = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macrdp-stats-\(uid)")
+            .appendingPathComponent("stats.sock").path
+        return fallback.utf8.count < 100 ? fallback : "/tmp/macrdp-stats-\(uid)/stats.sock"
     }
 
     private func readUnixSocketOnce(path: String, maxBytes: Int, timeoutSecs: Int) -> Data? {

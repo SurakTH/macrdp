@@ -134,15 +134,24 @@ const USB_DESCRIPTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 static PRESENTED_DEVICES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Claim the presenting slot for hardware-identity `key`. Returns `true` if this
-/// call won it (present the device), `false` if another announce already holds it
-/// or the global controller cap has been reached.
-fn claim_device(key: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimOutcome {
+    Claimed,
+    Duplicate,
+    CapReached,
+}
+
+/// Claim the presenting slot for hardware-identity `key`.
+fn claim_device(key: &str) -> ClaimOutcome {
     let mut set = PRESENTED_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
-    if set.contains(key) || set.len() >= MAX_USB_CONTROLLERS {
-        return false;
+    if set.contains(key) {
+        return ClaimOutcome::Duplicate;
     }
-    set.insert(key.to_owned())
+    if set.len() >= MAX_USB_CONTROLLERS {
+        return ClaimOutcome::CapReached;
+    }
+    set.insert(key.to_owned());
+    ClaimOutcome::Claimed
 }
 
 /// Release the presenting slot for `key` (its controller went away).
@@ -167,33 +176,44 @@ fn drive_device(handle: UsbHandle) {
         // hardware identity, which only the descriptor carries (the client's instance
         // id varies per announce — see PRESENTED_DEVICES). Bounded with a timeout so
         // a stalling peer cannot leak tasks.
-        let desc = match tokio::time::timeout(USB_DESCRIPTOR_TIMEOUT, handle.device_descriptor())
-            .await
-        {
-            Ok(Ok(d)) => d,
-            Ok(Err(e)) => {
-                warn!(error = %e, "USB redirection: device-descriptor fetch failed");
-                return;
-            }
-            Err(_) => {
-                warn!(
-                    timeout = ?USB_DESCRIPTOR_TIMEOUT,
-                    "USB redirection: device-descriptor fetch timed out"
-                );
-                return;
-            }
-        };
+        let desc =
+            match tokio::time::timeout(USB_DESCRIPTOR_TIMEOUT, handle.device_descriptor()).await {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => {
+                    warn!(error = %e, "USB redirection: device-descriptor fetch failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!(
+                        timeout = ?USB_DESCRIPTOR_TIMEOUT,
+                        "USB redirection: device-descriptor fetch timed out"
+                    );
+                    return;
+                }
+            };
         let key = format!(
             "{:04x}:{:04x}:{:04x}",
             desc.vendor_id, desc.product_id, desc.device_release
         );
-        if !claim_device(&key) {
-            info!(
-                identity = %key,
-                instance_id = %handle.device_instance_id(),
-                "USB redirection: device already presented (another announce of the same hardware) — skipping duplicate"
-            );
-            return;
+        match claim_device(&key) {
+            ClaimOutcome::Claimed => {}
+            ClaimOutcome::Duplicate => {
+                info!(
+                    identity = %key,
+                    instance_id = %handle.device_instance_id(),
+                    "USB redirection: device already presented (another announce of the same hardware) — skipping duplicate"
+                );
+                return;
+            }
+            ClaimOutcome::CapReached => {
+                warn!(
+                    identity = %key,
+                    instance_id = %handle.device_instance_id(),
+                    cap = MAX_USB_CONTROLLERS,
+                    "USB redirection: simultaneous controller cap reached — ignoring additional device"
+                );
+                return;
+            }
         }
         info!(
             vid = format_args!("{:#06x}", desc.vendor_id),
@@ -702,7 +722,7 @@ pub use imp::run_spike;
 
 #[cfg(test)]
 mod tests {
-    use super::{claim_device, release_device};
+    use super::{claim_device, release_device, ClaimOutcome};
 
     // The dedup registry is a process-wide static shared across tests, so each
     // test uses its own unique hardware-identity keys to stay ordering-independent.
@@ -710,14 +730,16 @@ mod tests {
     #[test]
     fn claims_once_then_releases() {
         let id = "2174:2100:0100-claims-once";
-        assert!(claim_device(id), "first claim wins");
-        assert!(
-            !claim_device(id),
+        assert_eq!(claim_device(id), ClaimOutcome::Claimed, "first claim wins");
+        assert_eq!(
+            claim_device(id),
+            ClaimOutcome::Duplicate,
             "second announce of the same hardware is skipped"
         );
         release_device(id);
-        assert!(
+        assert_eq!(
             claim_device(id),
+            ClaimOutcome::Claimed,
             "claimable again after its controller released (genuine reset re-add)"
         );
         release_device(id);
@@ -727,8 +749,12 @@ mod tests {
     fn distinct_devices_are_independent() {
         let a = "2174:2100:0100-distinct-a";
         let b = "0781:5583:0010-distinct-b";
-        assert!(claim_device(a));
-        assert!(claim_device(b), "a different device presents independently");
+        assert_eq!(claim_device(a), ClaimOutcome::Claimed);
+        assert_eq!(
+            claim_device(b),
+            ClaimOutcome::Claimed,
+            "a different device presents independently"
+        );
         release_device(a);
         release_device(b);
     }

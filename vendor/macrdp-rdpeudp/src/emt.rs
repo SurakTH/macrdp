@@ -273,7 +273,8 @@ pub fn encode_tunnel_data(higher_layer_data: &[u8]) -> Vec<u8> {
     }
     let max_chunk = usize::from(u16::MAX);
     let chunks = higher_layer_data.len().div_ceil(max_chunk);
-    let mut out = Vec::with_capacity(higher_layer_data.len() + chunks * TunnelHeader::FIXED_PART_SIZE);
+    let mut out =
+        Vec::with_capacity(higher_layer_data.len() + chunks * TunnelHeader::FIXED_PART_SIZE);
     for chunk in higher_layer_data.chunks(max_chunk) {
         let mut hdr = [0u8; TunnelHeader::FIXED_PART_SIZE];
         let mut dst = WriteCursor::new(&mut hdr);
@@ -390,8 +391,14 @@ mod tests {
         // Infallible wrapper frames oversized input as 2 valid PDUs (no desync).
         let framed = encode_tunnel_data(&oversized);
         let first_len = peek_pdu_len(&framed).unwrap();
-        assert_eq!(first_len, TunnelHeader::FIXED_PART_SIZE + usize::from(u16::MAX));
-        assert_eq!(tunnel_data_payload(&framed[..first_len]).unwrap().len(), usize::from(u16::MAX));
+        assert_eq!(
+            first_len,
+            TunnelHeader::FIXED_PART_SIZE + usize::from(u16::MAX)
+        );
+        assert_eq!(
+            tunnel_data_payload(&framed[..first_len]).unwrap().len(),
+            usize::from(u16::MAX)
+        );
         assert_eq!(tunnel_data_payload(&framed[first_len..]).unwrap().len(), 1);
     }
 

@@ -99,9 +99,25 @@ fn sender() -> &'static SyncSender<HudMsg> {
                         }
                     }
                     let frame = encode(&msg);
+                    let mut sent = false;
                     if let Some(s) = stream.as_mut() {
-                        if s.write_all(&frame).is_err() {
-                            stream = None; // reconnect on the next message
+                        if s.write_all(&frame).is_ok() {
+                            sent = true;
+                        } else {
+                            stream = None;
+                        }
+                    }
+                    // If a stale persistent connection broke (e.g. helper
+                    // restarted), reconnect once immediately and retry this
+                    // frame so Cmd+Tab SHOW is never silently dropped.
+                    if !sent {
+                        if let Some(path) = current_socket_path() {
+                            if let Ok(mut s) = UnixStream::connect(&path) {
+                                let _ = s.set_write_timeout(Some(WRITE_TIMEOUT));
+                                if s.write_all(&frame).is_ok() {
+                                    stream = Some(s);
+                                }
+                            }
                         }
                     }
                 }

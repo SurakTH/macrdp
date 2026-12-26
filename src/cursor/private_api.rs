@@ -85,9 +85,7 @@ fn main_connection_fn() -> Option<SLSMainConnectionIDFn> {
 
 fn cursor_seed_fn() -> Option<SLSGetCurrentCursorSeedFn> {
     static F: OnceLock<Option<SLSGetCurrentCursorSeedFn>> = OnceLock::new();
-    *F.get_or_init(|| {
-        resolve("SLSGetCurrentCursorSeed").or_else(|| resolve("CGSGetCurrentCursorSeed"))
-    })
+    *F.get_or_init(|| resolve("SLSCurrentCursorSeed").or_else(|| resolve("CGSCurrentCursorSeed")))
 }
 
 /// Fast integer seed that changes whenever WindowServer updates the composited

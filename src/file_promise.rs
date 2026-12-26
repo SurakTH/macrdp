@@ -119,16 +119,7 @@ pub fn apply_quarantine_fd(fd: std::os::fd::RawFd) {
     // 0083 = kLSQuarantineTypeOtherDownload + user-visible quarantine flags.
     let val = format!("0083;{ts:08x};S' MacRDP;");
     let name = c"com.apple.quarantine";
-    let _ = unsafe {
-        libc::fsetxattr(
-            fd,
-            name.as_ptr(),
-            val.as_ptr().cast(),
-            val.len(),
-            0,
-            0,
-        )
-    };
+    let _ = unsafe { libc::fsetxattr(fd, name.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) };
 }
 
 /// Validate batch-level entry count and declared size limits before touching
@@ -152,9 +143,9 @@ pub fn validate_batch_limits(entries: &[RemoteEntry]) -> Result<(), String> {
                     e.name
                 ));
             }
-            total = total.checked_add(sz).ok_or_else(|| {
-                "remote file list total size overflowed u64".to_string()
-            })?;
+            total = total
+                .checked_add(sz)
+                .ok_or_else(|| "remote file list total size overflowed u64".to_string())?;
             if total > MAX_REMOTE_TOTAL_BYTES {
                 return Err(format!(
                     "remote file list total size {total} exceeds batch cap of {MAX_REMOTE_TOTAL_BYTES}"
@@ -223,10 +214,7 @@ impl DownloadRouter {
 
     #[cfg(test)]
     fn pending_len(&self) -> usize {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -264,18 +252,14 @@ pub fn spawn_remote_paste(
         warn!("{reason}; rejecting remote paste");
         return;
     }
+    static EAGER_PASTE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let my_gen = EAGER_PASTE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     rt_handle.spawn(async move {
-        // Wipe any previous temp dir and create the new one off the Tokio
-        // worker threads so directory cleanup/creation doesn't stall RDP I/O.
-        let old = current_temp_dir.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let dir = match tokio::task::spawn_blocking(move || {
-            if let Some(old) = old {
-                let _ = std::fs::remove_dir_all(&old);
-            }
-            make_temp_dir()
-        })
-        .await
-        {
+        if EAGER_PASTE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            return;
+        }
+        // Create the new temp dir off the Tokio worker threads.
+        let dir = match tokio::task::spawn_blocking(make_temp_dir).await {
             Ok(Ok(d)) => d,
             Ok(Err(e)) => {
                 warn!("failed to create paste temp dir: {e}");
@@ -286,7 +270,20 @@ pub fn spawn_remote_paste(
                 return;
             }
         };
-        *current_temp_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+        // Swap into `current_temp_dir` only if we're still the latest generation;
+        // otherwise delete our orphaned dir and exit without racing a newer paste.
+        let superseded_old = {
+            let mut slot = current_temp_dir.lock().unwrap_or_else(|e| e.into_inner());
+            if EAGER_PASTE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                drop(slot);
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await;
+                return;
+            }
+            slot.replace(dir.clone())
+        };
+        if let Some(old) = superseded_old {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&old)).await;
+        }
 
         // Compute every entry's full destination path up front. Path-
         // safety check rejects anything that escapes the temp root via
@@ -374,6 +371,9 @@ pub fn spawn_remote_paste(
             }
         }
 
+        if EAGER_PASTE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            return;
+        }
         publish_to_pasteboard(&top_level, &self_change_count);
         info!(
             files = planned.iter().filter(|(e, _)| !e.is_dir).count(),

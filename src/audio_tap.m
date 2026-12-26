@@ -26,6 +26,7 @@ typedef struct {
     bool started;
     _Atomic uint32_t readIndex;
     _Atomic uint32_t writeIndex;
+    _Atomic uint32_t pipeSignaled;
     TapSamples slots[TapSlots];
 } MacAudioTap;
 
@@ -70,7 +71,11 @@ static OSStatus receiveAudio(AudioObjectID device, const AudioTimeStamp *now,
     slot->hostTime = (inputTime && (inputTime->mFlags & kAudioTimeStampHostTimeValid))
         ? inputTime->mHostTime : 0;
     atomic_store_explicit(&tap->writeIndex, writeIdx + 1, memory_order_release);
-    if (writeIdx == readIdx && tap->notifyPipe[1] >= 0) {
+    // SeqCst fence pairs with macrdp_audio_tap_clear_signal() + macrdp_audio_tap_read()
+    // so a wakeup can never be lost between draining the ring and sleeping on the pipe.
+    atomic_thread_fence(memory_order_seq_cst);
+    if (tap->notifyPipe[1] >= 0 &&
+        atomic_exchange_explicit(&tap->pipeSignaled, 1, memory_order_acq_rel) == 0) {
         uint8_t byte = 1;
         ssize_t ignored = write(tap->notifyPipe[1], &byte, 1);
         (void)ignored;
@@ -95,6 +100,11 @@ int macrdp_audio_tap_notify_fd(MacAudioTap *tap) {
     return tap ? tap->notifyPipe[0] : -1;
 }
 
+void macrdp_audio_tap_clear_signal(MacAudioTap *tap) {
+    if (!tap) return;
+    atomic_store_explicit(&tap->pipeSignaled, 0, memory_order_seq_cst);
+}
+
 MacAudioTap *macrdp_audio_tap_open(OSStatus *error) {
     *error = kAudioHardwareUnsupportedOperationError;
     if (@available(macOS 14.2, *)) {
@@ -112,6 +122,7 @@ MacAudioTap *macrdp_audio_tap_open(OSStatus *error) {
             }
             atomic_init(&tap->readIndex, 0);
             atomic_init(&tap->writeIndex, 0);
+            atomic_init(&tap->pipeSignaled, 0);
 
             NSDictionary *settings;
             CATapDescription *description = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
@@ -226,6 +237,8 @@ int macrdp_audio_tap_notify_fd(void *tap) {
     (void)tap;
     return -1;
 }
+
+void macrdp_audio_tap_clear_signal(void *tap) { (void)tap; }
 
 uint32_t macrdp_audio_tap_read(void *tap, float *left, float *right, uint32_t capacity, uint64_t *ageNanos) {
     (void)tap;

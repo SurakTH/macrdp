@@ -2032,8 +2032,7 @@ mod ffi {
                 }
                 let y_plane =
                     std::slice::from_raw_parts_mut(y_base, y_stride * usize::from(height));
-                let cbcr_plane =
-                    std::slice::from_raw_parts_mut(cbcr_base, cbcr_stride * cbcr_rows);
+                let cbcr_plane = std::slice::from_raw_parts_mut(cbcr_base, cbcr_stride * cbcr_rows);
                 // Prefer the vImage (SIMD) path; fall back to the scalar
                 // conversion if vImage can't handle this frame (descriptor
                 // generation failed, or odd dimensions). Both produce full-range
@@ -2162,7 +2161,11 @@ mod ffi {
                 let (u_chunks, u_rem) = u_row.as_chunks::<16>();
                 let (v_chunks, v_rem) = v_row.as_chunks::<16>();
                 let (dst_chunks, _) = dst.as_chunks_mut::<32>();
-                for ((uc, vc), dc) in u_chunks.iter().zip(v_chunks.iter()).zip(dst_chunks.iter_mut()) {
+                for ((uc, vc), dc) in u_chunks
+                    .iter()
+                    .zip(v_chunks.iter())
+                    .zip(dst_chunks.iter_mut())
+                {
                     for i in 0..16 {
                         dc[i * 2] = uc[i];
                         dc[i * 2 + 1] = vc[i];

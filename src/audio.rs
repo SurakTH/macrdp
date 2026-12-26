@@ -78,7 +78,7 @@ pub struct MacRdpsnd {
     // would receive ~2x the audio. Each `start()` claims a new generation;
     // older capture loops observe the bump and exit, so at most one runs.
     generation: Arc<AtomicU64>,
-    shutdown: Arc<tokio::sync::Notify>,
+    gen_tx: Arc<tokio::sync::watch::Sender<u64>>,
     /// Shared "client minimized / SuppressOutput" flag, same Arc the
     /// vendor server flips and capture.rs reads. `None` disables the
     /// audio mute (e.g., test/Linux-stub builds without server plumbing).
@@ -115,11 +115,12 @@ impl MacRdpsnd {
         use_core_tap: bool,
         target_display_id: Option<u32>,
     ) -> Self {
+        let (gen_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             sender: Arc::new(Mutex::new(None)),
             audio_sender: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
-            shutdown: Arc::new(tokio::sync::Notify::new()),
+            gen_tx: Arc::new(gen_tx),
             display_suppressed,
             mute_on_minimize,
             enable_aac,
@@ -146,7 +147,7 @@ impl SoundServerFactory for MacRdpsnd {
             sender: self.sender.clone(),
             audio_sender: self.audio_sender.clone(),
             generation: self.generation.clone(),
-            shutdown: self.shutdown.clone(),
+            gen_tx: self.gen_tx.clone(),
             my_gen: 0,
             formats,
             display_suppressed: self.display_suppressed.clone(),
@@ -212,7 +213,7 @@ struct MacRdpsndBackend {
     sender: Sender,
     audio_sender: AudioSender,
     generation: Arc<AtomicU64>,
-    shutdown: Arc<tokio::sync::Notify>,
+    gen_tx: Arc<tokio::sync::watch::Sender<u64>>,
     // Generation claimed by this backend's capture loop, 0 until `start()`.
     my_gen: u64,
     formats: Vec<AudioFormat>,
@@ -268,14 +269,14 @@ impl RdpsndServerHandler for MacRdpsndBackend {
         // connection sees the bump on its next iteration and exits, so it
         // never feeds the shared event channel alongside this one.
         self.my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        // Wake any superseded capture loop blocked on a silent SCK stream so
-        // its OS thread and AsyncSCStream exit promptly instead of leaking.
-        self.shutdown.notify_waiters();
+        // Broadcast generation change via watch channel (stateful — cannot lose
+        // wakeups unlike Notify::notify_waiters) so superseded silent loops exit.
+        let _ = self.gen_tx.send(self.my_gen);
 
         let sender = self.sender.clone();
         let audio_sender = self.audio_sender.clone();
         let generation = self.generation.clone();
-        let shutdown = self.shutdown.clone();
+        let gen_rx = self.gen_tx.subscribe();
         let my_gen = self.my_gen;
         let display_suppressed = self.display_suppressed.clone();
         let mute_on_minimize = self.mute_on_minimize;
@@ -310,7 +311,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                         sender,
                         audio_sender,
                         generation,
-                        shutdown,
+                        gen_rx,
                         my_gen,
                         display_suppressed,
                         mute_on_minimize,
@@ -354,7 +355,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                     *guard = None;
                 }
             }
-            self.shutdown.notify_waiters();
+            let _ = self.gen_tx.send(self.my_gen + 1);
         }
     }
 }
@@ -458,7 +459,7 @@ async fn capture_loop(
     sender: Sender,
     audio_sender: AudioSender,
     generation: Arc<AtomicU64>,
-    shutdown: Arc<tokio::sync::Notify>,
+    mut gen_rx: tokio::sync::watch::Receiver<u64>,
     my_gen: u64,
     display_suppressed: Option<Arc<AtomicBool>>,
     mute_on_minimize: bool,
@@ -609,7 +610,15 @@ async fn capture_loop(
             // Enumerate displays and build `SCContentFilter` inside the SCK
             // branch so CoreAudioTap starts immediately without SCK overhead,
             // and SCK restarts pick up display topology changes cleanly.
-            let content = match AsyncSCShareableContent::get().await {
+            let sc_res = tokio::select! {
+                biased;
+                _ = gen_rx.wait_for(|&g| g != my_gen) => {
+                    debug!(my_gen, "audio capture loop superseded during SCShareableContent::get");
+                    break 'reconnect;
+                }
+                res = AsyncSCShareableContent::get() => res,
+            };
+            let content = match sc_res {
                 Ok(c) => c,
                 Err(error) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
@@ -621,7 +630,7 @@ async fn capture_loop(
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(std::time::Duration::from_millis(backoff)) => {}
-                        _ = shutdown.notified() => {}
+                        _ = gen_rx.wait_for(|&g| g != my_gen) => {}
                     }
                     continue 'reconnect;
                 }
@@ -661,7 +670,7 @@ async fn capture_loop(
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(backoff)) => {}
-                    _ = shutdown.notified() => {}
+                    _ = gen_rx.wait_for(|&g| g != my_gen) => {}
                 }
                 continue 'reconnect;
             }
@@ -729,7 +738,7 @@ async fn capture_loop(
                     if pcm_queue.waves.is_empty() {
                         break tokio::select! {
                             biased;
-                            _ = shutdown.notified() => None,
+                            _ = gen_rx.wait_for(|&g| g != my_gen) => None,
                             _ = audio_ref.closed() => None,
                             result = &mut next_input => result,
                         };
@@ -740,7 +749,7 @@ async fn capture_loop(
                     if audio_ref.capacity() == 0 {
                         tokio::select! {
                             biased;
-                            _ = shutdown.notified() => break None,
+                            _ = gen_rx.wait_for(|&g| g != my_gen) => break None,
                             _ = audio_ref.closed() => break None,
                             _ = audio_ref.reserve() => {}
                             result = &mut next_input => break result,
@@ -748,7 +757,7 @@ async fn capture_loop(
                     } else {
                         tokio::select! {
                             biased;
-                            _ = shutdown.notified() => break None,
+                            _ = gen_rx.wait_for(|&g| g != my_gen) => break None,
                             _ = audio_ref.closed() => break None,
                             result = &mut next_input => break result,
                             _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
@@ -765,7 +774,7 @@ async fn capture_loop(
                 };
                 tokio::select! {
                     biased;
-                    _ = shutdown.notified() => None,
+                    _ = gen_rx.wait_for(|&g| g != my_gen) => None,
                     _ = closed_fut => None,
                     result = source.next(stats) => result,
                 }
@@ -794,7 +803,10 @@ async fn capture_loop(
                     backoff_ms = backoff,
                     "audio SCK stream ended; restarting capture"
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(backoff)) => {}
+                    _ = gen_rx.wait_for(|&g| g != my_gen) => {}
+                }
                 continue 'reconnect;
             };
             consecutive_failures = 0;
@@ -1072,7 +1084,7 @@ async fn capture_loop(
     _sender: Sender,
     _audio_sender: AudioSender,
     _generation: Arc<AtomicU64>,
-    _shutdown: Arc<tokio::sync::Notify>,
+    _gen_rx: tokio::sync::watch::Receiver<u64>,
     _my_gen: u64,
     _display_suppressed: Option<Arc<AtomicBool>>,
     _mute_on_minimize: bool,

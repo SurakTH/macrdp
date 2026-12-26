@@ -1053,7 +1053,10 @@ fn private_helper_ipc_dir() -> Result<PathBuf> {
             // SAFETY: geteuid cannot fail.
             let my_uid = unsafe { libc::geteuid() };
             if meta.uid() != my_uid {
-                return Err(anyhow!("IPC dir {} is not owned by current user", dir.display()));
+                return Err(anyhow!(
+                    "IPC dir {} is not owned by current user",
+                    dir.display()
+                ));
             }
             if meta.permissions().mode() & 0o777 != 0o700 {
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
@@ -1509,18 +1512,14 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     // would shake the field and burn one of macOS's 3 free PAM attempts).
     // Store the keystroke sequence in a Zeroize-on-drop buffer so password
     // keycodes don't linger in heap memory after unlock.
-    struct ZeroizedKeyPlan(Vec<(u16, bool, bool)>);
+    struct ZeroizedKeyPlan(Vec<(u16, u8, u8)>);
     impl Drop for ZeroizedKeyPlan {
         fn drop(&mut self) {
             use zeroize::Zeroize;
             for (vk, shift, opt) in &mut self.0 {
                 vk.zeroize();
-                let mut s = u8::from(*shift);
-                let mut o = u8::from(*opt);
-                s.zeroize();
-                o.zeroize();
-                *shift = false;
-                *opt = false;
+                shift.zeroize();
+                opt.zeroize();
             }
         }
     }
@@ -1532,7 +1531,7 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     let map = layout.reverse_map();
     let mut plan = ZeroizedKeyPlan(Vec::with_capacity(password.len()));
     for ch in password.chars() {
-        let Some(&keystroke) = map.get(&ch) else {
+        let Some(&(vk, shift, opt)) = map.get(&ch) else {
             // Deliberately does NOT log the character — it's password material.
             warn!(
                 "auto-unlock: a password character has no keystroke on the Mac's \
@@ -1541,7 +1540,7 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
             );
             return AutoUnlockOutcome::SkippedUnsafe;
         };
-        plan.0.push(keystroke);
+        plan.0.push((vk, u8::from(shift), u8::from(opt)));
     }
 
     // Wake/focus the field BEFORE typing. LIVE-TESTED 2026-08-28 (round 5):
@@ -1574,7 +1573,9 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
                 Some(AutoUnlockOutcome::Unlocked)
             }
             None => {
-                warn!("auto-unlock: lost lock-state signal mid-sequence — aborting synthetic typing");
+                warn!(
+                    "auto-unlock: lost lock-state signal mid-sequence — aborting synthetic typing"
+                );
                 Some(AutoUnlockOutcome::SkippedUnsafe)
             }
         }
@@ -1629,7 +1630,9 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
         }
         f
     };
-    for &(vk, shift, option) in &plan.0 {
+    for &(vk, shift_b, option_b) in &plan.0 {
+        let shift = shift_b != 0;
+        let option = option_b != 0;
         if let Some(outcome) = check_still_locked() {
             if shift_held || option_held {
                 post_flags(CGEventFlags::empty());
@@ -1901,10 +1904,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             label,
                             "could not engage headless overlay on client connect: {e:#}"
                         ),
-                        Err(e) => warn!(
-                            label,
-                            "headless overlay install task panicked: {e}"
-                        ),
+                        Err(e) => warn!(label, "headless overlay install task panicked: {e}"),
                     }
                 }
                 (false, true) => {
@@ -2657,6 +2657,7 @@ fn args_from_config_with_env(path: &Path) -> Result<(Args, Vec<(&'static str, St
         ("HEVC_HIGH_SPEED", "MACRDP_HEVC_HIGH_SPEED"),
         ("H264_MAIN_PROFILE", "MACRDP_H264_MAIN_PROFILE"),
         ("RESPONSIVE_CAPTURE", "MACRDP_RESPONSIVE_CAPTURE"),
+        ("STATS_SOCKET", "MACRDP_STATS_SOCKET"),
         ("STATS_PORT", "MACRDP_STATS_PORT"),
         ("AVC444_ALL_INTRA", "MACRDP_AVC444_ALL_INTRA"),
     ] {
@@ -2773,7 +2774,6 @@ fn supports_restore_windows_on_disconnect(args: &Args) -> bool {
 }
 
 async fn async_main(mut args: Args, status_dir: Option<PathBuf>) -> Result<()> {
-
     // RUST_LOG (if set) always wins. Otherwise: --verbose turns on debug
     // everywhere; without it we apply a targeted filter that quiets known
     // noisy modules:

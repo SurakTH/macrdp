@@ -509,7 +509,10 @@ mod tests {
         assert_eq!(bounded_resp_len(512, 512), Some(512));
         assert_eq!(bounded_resp_len(513, 512), None);
         assert_eq!(bounded_resp_len(u32::MAX, usize::MAX), None);
-        assert_eq!(bounded_resp_len((MAX_APDU_RESP as u32) + 1, 1_000_000), None);
+        assert_eq!(
+            bounded_resp_len((MAX_APDU_RESP as u32) + 1, 1_000_000),
+            None
+        );
     }
 
     #[test]

@@ -37,7 +37,7 @@ if ! security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$USER" >/dev/null
     echo -n "Mac password for $USER: "
     read -rs PW
     echo
-    printf '%s' "$PW" | "$REPO_ROOT/scripts/store-keychain-password.sh" "$USER"
+    printf '%s' "$PW" | "$REPO_ROOT/scripts/store-keychain-password.sh" "$USER" "$BIN_PATH"
     unset PW
 else
     echo "==> Keychain entry already exists; leaving it alone"

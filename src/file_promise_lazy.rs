@@ -270,6 +270,7 @@ pub fn spawn_lazy_paste(
     }
     if let Err(reason) = crate::file_promise::validate_batch_limits(&entries) {
         warn!("lazy paste: {reason}; rejecting remote paste");
+        cleanup_previous(&current_temp_dir, false);
         return true;
     }
     // The one remaining fall-through: a file (not dir) without a declared
@@ -291,6 +292,7 @@ pub fn spawn_lazy_paste(
     for e in &entries {
         if crate::file_promise::resolve_dest(probe_root, e).is_none() {
             warn!(name = %e.name, "lazy paste: rejecting entry with unsafe relative_path");
+            cleanup_previous(&current_temp_dir, false);
             return true;
         }
     }
@@ -303,7 +305,28 @@ pub fn spawn_lazy_paste(
     // Offload all blocking FS work (old temp dir removal, mkdir, pre-sized file
     // creation) off the Tokio RDP event loop.
     rt_handle.spawn_blocking(move || {
+        // Ensure a failed/aborted new paste still retires any previous
+        // presenters and temp dir so stale files never linger pasteable.
+        struct AbortCleanup {
+            armed: bool,
+            my_gen: u64,
+            temp_dir_slot: Arc<Mutex<Option<PathBuf>>>,
+        }
+        impl Drop for AbortCleanup {
+            fn drop(&mut self) {
+                if self.armed && PASTE_GEN.load(Ordering::SeqCst) == self.my_gen {
+                    cleanup_previous(&self.temp_dir_slot, false);
+                }
+            }
+        }
+        let mut abort_guard = AbortCleanup {
+            armed: true,
+            my_gen,
+            temp_dir_slot: current_temp_dir.clone(),
+        };
+
         if PASTE_GEN.load(Ordering::SeqCst) != my_gen {
+            abort_guard.armed = false;
             return;
         }
 
@@ -450,6 +473,7 @@ pub fn spawn_lazy_paste(
         if let Some(old) = prev_dir {
             let _ = std::fs::remove_dir_all(&old);
         }
+        abort_guard.armed = false;
 
         let presenter_count = staged.len();
         let self_cc = self_change_count.clone();

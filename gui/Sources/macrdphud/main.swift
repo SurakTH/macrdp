@@ -383,12 +383,26 @@ final class IpcServer {
             }
             var one: Int32 = 1
             setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            var rtv = timeval(tv_sec: 5, tv_usec: 0)
-            setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
             var stv = timeval(tv_sec: 2, tv_usec: 0)
             setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &stv, socklen_t(MemoryLayout<timeval>.size))
             serve(conn)
             close(conn)
+        }
+    }
+
+    private func setRecvTimeout(_ fd: Int32, seconds: Int) {
+        var rtv = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private func readOpcodeIdle(_ fd: Int32) -> UInt8? {
+        setRecvTimeout(fd, seconds: 0)
+        var byte: UInt8 = 0
+        while true {
+            let n = recv(fd, &byte, 1, 0)
+            if n == 1 { return byte }
+            if n < 0 && errno == EINTR { continue }
+            return nil
         }
     }
 
@@ -401,6 +415,7 @@ final class IpcServer {
             while got < count {
                 if monotonicNow() > deadline { return false }
                 let n = recv(fd, base + got, count - got, 0)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 got += n
             }
@@ -417,11 +432,13 @@ final class IpcServer {
 
     private func serve(_ fd: Int32) {
         while true {
-            // Wait for the next opcode (no deadline while idle between commands;
-            // SO_RCVTIMEO bounds silent connections).
-            guard let op = readFull(fd, 1, deadline: monotonicNow() + 6.0) else { return }
+            // Wait indefinitely between commands so macrdp's persistent
+            // UnixStream stays open across idle periods; once an opcode arrives,
+            // enforce SO_RCVTIMEO + HUD_COMMAND_DEADLINE_SECS for the payload.
+            guard let op = readOpcodeIdle(fd) else { return }
+            setRecvTimeout(fd, seconds: 5)
             let deadline = monotonicNow() + HUD_COMMAND_DEADLINE_SECS
-            switch op[op.startIndex] {
+            switch op {
             case 1: // SHOW
                 guard let head = readFull(fd, 8, deadline: deadline) else { return }
                 let displayID = be32(head, 0)

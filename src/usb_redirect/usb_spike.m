@@ -182,7 +182,8 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
 // -----------------------------------------------------------------------------
 
 @interface MacrdpUsbController : NSObject
-@property(nonatomic, strong) IOUSBHostControllerInterface *interface;
+@property(atomic, strong) IOUSBHostControllerInterface *interface;
+@property(atomic, strong) dispatch_queue_t interfaceQueue;
 // deviceAddress -> device state machine
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, IOUSBHostCIDeviceStateMachine *> *devices;
 // (deviceAddress<<8 | endpointAddress) -> endpoint state machine
@@ -460,6 +461,9 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
 }
 
 - (void)handleCommand:(const IOUSBHostCIMessage *)command {
+    if (self.stopped) {
+        return;
+    }
     uint32_t type = msg_type(command);
     if (type >= IOUSBHostCIMessageTypeControllerPowerOn && type <= IOUSBHostCIMessageTypeControllerFrameNumber) {
         [self handleControllerCommand:command type:type];
@@ -656,8 +660,7 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
                        status:(IOUSBHostCIMessageStatus)status {
     // Copy the answer now — the caller's buffer may be transient.
     NSData *data = (bytes != NULL && len > 0) ? [NSData dataWithBytes:bytes length:len] : nil;
-    IOUSBHostControllerInterface *iface = self.interface;
-    dispatch_queue_t queue = iface.queue;
+    dispatch_queue_t queue = self.interfaceQueue;
     if (queue == nil) {
         NSLog(@"[usb2] completion token=%llu: no interface queue (torn down?)", token);
         return;
@@ -1210,6 +1213,9 @@ static const uint32_t kStreamMinReadLen = 512;
 }
 
 - (void)handleDoorbell:(IOUSBHostCIDoorbell)doorbell {
+    if (self.stopped) {
+        return;
+    }
     NSUInteger addr = (doorbell & IOUSBHostCIDoorbellDeviceAddress) >> IOUSBHostCIDoorbellDeviceAddressPhase;
     NSUInteger epAddr = (doorbell & IOUSBHostCIDoorbellEndpointAddress) >> IOUSBHostCIDoorbellEndpointAddressPhase;
     NSNumber *key = [self endpointKeyForDevice:addr endpoint:epAddr];
@@ -1271,6 +1277,7 @@ static const uint32_t kStreamMinReadLen = 512;
     if (iface == nil) {
         return NO;
     }
+    self.interfaceQueue = iface.queue;
     self.interface = iface;
     [self startStreamWatchdog];   // recovers a bulk-IN stream whose completions go silent
     return YES;
@@ -1278,11 +1285,11 @@ static const uint32_t kStreamMinReadLen = 512;
 
 - (void)stop {
     IOUSBHostControllerInterface *iface = self.interface;
-    dispatch_queue_t queue = iface.queue;
+    dispatch_queue_t queue = self.interfaceQueue;
     if (queue != nil) {
-        // Synchronize teardown with the interface's serial queue so any
-        // in-flight completion, watchdog tick, or doorbell handler finishes
-        // before `destroy` invalidates ring buffers and Rust drops callbacks.
+        // Mark stopped and tear down state on the interface's serial queue so
+        // any in-flight completion, watchdog tick, command, or doorbell handler
+        // finishes before `[iface destroy]` invalidates ring buffers.
         dispatch_sync(queue, ^{
             self.stopped = YES;
             if (self.streamWatchdog != nil) {
@@ -1306,8 +1313,9 @@ static const uint32_t kStreamMinReadLen = 512;
             self.streamWatchdog = nil;
         }
     }
-    self.interface = nil;
     [iface destroy];
+    self.interface = nil;
+    self.interfaceQueue = nil;
 }
 
 // Safety net: a resumed dispatch source released without a prior cancel crashes.

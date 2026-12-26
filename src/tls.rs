@@ -15,7 +15,7 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
-fn fd_has_extended_acl(file: &fs::File) -> bool {
+fn fd_has_extended_acl(file: &fs::File) -> Result<bool> {
     use std::ffi::c_void;
     use std::os::fd::AsRawFd;
     const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
@@ -26,15 +26,20 @@ fn fd_has_extended_acl(file: &fs::File) -> bool {
     let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
     if !acl.is_null() {
         unsafe { acl_free(acl) };
-        true
-    } else {
-        false
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTSUP) => Ok(false),
+        _ => Err(anyhow!(
+            "failed to inspect extended ACL on private key: {err}"
+        )),
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn fd_has_extended_acl(_file: &fs::File) -> bool {
-    false
+fn fd_has_extended_acl(_file: &fs::File) -> Result<bool> {
+    Ok(false)
 }
 
 pub(crate) fn default_cert_dir() -> Result<PathBuf> {
@@ -55,10 +60,13 @@ fn load_pem_cert_and_key(
         return Err(anyhow!("no certificates in {}", cert_path.display()));
     }
 
-    // Open the key first and validate via `fstat` on the open descriptor to
-    // eliminate TOCTOU between path metadata check and reading the key.
-    let key_file =
-        fs::File::open(key_path).with_context(|| format!("open key {}", key_path.display()))?;
+    // Open the key first with O_NONBLOCK (preventing FIFO hangs) and validate
+    // via `fstat` on the open descriptor to eliminate TOCTOU.
+    let key_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(key_path)
+        .with_context(|| format!("open key {}", key_path.display()))?;
     let key_meta = key_file
         .metadata()
         .with_context(|| format!("fstat key {}", key_path.display()))?;
@@ -88,7 +96,7 @@ fn load_pem_cert_and_key(
             key_path.display(),
         ));
     }
-    if fd_has_extended_acl(&key_file) {
+    if fd_has_extended_acl(&key_file)? {
         return Err(anyhow!(
             "private key {} has an extended ACL; refusing to use it. Fix with: chmod -N {}",
             key_path.display(),
