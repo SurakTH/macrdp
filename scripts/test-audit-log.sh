@@ -28,8 +28,8 @@ WORK="$(mktemp -d)"
 AUDIT="$WORK/audit.jsonl"
 SRVLOG="$WORK/macrdp.log"
 
-FRDP="$(command -v sdl-freerdp || command -v sdl3-freerdp || true)"
-[[ -z "$FRDP" ]] && { echo "!! sdl-freerdp not found (brew install freerdp)"; exit 2; }
+FRDP="$(command -v sdl-freerdp || command -v sdl3-freerdp || command -v xfreerdp || true)"
+[[ -z "$FRDP" ]] && { echo "!! FreeRDP client not found (brew install freerdp)"; exit 2; }
 
 # Pick an existing build that actually supports --audit-file (a stale binary
 # from before the feature would fail); otherwise build debug.

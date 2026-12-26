@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import json
+import os
 import socket
 import sys
 import time
@@ -15,10 +16,18 @@ COUNTERS = (
 )
 
 
-def read_snapshot(port):
-    # A fixed loopback address prevents accidentally collecting another host.
-    with socket.create_connection(("127.0.0.1", port), timeout=1) as stream:
+def default_socket_path():
+    env_path = os.environ.get("MACRDP_STATS_SOCKET", "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path.home() / "Library" / "Application Support" / "s-macrdp" / "stats.sock"
+
+
+def read_snapshot(sock_path):
+    # Connect only to the local owner-only AF_UNIX stats socket (0600).
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(1)
+        stream.connect(str(sock_path))
         data = bytearray()
         deadline = time.monotonic() + 2
         while b"\n" not in data:
@@ -48,12 +57,28 @@ def deltas(previous, current):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=40245)
+    parser.add_argument(
+        "--socket",
+        type=Path,
+        default=default_socket_path(),
+        help="Path to the macrdp AF_UNIX stats socket (default: $MACRDP_STATS_SOCKET or ~/Library/Application Support/s-macrdp/stats.sock)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Deprecated: live stats now use AF_UNIX stats.sock instead of TCP loopback.",
+    )
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535 or not 1 <= args.seconds <= 3600:
-        parser.error("port must be 1..65535 and seconds 1..3600")
+    if args.port is not None:
+        print(
+            f"Note: --port {args.port} is ignored; reading AF_UNIX socket {args.socket} instead.",
+            file=sys.stderr,
+        )
+    if not 1 <= args.seconds <= 3600:
+        parser.error("seconds must be 1..3600")
     previous = None
     successful = 0
     started = time.monotonic()
@@ -62,7 +87,7 @@ def main():
         while time.monotonic() - started < args.seconds:
             record = {"time": datetime.datetime.now(datetime.timezone.utc).isoformat()}
             try:
-                current = read_snapshot(args.port)
+                current = read_snapshot(args.socket)
                 record.update(snapshot=current, delta=deltas(previous, current))
                 previous = current
                 successful += 1
@@ -73,7 +98,10 @@ def main():
             output.flush()
             time.sleep(0.25)
     if successful == 0:
-        print(f"No diagnostic snapshots received. Check --stats-endpoint; errors saved to {args.output}", file=sys.stderr)
+        print(
+            f"No diagnostic snapshots received from {args.socket}. Check --stats-endpoint; errors saved to {args.output}",
+            file=sys.stderr,
+        )
         return 2
     print(f"Saved {successful} diagnostic snapshots to {args.output}")
     return 0
