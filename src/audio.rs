@@ -271,7 +271,11 @@ impl RdpsndServerHandler for MacRdpsndBackend {
         self.my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Broadcast generation change via watch channel (stateful — cannot lose
         // wakeups unlike Notify::notify_waiters) so superseded silent loops exit.
-        let _ = self.gen_tx.send(self.my_gen);
+        // MUST use `send_replace` rather than `send`: when `receiver_count == 0`
+        // (e.g. first connection after the initial receiver was dropped),
+        // `watch::Sender::send()` returns `Err` WITHOUT updating the stored value,
+        // which would leave `subscribe()` seeing stale `0 != my_gen`.
+        self.gen_tx.send_replace(self.my_gen);
 
         let sender = self.sender.clone();
         let audio_sender = self.audio_sender.clone();
@@ -355,7 +359,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
                     *guard = None;
                 }
             }
-            let _ = self.gen_tx.send(self.my_gen + 1);
+            self.gen_tx.send_replace(self.my_gen + 1);
         }
     }
 }
@@ -1266,5 +1270,26 @@ mod tests {
         let pcm_only = server_audio_formats(false, 128_000);
         assert_eq!(pcm_only.len(), 1);
         assert_eq!(pcm_only[0].format, WaveFormat::PCM);
+    }
+
+    #[tokio::test]
+    async fn generation_watch_updates_with_zero_subscribers() {
+        let (gen_tx, _) = tokio::sync::watch::channel(0u64);
+        // With zero active receivers, `send_replace` must still store `1` so
+        // the newly spawned capture loop's `subscribe()` sees `1 == my_gen`.
+        gen_tx.send_replace(1);
+        let mut gen_rx = gen_tx.subscribe();
+        assert_eq!(*gen_rx.borrow(), 1);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(15),
+                gen_rx.wait_for(|&g| g != 1),
+            )
+            .await
+            .is_err(),
+            "active generation must not spuriously trigger shutdown"
+        );
+        gen_tx.send_replace(2);
+        assert_eq!(*gen_rx.wait_for(|&g| g != 1).await.unwrap(), 2);
     }
 }
