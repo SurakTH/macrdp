@@ -31,4 +31,52 @@ final class PersonalPresetTests: XCTestCase {
         try Data("broken".utf8).write(to: url)
         XCTAssertThrowsError(try store.load())
     }
+
+    func testEncodeDecodeAndMergeAutoRenamesConflictsAndFiltersUnsafeKeys() throws {
+        let existing = [
+            PersonalPreset(name: "Work 1440p", settings: ["BITRATE": "32"]),
+            PersonalPreset(name: "Work 1440p (Imported)", settings: ["BITRATE": "45"]),
+        ]
+        let payload = """
+        {
+          "version": 1,
+          "presets": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "name": "work 1440p",
+              "settings": {
+                "BITRATE": "60",
+                "CAPTURE_NV12": "1",
+                "BIND": "0.0.0.0:3390",
+                "EXTRA_FLAGS": "--skip-auth"
+              }
+            },
+            {
+              "id": "22222222-2222-2222-2222-222222222222",
+              "name": "Travel Wi-Fi",
+              "settings": { "BITRATE": "18" }
+            }
+          ]
+        }
+        """
+        let decoded = try PersonalPresetStore.decode(Data(payload.utf8))
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertNil(decoded[0].settings["BIND"])
+        XCTAssertNil(decoded[0].settings["EXTRA_FLAGS"])
+        XCTAssertEqual(decoded[0].settings["BITRATE"], "60")
+
+        let merged = try PersonalPresetStore.merging(imported: decoded, into: existing)
+        XCTAssertEqual(merged.renamedCount, 1)
+        XCTAssertEqual(merged.importedIDs.count, 2)
+        XCTAssertEqual(merged.merged.count, 4)
+        XCTAssertEqual(merged.merged[0].name, "Work 1440p")
+        XCTAssertEqual(merged.merged[2].name, "work 1440p (Imported 2)")
+        XCTAssertEqual(merged.merged[3].name, "Travel Wi-Fi")
+        XCTAssertNotEqual(merged.merged[2].id.uuidString, "11111111-1111-1111-1111-111111111111")
+
+        let exported = try PersonalPresetStore.encode(merged.merged)
+        XCTAssertEqual(try PersonalPresetStore.decode(exported), merged.merged)
+        XCTAssertThrowsError(try PersonalPresetStore.encode([]))
+        XCTAssertThrowsError(try PersonalPresetStore.decode(Data("{\"version\":1,\"presets\":[]}".utf8)))
+    }
 }

@@ -93,13 +93,18 @@ struct StatusView: View {
                         .foregroundColor(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                row("Profile", model.appliedProfile?.title ?? "Custom")
-                row("Saved capture", model.savedCaptureSummary)
-                row("Saved flush", model.savedFlushSummary)
-                row("Saved TCP pacing", model.savedTCPPacingSummary)
+                HStack {
+                    Text("Video profile")
+                    Spacer()
+                    Text(model.appliedProfile?.qualifiedTitle
+                        ?? "\(VideoCodecPreference(config: model.saved).shortTitle) · Custom")
+                        .foregroundColor(.secondary)
+                    Button("Video…") { model.section = .video }
+                        .controlSize(.small)
+                }
                 if externalServer, let pid = live?.processId {
                     Label("Terminal server detected (pid \(pid))", systemImage: "terminal")
-                    Text("These controls manage the installed server. Stop the terminal test before starting it here. Live video statistics below belong to the terminal server.")
+                    Text("These controls manage the installed server. Stop the terminal test before starting it here. Live video statistics belong to the terminal server.")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 HStack {
@@ -196,6 +201,8 @@ struct StatusView: View {
                     row("Client", conn.name ?? "connected")
                     if let ip = conn.ip { row("Address", ip) }
                     if let b = conn.build { row("Windows build", b) }
+                    Button("Open Performance…") { model.section = .performance }
+                        .controlSize(.small)
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(!model.serverStatusKnown ? "Checking server status…" : model.serverRunning ? "Waiting for an RDP client" : "Start the server to connect")
@@ -207,22 +214,6 @@ struct StatusView: View {
                         }
                         Button("Connection Settings") { model.section = .connection }
                             .controlSize(.small)
-                    }
-                }
-            }
-            if conn.connected || externalServer {
-                Section("Video telemetry") {
-                    if let l = live {
-                        if l.width > 0 && l.height > 0 { row("Session size", "\(l.width) × \(l.height)") }
-                        row("Bitrate", bitrateText(l))
-                        row("Capture FPS limit", "\(l.fps) fps")
-                        if l.rttMs > 0 { row("Link RTT", "\(l.rttMs) ms") }
-                        if l.adaptive { row("Standing queue", "\(l.queueMs) ms") }
-                        row("Frames sent", "\(l.frames)")
-                    } else {
-                        Text("Turn on “Live statistics endpoint” in Advanced (then Apply) to see "
-                            + "bitrate, link RTT and frame-rate here. Shown over H.264 and H.265.")
-                            .font(.caption).foregroundColor(.secondary)
                     }
                 }
             }
@@ -257,7 +248,7 @@ struct StatusView: View {
                 let l = (c.connected || !s.running) ? controller.liveStats() : nil
                 let target = controller.connectionTarget(config: config)
                 let credential = st.pid.flatMap { CredentialStatus.latest(for: $0, in: logs) }
-                let permissions = st.pid != nil ? controller.permissionStatus(logLines: logs) : (screen: nil, accessibility: nil)
+                let permissions = st.pid != nil ? controller.permissionStatus() : (screen: nil, accessibility: nil)
                 let hasPassword = controller.hasKeychainPassword()
                 let ver = controller.versionComparison()
                 continuation.resume(returning: (s, c, l, target, credential, permissions, hasPassword, ver))
@@ -377,14 +368,6 @@ struct StatusView: View {
         } catch {
             model.controller.alert(style: .warning, "Couldn't save the RDP shortcut", error.localizedDescription)
         }
-    }
-
-    private func bitrateText(_ l: LiveStats) -> String {
-        let mbps = Double(l.bitrateBps) / 1_000_000
-        if l.adaptive, l.ceilingBps > 0 {
-            return String(format: "%.1f Mbps  (ceiling %.0f)", mbps, Double(l.ceilingBps) / 1_000_000)
-        }
-        return String(format: "%.1f Mbps", mbps)
     }
 
     private func row(_ key: String, _ value: String) -> some View {

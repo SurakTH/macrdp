@@ -119,14 +119,18 @@ extension AppController {
         editItem.submenu = editMenu
 
         // Section menu — the same categories as the sidebar, navigable from the
-        // menu bar (⌘1…⌘8). Each item drives SettingsModel.section.
+        // menu bar (⌘1…⌘9, ⌘0). Each item drives SettingsModel.section.
         let sectionItem = NSMenuItem()
         main.addItem(sectionItem)
         let sectionMenu = NSMenu(title: "Section")
         for (i, s) in SettingsSection.allCases.enumerated() {
+            let key: String
+            if i < 9 { key = String(i + 1) }
+            else if i == 9 { key = "0" }
+            else { key = "" }
             let mi = NSMenuItem(
                 title: s.title, action: #selector(selectSection(_:)),
-                keyEquivalent: i < 9 ? String(i + 1) : "")
+                keyEquivalent: key)
             mi.target = self
             mi.representedObject = s.rawValue
             sectionMenu.addItem(mi)
@@ -146,37 +150,59 @@ extension AppController {
 
 // MARK: - Sections
 
-/// The settings categories — shown all-at-once in the sidebar AND as a "Section"
-/// menu in the main menu bar (each drives `SettingsModel.section`).
+/// The settings categories — grouped in the sidebar AND mirrored in the
+/// main-menu "Section" menu (each drives `SettingsModel.section`).
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case status, connection, performance, video, audio, display, input, redirection, advanced, permissions
+    case status, performance
+    case connection, video, display, audio, input, redirection
+    case permissions, advanced
+
+    enum Group: String, CaseIterable, Identifiable {
+        case monitor, configure, system
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .monitor: return "Monitor"
+            case .configure: return "Configure"
+            case .system: return "System"
+            }
+        }
+        var sections: [SettingsSection] {
+            switch self {
+            case .monitor: return [.status, .performance]
+            case .configure: return [.connection, .video, .display, .audio, .input, .redirection]
+            case .system: return [.permissions, .advanced]
+            }
+        }
+    }
+
     var id: String { rawValue }
     var title: String {
         switch self {
         case .status: return "Status"
-        case .connection: return "Connection"
         case .performance: return "Performance"
+        case .connection: return "Connection"
         case .video: return "Video"
-        case .audio: return "Audio"
         case .display: return "Display"
+        case .audio: return "Audio"
         case .input: return "Input"
         case .redirection: return "Redirection"
-        case .advanced: return "Advanced"
         case .permissions: return "Permissions"
+        case .advanced: return "Advanced"
         }
     }
     var icon: String {
         switch self {
         case .status: return "gauge.medium"
-        case .connection: return "network"
         case .performance: return "chart.xyaxis.line"
+        case .connection: return "network"
         case .video: return "video"
-        case .audio: return "speaker.wave.2"
         case .display: return "display"
+        case .audio: return "speaker.wave.2"
         case .input: return "keyboard"
         case .redirection: return "arrow.left.arrow.right"
-        case .advanced: return "gearshape.2"
         case .permissions: return "lock.shield"
+        case .advanced: return "gearshape.2"
         }
     }
 }
@@ -185,16 +211,23 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    @State private var showPresetsPopover = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                // All categories visible at once (System-Settings-style sidebar).
+                // Grouped categories (System-Settings-style sidebar).
                 VStack(spacing: 0) {
-                    List(SettingsSection.allCases, selection: Binding(
+                    List(selection: Binding(
                         get: { model.section },
-                        set: { if let s = $0 { model.section = s } })) { section in
-                        Label(section.title, systemImage: section.icon).tag(section)
+                        set: { if let s = $0 { model.section = s } })) {
+                        ForEach(SettingsSection.Group.allCases) { group in
+                            Section(group.title) {
+                                ForEach(group.sections) { section in
+                                    Label(section.title, systemImage: section.icon).tag(section)
+                                }
+                            }
+                        }
                     }
                     .listStyle(.sidebar)
 
@@ -222,7 +255,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 10)
                     .help("About S' MacRDP Controller")
                 }
-                .frame(width: 176)
+                .frame(width: 184)
 
                 Divider()
 
@@ -234,6 +267,15 @@ struct SettingsView: View {
             HStack {
                 status
                 Spacer()
+                Button {
+                    showPresetsPopover.toggle()
+                } label: {
+                    Label("Presets…", systemImage: "bookmark")
+                }
+                .popover(isPresented: $showPresetsPopover, arrowEdge: .top) {
+                    PersonalPresetsPopover(model: model)
+                }
+                .help("Save or load personal Video, Audio, and Shortcut presets")
                 Button("Revert") { model.revert() }
                     .disabled(!model.isDirty || model.serverBusy)
                 Button("Apply") { model.apply() }
@@ -289,94 +331,129 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Tabs
+// MARK: - Tabs & Personal Presets Popover
+
+private struct PersonalPresetsPopover: View {
+    @ObservedObject var model: SettingsModel
+
+    private var nameEmpty: Bool {
+        model.personalPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Personal Presets")
+                .font(.headline)
+            Picker("Saved preset", selection: Binding(
+                get: { model.personalPresetID },
+                set: { model.selectPersonalPreset($0) })) {
+                Text("Choose a preset…").tag(Optional<UUID>.none)
+                ForEach(model.personalPresets) { preset in
+                    Text(preset.name).tag(Optional(preset.id))
+                }
+            }
+            .labelsHidden()
+
+            TextField("Preset name", text: $model.personalPresetName,
+                      prompt: Text("e.g. 1440p · flush 10 ms"))
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Button("Load") { model.loadPersonalPreset() }
+                    .disabled(model.selectedPersonalPreset == nil || model.serverBusy)
+                Button("Save New") { model.savePersonalPreset() }
+                    .disabled(nameEmpty || model.validationError != nil)
+                Spacer()
+                Menu("Manage") {
+                    Button("Replace with Current Draft") { model.savePersonalPreset(replace: true) }
+                        .disabled(model.selectedPersonalPreset == nil || model.validationError != nil || nameEmpty)
+                    Button("Rename") { model.renamePersonalPreset() }
+                        .disabled(model.selectedPersonalPreset == nil || nameEmpty)
+                    Divider()
+                    Button("Import from File…") { importPresets() }
+                    Button("Export Selected…") { exportPresets(all: false) }
+                        .disabled(model.selectedPersonalPreset == nil)
+                    Button("Export All…") { exportPresets(all: true) }
+                        .disabled(model.personalPresets.isEmpty)
+                    Divider()
+                    Button("Delete…", role: .destructive) {
+                        let alert = NSAlert()
+                        alert.messageText = "Delete this preset?"
+                        alert.informativeText = "\(model.selectedPersonalPreset?.name ?? "") will be removed. Current server settings stay unchanged."
+                        alert.addButton(withTitle: "Delete")
+                        alert.addButton(withTitle: "Cancel")
+                        if alert.runModal() == .alertFirstButtonReturn { model.deletePersonalPreset() }
+                    }
+                    .disabled(model.selectedPersonalPreset == nil)
+                }
+            }
+
+            if let error = model.presetError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundColor(.red)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let message = model.presetMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Captures Video, Audio, UDP, and Shortcut settings from your current draft. Loading or importing never changes the server until you Apply. Network, accounts, and display settings are kept.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(width: 340)
+    }
+
+    private func exportPresets(all: Bool) {
+        let data: Data
+        do {
+            data = try model.exportPersonalPresetsData(all: all)
+        } catch {
+            model.recordPresetError(error)
+            return
+        }
+        let count = all ? model.personalPresets.count : 1
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = model.suggestedPresetExportFilename(all: all)
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.message = all
+            ? "Export all saved presets as a JSON file. Network addresses, passwords, and extra flags are excluded."
+            : "Export the selected preset as a JSON file. Network addresses, passwords, and extra flags are excluded."
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+            model.recordPresetExportSuccess(all: all, count: count)
+        } catch {
+            model.recordPresetError(error)
+        }
+    }
+
+    private func importPresets() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Personal Presets"
+        panel.message = "Choose a S' MacRDP presets JSON file. Duplicate names are renamed automatically so existing presets are never overwritten."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        model.importPersonalPresets(from: url)
+    }
+}
 
 private struct ConnectionTab: View {
     @ObservedObject var model: SettingsModel
 
-    private var activeCodecProfiles: [PerformanceProfile] {
-        PerformanceProfile.profiles(for: model.videoCodecPreference)
-    }
-
-    private var selectedCodecProfile: PerformanceProfile? {
-        model.selectedProfile.flatMap { activeCodecProfiles.contains($0) ? $0 : nil }
-    }
-
     var body: some View {
         Form {
-            Section("Performance profile") {
-                Picker("Codec", selection: Binding(
-                    get: { model.videoCodecPreference },
-                    set: { model.setVideoCodecPreference($0) })) {
-                    ForEach(VideoCodecPreference.allCases, id: \.self) { codec in
-                        Text(codec.shortTitle).tag(codec)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                Picker("Profile", selection: Binding(
-                    get: { selectedCodecProfile?.rawValue ?? "custom" },
-                    set: { value in
-                        if let profile = PerformanceProfile(rawValue: value) {
-                            model.applyProfile(profile)
-                        }
-                    })) {
-                    ForEach(activeCodecProfiles) { profile in
-                        Text(profile.title).tag(profile.rawValue)
-                    }
-                    if selectedCodecProfile == nil {
-                        Divider()
-                        Text("Custom").tag("custom")
-                    }
-                }
-                .pickerStyle(.menu)
-                Text(selectedCodecProfile?.detail
-                    ?? "Current settings differ from the built-in \(model.videoCodecPreference.shortTitle) profiles.")
-                    .font(.caption).foregroundColor(.secondary)
-                ProfileReview(model: model)
-            }
-            Section("Personal presets") {
-                Picker("Saved preset", selection: Binding(
-                    get: { model.personalPresetID },
-                    set: { model.selectPersonalPreset($0) })) {
-                    Text("Choose a preset…").tag(Optional<UUID>.none)
-                    ForEach(model.personalPresets) { preset in
-                        Text(preset.name).tag(Optional(preset.id))
-                    }
-                }
-                TextField("Preset name", text: $model.personalPresetName,
-                          prompt: Text("e.g. 1440p · flush 10 ms"))
-                HStack {
-                    Button("Load") { model.loadPersonalPreset() }
-                        .disabled(model.selectedPersonalPreset == nil || model.serverBusy)
-                    Button("Save New") { model.savePersonalPreset() }
-                        .disabled(model.personalPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  || model.validationError != nil)
-                    Menu("Manage") {
-                        let nameEmpty = model.personalPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        Button("Replace with Current Draft") { model.savePersonalPreset(replace: true) }
-                            .disabled(model.validationError != nil || nameEmpty)
-                        Button("Rename") { model.renamePersonalPreset() }
-                            .disabled(nameEmpty)
-                        Button("Delete…") {
-                            let alert = NSAlert()
-                            alert.messageText = "Delete this preset?"
-                            alert.informativeText = "\(model.selectedPersonalPreset?.name ?? "") will be removed. Current server settings stay unchanged."
-                            alert.addButton(withTitle: "Delete")
-                            alert.addButton(withTitle: "Cancel")
-                            if alert.runModal() == .alertFirstButtonReturn { model.deletePersonalPreset() }
-                        }
-                    }
-                    .disabled(model.selectedPersonalPreset == nil)
-                }
-                if let error = model.presetError {
-                    Label(error, systemImage: "exclamationmark.triangle").foregroundColor(.red).font(.caption)
-                } else if let message = model.presetMessage {
-                    Text(message).font(.caption).foregroundColor(.secondary)
-                }
-                Text("Save captures your draft's video, audio and shortcut settings. Load stages them for review; Apply is required to change the server. Network, accounts and display takeover are retained.")
-                    .font(.caption).foregroundColor(.secondary)
-            }
             Section("Network") {
                 Toggle("Allow connections from the network", isOn: Binding(
                     get: { model.allowNetwork },
@@ -397,7 +474,7 @@ private struct ConnectionTab: View {
                 TextField("Port", text: Binding(
                     get: { model.portNumber }, set: { model.setPortNumber($0) }),
                     prompt: Text("3390"))
-                Text("Default: 3390. Apply saves the new port and restarts a running server. Reconnect using the new address.")
+                Text("Default: 3390. Apply saves the new port and restarts a running server.")
                     .font(.caption).foregroundColor(.secondary)
                 HStack {
                     Text("Configured address")
@@ -425,12 +502,6 @@ private struct ConnectionTab: View {
                     model.controller.setPassword()
                 }
                 Text("Stored in your login Keychain; RDP clients authenticate against your Mac account.")
-                    .font(.caption).foregroundColor(.secondary)
-            }
-            Section("Quick setup") {
-                Button("Set Up Remote Desktop preset") { model.applyRemoteDesktopPreset() }
-                Text("Stages a headless virtual display + detach the physical panel + H.264/H.265 + the "
-                    + "app-switcher HUD. Review the Display/Video tabs, then Apply.")
                     .font(.caption).foregroundColor(.secondary)
             }
         }

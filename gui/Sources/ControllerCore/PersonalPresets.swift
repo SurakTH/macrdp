@@ -24,6 +24,18 @@ public struct PersonalPreset: Codable, Identifiable, Equatable {
     ]
 }
 
+public struct PresetImportMergeResult: Equatable {
+    public let merged: [PersonalPreset]
+    public let importedIDs: [UUID]
+    public let renamedCount: Int
+
+    public init(merged: [PersonalPreset], importedIDs: [UUID], renamedCount: Int) {
+        self.merged = merged
+        self.importedIDs = importedIDs
+        self.renamedCount = renamedCount
+    }
+}
+
 public struct PersonalPresetStore {
     public let url: URL
     public init(url: URL) { self.url = url }
@@ -37,23 +49,119 @@ public struct PersonalPresetStore {
             domain: "macrdp.presets",
             tooLargeMessage: "Preset file is too large."
         )
-        let document = try JSONDecoder().decode(Document.self, from: data)
-        guard document.version == 1 else { throw failure("Unsupported preset file version.") }
-        let presets = document.presets.map { PersonalPreset(id: $0.id, name: $0.name, settings: $0.settings) }
-        try validate(presets)
-        return presets
+        return try Self.decodeDocument(data, requireNonEmpty: false)
     }
 
     public func save(_ presets: [PersonalPreset]) throws {
+        let data = try Self.encodeDocument(presets)
+        try ConfigurationFile.writePrivateAtomically(data, to: url)
+    }
+
+    /// Encode one or more presets into the shareable v1 JSON format.
+    public static func encode(_ presets: [PersonalPreset]) throws -> Data {
+        guard !presets.isEmpty else {
+            throw failure("Choose at least one preset to export.")
+        }
+        return try encodeDocument(presets)
+    }
+
+    /// Decode a preset export/backup JSON payload, enforcing size, schema,
+    /// allowlist, and field constraints.
+    public static func decode(_ data: Data) throws -> [PersonalPreset] {
+        guard data.count <= 1_048_576 else {
+            throw failure("Preset file is too large.")
+        }
+        return try decodeDocument(data, requireNonEmpty: true)
+    }
+
+    /// Read and validate an importable preset JSON file from disk.
+    public static func readExportFile(at url: URL) throws -> [PersonalPreset] {
+        let data = try ConfigurationFile.readBoundedData(
+            from: url,
+            maxBytes: 1_048_576,
+            domain: "macrdp.presets",
+            tooLargeMessage: "Preset file is too large."
+        )
+        return try decode(data)
+    }
+
+    /// Merge imported presets into existing presets without overwriting any
+    /// existing entry. Name collisions (case-insensitive) are resolved by
+    /// appending `" (Imported)"` / `" (Imported 2)"`, etc., keeping every name
+    /// within the 80-character limit.
+    public static func merging(
+        imported: [PersonalPreset],
+        into existing: [PersonalPreset]
+    ) throws -> PresetImportMergeResult {
+        guard !imported.isEmpty else {
+            throw failure("The selected file does not contain any presets.")
+        }
+        guard existing.count + imported.count <= 100 else {
+            throw failure("Importing \(imported.count) preset(s) would exceed the 100-preset limit.")
+        }
+        var usedNames = Set(
+            existing.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        )
+        var merged = existing
+        var importedIDs: [UUID] = []
+        var renamedCount = 0
+
+        for preset in imported {
+            let trimmed = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName: String
+            if usedNames.insert(trimmed.lowercased()).inserted {
+                finalName = trimmed
+            } else {
+                finalName = uniqueImportedName(base: trimmed, usedLowercased: &usedNames)
+                renamedCount += 1
+            }
+            let fresh = PersonalPreset(id: UUID(), name: finalName, settings: preset.settings)
+            merged.append(fresh)
+            importedIDs.append(fresh.id)
+        }
+        try validate(merged)
+        return PresetImportMergeResult(
+            merged: merged,
+            importedIDs: importedIDs,
+            renamedCount: renamedCount
+        )
+    }
+
+    private static func uniqueImportedName(base: String, usedLowercased: inout Set<String>) -> String {
+        var attempt = 1
+        while true {
+            let suffix = attempt == 1 ? " (Imported)" : " (Imported \(attempt))"
+            let maxBase = max(1, 80 - suffix.count)
+            let prefix = String(base.prefix(maxBase)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = (prefix.isEmpty ? "Preset" : prefix) + suffix
+            if usedLowercased.insert(candidate.lowercased()).inserted {
+                return candidate
+            }
+            attempt += 1
+        }
+    }
+
+    private static func encodeDocument(_ presets: [PersonalPreset]) throws -> Data {
         try validate(presets)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(Document(presets: presets))
         guard data.count <= 1_048_576 else { throw failure("Preset file is too large.") }
-        try ConfigurationFile.writePrivateAtomically(data, to: url)
+        return data
     }
 
-    private func validate(_ presets: [PersonalPreset]) throws {
+    private static func decodeDocument(_ data: Data, requireNonEmpty: Bool) throws -> [PersonalPreset] {
+        let document = try JSONDecoder().decode(Document.self, from: data)
+        guard document.version == 1 else { throw failure("Unsupported preset file version.") }
+        let presets = document.presets.map { PersonalPreset(id: $0.id, name: $0.name, settings: $0.settings) }
+        if requireNonEmpty && presets.isEmpty {
+            throw failure("The selected file does not contain any presets.")
+        }
+        try validate(presets)
+        return presets
+    }
+
+    private static func validate(_ presets: [PersonalPreset]) throws {
         guard presets.count <= 100, Set(presets.map(\.id)).count == presets.count else {
             throw failure("Keep at most 100 presets with unique identifiers.")
         }
@@ -71,7 +179,7 @@ public struct PersonalPresetStore {
         }
     }
 
-    private func failure(_ message: String) -> NSError {
+    private static func failure(_ message: String) -> NSError {
         NSError(domain: "macrdp.presets", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }

@@ -57,11 +57,11 @@ struct VideoTab: View {
                         Text(profile.detail).font(.caption).foregroundColor(.secondary)
                     }
                     ProfileReview(model: model)
-                    Toggle("H.264 Main Profile (Preview)", isOn: model.boolBinding("H264_MAIN_PROFILE"))
+                    Toggle("H.264 Main Profile", isOn: model.boolBinding("H264_MAIN_PROFILE"))
                         .disabled(model.bool("AVC444"))
                     Text(model.bool("AVC444")
                         ? "Unavailable while AVC444 diagnostics is on in Advanced Video."
-                        : "Try clearer detail at the same bitrate on compatible H.264 clients.")
+                        : "Uses CABAC coding for sharper detail and lower latency at the same bitrate. Automatically falls back to Baseline if unsupported.")
                         .font(.caption).foregroundColor(.secondary)
                 }
             case .hevc:
@@ -138,14 +138,6 @@ struct VideoTab: View {
                     .font(.caption).foregroundColor(.secondary)
             }
             if usesVideoEncoder {
-                Section("TCP video pacing") {
-                    Toggle("Pace TCP video when the client falls behind", isOn: Binding(
-                        get: { model.tcpPacingEnabled }, set: { model.setTCPPacingEnabled($0) }))
-                    TextField("Unacknowledged frame limit", text: Binding(
-                        get: { model.tcpPacingLimit }, set: { model.setTCPPacingLimit($0) }), prompt: Text("0"))
-                    Text("0 turns pacing off. The 4K/60 HEVC profile uses 2. When the client falls behind, the server skips some captures before encoding.")
-                        .font(.caption).foregroundColor(.secondary)
-                }
                 Section {
                     DisclosureGroup("Advanced Video", isExpanded: $showAdvanced) {
                         advancedVideoSettings
@@ -158,6 +150,12 @@ struct VideoTab: View {
 
     private var advancedVideoSettings: some View {
         Group {
+            Toggle("Pace TCP video when the client falls behind", isOn: Binding(
+                get: { model.tcpPacingEnabled }, set: { model.setTCPPacingEnabled($0) }))
+            TextField("Unacknowledged frame limit", text: Binding(
+                get: { model.tcpPacingLimit }, set: { model.setTCPPacingLimit($0) }), prompt: Text("0"))
+            Text("0 turns pacing off. Built-in profiles use 3 for 1080p/1440p and 2 for 4K. When the client falls behind, the server skips some captures before encoding.")
+                .font(.caption).foregroundColor(.secondary)
             TextField("Encoder queue depth", text: Binding(
                 get: { model.encoderQueueDepth },
                 set: { model.setEncoderQueueDepth($0) }), prompt: Text("2"))
@@ -192,11 +190,11 @@ struct VideoTab: View {
                 : "Can reduce capture CPU use at high resolutions. Off uses the standard BGRA capture path.")
                 .font(.caption).foregroundColor(.secondary)
             if model.videoCodecPreference == .hevc {
-                Toggle("H.264 fallback: Main Profile (Preview)", isOn: model.boolBinding("H264_MAIN_PROFILE"))
+                Toggle("H.264 fallback: Main Profile", isOn: model.boolBinding("H264_MAIN_PROFILE"))
                     .disabled(model.bool("AVC444"))
                 Text(model.bool("AVC444")
                     ? "Unavailable while AVC444 diagnostics is on."
-                    : "Used only when a client falls back from H.265 to H.264 (such as mstsc.exe).")
+                    : "Used when a client falls back from H.265 to H.264 (such as mstsc.exe).")
                     .font(.caption).foregroundColor(.secondary)
             }
             Toggle("AVC444 diagnostics (Experimental)", isOn: model.boolBinding("AVC444"))
@@ -312,6 +310,12 @@ struct DisplayTab: View {
                     + "if “Require password after screen saver begins” is set to Immediately "
                     + "(Lock Screen settings). Automatic unlock types your account password into the "
                     + "lock screen — while it's unlocked, anyone at the Mac has your desktop.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section("Quick setup") {
+                Button("Set Up Headless Remote Desktop") { model.applyRemoteDesktopPreset() }
+                Text("Stages a headless virtual display + detach the physical panel + H.264/H.265 + the "
+                    + "app-switcher HUD. Review settings, then click Apply.")
                     .font(.caption).foregroundColor(.secondary)
             }
         }

@@ -3,16 +3,18 @@ import ControllerCore
 import Network
 import SwiftUI
 
-/// The live-verified launcher presets, expressed as config.env keys so the
-/// installed app and the terminal launchers select the same runtime behavior.
-/// Network exposure is deliberately not part of a performance profile; the
-/// user enables LAN access separately and sees the existing security warning.
+/// Built-in video performance profiles, expressed as config.env keys.
+/// Profiles are scoped strictly to video and video-transport settings; network
+/// exposure, audio, input shortcuts, virtual display layout, and diagnostics
+/// are preserved independently.
 enum PerformanceProfile: String, CaseIterable, Identifiable {
-    case stable, hevc1080, hevc1440, hevc4K, ultimate, lan, native, fast, fourK, fourKText
+    case h264_1080, h264_1440, h264_4k, h264_4kText
+    case hevc_1080, hevc_1440, hevc_4k
+    case bitmapSharp
 
-    static let h264Profiles: [Self] = [.stable, .fourK, .fourKText, .ultimate, .lan, .fast]
-    static let hevcProfiles: [Self] = [.hevc1080, .hevc1440, .hevc4K]
-    static let bitmapProfiles: [Self] = [.native]
+    static let h264Profiles: [Self] = [.h264_1080, .h264_1440, .h264_4k, .h264_4kText]
+    static let hevcProfiles: [Self] = [.hevc_1080, .hevc_1440, .hevc_4k]
+    static let bitmapProfiles: [Self] = [.bitmapSharp]
 
     static func profiles(for codec: VideoCodecPreference) -> [Self] {
         switch codec {
@@ -24,43 +26,49 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var codec: VideoCodecPreference {
+        switch self {
+        case .h264_1080, .h264_1440, .h264_4k, .h264_4kText: return .h264
+        case .hevc_1080, .hevc_1440, .hevc_4k: return .hevc
+        case .bitmapSharp: return .bitmap
+        }
+    }
+
+    var qualifiedTitle: String {
+        "\(codec.shortTitle) · \(title)"
+    }
+
     var title: String {
         switch self {
-        case .stable: return "Stable"
-        case .hevc1080: return "1080p/60 HEVC Preview"
-        case .hevc1440: return "1440p/60 HEVC Preview"
-        case .hevc4K: return "4K/60 HEVC Preview"
-        case .ultimate: return "Ultimate"
-        case .lan: return "LAN Max"
-        case .native: return "Native"
-        case .fast: return "Fast"
-        case .fourK: return "4K/60 Preview"
-        case .fourKText: return "4K/60 Sharp Text (LAN)"
+        case .h264_1080: return "1080p / 60"
+        case .h264_1440: return "1440p / 60"
+        case .h264_4k: return "4K / 60"
+        case .h264_4kText: return "4K / 60 Sharp Text (LAN)"
+        case .hevc_1080: return "1080p / 60"
+        case .hevc_1440: return "1440p / 60"
+        case .hevc_4k: return "4K / 60"
+        case .bitmapSharp: return "Sharp Text (HiDPI · 12 FPS)"
         }
     }
 
     var detail: String {
         switch self {
-        case .stable:
-            return "1080p AVC420 at 60 FPS with a 60 Mbps adaptive bitrate target over TCP. Tested on wired LAN."
-        case .hevc4K:
-            return "4K/60 over TCP with HEVC on compatible clients, faster encoding, NV12, 60 Mbps adaptive ceiling, and a two-frame acknowledgement limit."
-        case .hevc1080:
-            return "1080p/60 over TCP with HEVC on compatible clients, direct NV12 capture, and a 20 Mbps adaptive ceiling."
-        case .hevc1440:
-            return "2560 × 1440 at 60 FPS over TCP with direct NV12 capture and a 35 Mbps adaptive ceiling."
-        case .ultimate:
-            return "Best overall balance: AVC420 at 60 FPS, 25 Mbps adaptive, UDP offered, AAC."
-        case .lan:
-            return "Highest live-verified LAN quality: HiDPI AVC420, 60 FPS, 50 Mbps, stable TCP and PCM."
-        case .native:
-            return "Sharpest text and UI: HiDPI bitmap/RemoteFX at a stable 12 FPS."
-        case .fast:
-            return "Lowest latency: AVC420 at 60 FPS, 50 Mbps and a minimal one-frame pipeline."
-        case .fourKText:
-            return "Sharper text while scrolling on a fast wired LAN. Uses the 4K/60 Preview settings with a 100 Mbps adaptive ceiling."
-        case .fourK:
-            return "4K at up to 60 FPS with NV12 capture, 60 Mbps adaptive, and TCP. Virtual displays use their own resolution or the client's request."
+        case .h264_1080:
+            return "1920 × 1080 H.264 Main Profile at 60 FPS with NV12, responsive capture, 3-frame TCP pacing, and a 25 Mbps adaptive ceiling for Wi-Fi and LAN."
+        case .h264_1440:
+            return "2560 × 1440 H.264 Main Profile at 60 FPS with NV12, responsive capture, 3-frame TCP pacing, and a 45 Mbps adaptive ceiling for Wi-Fi and LAN."
+        case .h264_4k:
+            return "3840 × 2160 H.264 Main Profile at 60 FPS with NV12, responsive capture, 2-frame TCP pacing, and a 60 Mbps adaptive ceiling for Wi-Fi and LAN."
+        case .h264_4kText:
+            return "Sharper 4K scrolling text on fast wired LAN: H.264 Main Profile with NV12, 2-frame TCP pacing, and a 90 Mbps adaptive ceiling."
+        case .hevc_1080:
+            return "1920 × 1080 HEVC at 60 FPS with NV12, responsive capture, 3-frame TCP pacing, and an 18 Mbps adaptive ceiling (max text sharpness)."
+        case .hevc_1440:
+            return "2560 × 1440 HEVC at 60 FPS with NV12, responsive capture, 3-frame TCP pacing, and a 32 Mbps adaptive ceiling (max text sharpness)."
+        case .hevc_4k:
+            return "3840 × 2160 HEVC at 60 FPS with high-speed encoding, NV12, responsive capture, 2-frame TCP pacing, and a 55 Mbps adaptive ceiling."
+        case .bitmapSharp:
+            return "Sharpest static text and UI: HiDPI bitmap/RemoteFX rendering at a stable 12 FPS."
         }
     }
 
@@ -71,85 +79,58 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
             "HEVC_HIGH_SPEED": "0",
             "H264_MAIN_PROFILE": "0",
             "CAPTURE_SIZE": "",
+            "ENABLE_UDP_MULTITRANSPORT": "0",
             "UDP_MIGRATE_EGFX": "0",
             "KEYFRAME_INTERVAL": "2.0",
+            "KEYFRAME_ON_CHANGE": "0",
             "KEYFRAME_CHANGE_PCT": "20",
             "KEYFRAME_CLICK_PCT": "5",
             "H264_FRAMES_IN_FLIGHT": "2",
-            "FLUSH_FRAMES": "4",
+            "FLUSH_FRAMES": "2",
             "FLUSH_INTERVAL_MS": "",
             "RESPONSIVE_CAPTURE": "0",
             "H264_MAX_UNACKED_FRAMES": "0",
             "CAPTURE_NV12": "0",
-            "ENABLE_LOSSY_AUDIO": "0",
-            "AUDIO_CORE_TAP": "1",
-            "STATS_ENDPOINT": "1",
         ]
         switch self {
-        case .hevc4K:
-            return PerformanceProfile.hevc1080.settings.merging([
-                "CAPTURE_SIZE": "3840x2160", "BITRATE": "60", "HEVC_HIGH_SPEED": "1",
-                "RESPONSIVE_CAPTURE": "1", "H264_MAX_UNACKED_FRAMES": "2",
-                "KEYFRAME_ON_CHANGE": "0",
-            ]) { _, new in new }
-        case .hevc1080:
-            return PerformanceProfile.stable.settings.merging([
-                "PREFER_HEVC": "1", "CAPTURE_NV12": "1", "BITRATE": "20",
-            ]) { _, new in new }
-        case .hevc1440:
-            return PerformanceProfile.hevc1080.settings.merging([
-                "CAPTURE_SIZE": "2560x1440", "BITRATE": "35",
-            ]) { _, new in new }
-        case .stable:
+        case .h264_1080:
             values.merge([
                 "ENABLE_H264": "1", "HIDPI": "0", "CAPTURE_SIZE": "1920x1080",
-                "ENABLE_AAC": "0", "ADAPTIVE_BITRATE": "1", "ENABLE_UDP_MULTITRANSPORT": "0",
-                "BITRATE": "60", "FPS": "60", "KEYFRAME_ON_CHANGE": "1",
-                "KEYFRAME_CHANGE_PCT": "15", "KEYFRAME_CLICK_PCT": "3",
-                "H264_FRAMES_IN_FLIGHT": "2", "FLUSH_FRAMES": "2",
-                "UNMINIMIZE": "0", "BLANK_RECOVERY": "0",
+                "ADAPTIVE_BITRATE": "1", "BITRATE": "25", "FPS": "60",
+                "H264_MAIN_PROFILE": "1", "CAPTURE_NV12": "1", "RESPONSIVE_CAPTURE": "1",
+                "H264_MAX_UNACKED_FRAMES": "3",
             ]) { _, new in new }
-        case .ultimate:
+        case .h264_1440:
             values.merge([
-                "ENABLE_H264": "1", "HIDPI": "0", "ENABLE_AAC": "1",
-                "ADAPTIVE_BITRATE": "1", "ENABLE_UDP_MULTITRANSPORT": "1",
-                "BITRATE": "25", "FPS": "60", "KEYFRAME_ON_CHANGE": "1",
-                "KEYFRAME_CHANGE_PCT": "15", "KEYFRAME_CLICK_PCT": "3",
-                "H264_FRAMES_IN_FLIGHT": "1", "FLUSH_FRAMES": "2",
-                "UNMINIMIZE": "1", "BLANK_RECOVERY": "0",
+                "ENABLE_H264": "1", "HIDPI": "0", "CAPTURE_SIZE": "2560x1440",
+                "ADAPTIVE_BITRATE": "1", "BITRATE": "45", "FPS": "60",
+                "H264_MAIN_PROFILE": "1", "CAPTURE_NV12": "1", "RESPONSIVE_CAPTURE": "1",
+                "H264_MAX_UNACKED_FRAMES": "3",
             ]) { _, new in new }
-        case .lan:
-            values.merge([
-                "ENABLE_H264": "1", "HIDPI": "1", "ENABLE_AAC": "0",
-                "ADAPTIVE_BITRATE": "0", "ENABLE_UDP_MULTITRANSPORT": "0",
-                "BITRATE": "50", "FPS": "60", "KEYFRAME_ON_CHANGE": "1",
-                "KEYFRAME_CHANGE_PCT": "15", "KEYFRAME_CLICK_PCT": "3",
-                "H264_FRAMES_IN_FLIGHT": "1", "FLUSH_FRAMES": "2",
-                "UNMINIMIZE": "1", "BLANK_RECOVERY": "0",
-            ]) { _, new in new }
-        case .native:
-            values.merge([
-                "ENABLE_H264": "0", "HIDPI": "1", "ENABLE_AAC": "0",
-                "ADAPTIVE_BITRATE": "0", "ENABLE_UDP_MULTITRANSPORT": "0",
-                "BITRATE": "", "FPS": "12", "KEYFRAME_ON_CHANGE": "0",
-                "UNMINIMIZE": "1", "BLANK_RECOVERY": "1", "STATS_ENDPOINT": "0",
-            ]) { _, new in new }
-        case .fast:
-            values.merge([
-                "ENABLE_H264": "1", "HIDPI": "0", "ENABLE_AAC": "0",
-                "ADAPTIVE_BITRATE": "0", "ENABLE_UDP_MULTITRANSPORT": "1",
-                "BITRATE": "50", "FPS": "60", "KEYFRAME_ON_CHANGE": "0",
-                "H264_FRAMES_IN_FLIGHT": "1", "UNMINIMIZE": "0",
-                "BLANK_RECOVERY": "0",
-            ]) { _, new in new }
-        case .fourK, .fourKText:
+        case .h264_4k, .h264_4kText:
             values.merge([
                 "ENABLE_H264": "1", "HIDPI": "0", "CAPTURE_SIZE": "3840x2160",
-                "ENABLE_AAC": "0", "ADAPTIVE_BITRATE": "1", "ENABLE_UDP_MULTITRANSPORT": "0",
-                "BITRATE": self == .fourKText ? "100" : "60", "FPS": "60", "KEYFRAME_ON_CHANGE": "0",
-                "H264_FRAMES_IN_FLIGHT": "2", "FLUSH_FRAMES": "2",
-                "RESPONSIVE_CAPTURE": "1", "CAPTURE_NV12": "1",
-                "UNMINIMIZE": "0", "BLANK_RECOVERY": "0",
+                "ADAPTIVE_BITRATE": "1", "BITRATE": self == .h264_4kText ? "90" : "60", "FPS": "60",
+                "H264_MAIN_PROFILE": "1", "CAPTURE_NV12": "1", "RESPONSIVE_CAPTURE": "1",
+                "H264_MAX_UNACKED_FRAMES": "2",
+            ]) { _, new in new }
+        case .hevc_1080:
+            return PerformanceProfile.h264_1080.settings.merging([
+                "PREFER_HEVC": "1", "BITRATE": "18", "HEVC_HIGH_SPEED": "0",
+            ]) { _, new in new }
+        case .hevc_1440:
+            return PerformanceProfile.hevc_1080.settings.merging([
+                "CAPTURE_SIZE": "2560x1440", "BITRATE": "32", "HEVC_HIGH_SPEED": "0",
+            ]) { _, new in new }
+        case .hevc_4k:
+            return PerformanceProfile.hevc_1080.settings.merging([
+                "CAPTURE_SIZE": "3840x2160", "BITRATE": "55", "HEVC_HIGH_SPEED": "1",
+                "H264_MAX_UNACKED_FRAMES": "2",
+            ]) { _, new in new }
+        case .bitmapSharp:
+            values.merge([
+                "ENABLE_H264": "0", "HIDPI": "1", "ADAPTIVE_BITRATE": "0",
+                "BITRATE": "", "FPS": "12", "FLUSH_FRAMES": "4",
             ]) { _, new in new }
         }
         return values
@@ -160,7 +141,7 @@ enum PerformanceProfile: String, CaseIterable, Identifiable {
             if key == "H264_MAX_UNACKED_FRAMES" {
                 return UInt32(SettingsModel.pacingLimit(in: config)) == UInt32(value)
             }
-            if ["CAPTURE_NV12", "ENABLE_LOSSY_AUDIO", "AUDIO_CORE_TAP", "PREFER_HEVC", "HEVC_HIGH_SPEED", "H264_MAIN_PROFILE"].contains(key) {
+            if ["CAPTURE_NV12", "PREFER_HEVC", "HEVC_HIGH_SPEED", "H264_MAIN_PROFILE"].contains(key) {
                 return SettingsModel.settingEnabled(key, in: config) == (value == "1")
             }
             return config[key, default: Self.settingFallback(key)] == value
@@ -190,7 +171,7 @@ enum VideoCodecPreference: String, CaseIterable {
     var title: String {
         switch self {
         case .h264: return "H.264 (AVC)"
-        case .hevc: return "Prefer H.265 (HEVC) · Preview"
+        case .hevc: return "H.265 (HEVC)"
         case .bitmap: return "Bitmap / Legacy"
         }
     }
@@ -375,12 +356,6 @@ final class SettingsModel: ObservableObject {
             ("TCP video pacing", video && pacing > 0 ? "\(pacing) frames" : "Off"),
             ("UDP network offer", toggle("ENABLE_UDP_MULTITRANSPORT")),
             ("Video over UDP", toggle("UDP_MIGRATE_EGFX", when: video)),
-            ("Audio format", settingEnabled("ENABLE_AAC", in: config) ? "AAC when supported" : "PCM"),
-            ("Preferred audio capture", settingEnabled("AUDIO_CORE_TAP", in: config) ? "Core Audio Tap" : "ScreenCaptureKit"),
-            ("Loss-resilient UDP audio", toggle("ENABLE_LOSSY_AUDIO")),
-            ("Restore minimized windows", toggle("UNMINIMIZE")),
-            ("Blank screen recovery", toggle("BLANK_RECOVERY")),
-            ("Live performance statistics", toggle("STATS_ENDPOINT")),
         ]
     }
 
@@ -631,20 +606,23 @@ final class SettingsModel: ObservableObject {
     ) -> PerformanceProfile {
         switch codec {
         case .hevc:
-            if previous == .fourK || previous == .fourKText || currentSize == "3840x2160" {
-                return .hevc4K
+            if previous == .h264_4k || previous == .h264_4kText || currentSize == "3840x2160" {
+                return .hevc_4k
             }
-            if currentSize == "2560x1440" {
-                return .hevc1440
+            if previous == .h264_1440 || currentSize == "2560x1440" {
+                return .hevc_1440
             }
-            return .hevc1080
+            return .hevc_1080
         case .h264:
-            if previous == .hevc4K || currentSize == "3840x2160" {
-                return .fourK
+            if previous == .hevc_4k || currentSize == "3840x2160" {
+                return .h264_4k
             }
-            return .stable
+            if previous == .hevc_1440 || currentSize == "2560x1440" {
+                return .h264_1440
+            }
+            return .h264_1080
         case .bitmap:
-            return .native
+            return .bitmapSharp
         }
     }
 
@@ -801,6 +779,65 @@ final class SettingsModel: ObservableObject {
         persistPresets(personalPresets.filter { $0.id != id }, selected: nil, message: "Preset deleted. Current settings are unchanged.")
     }
 
+    func suggestedPresetExportFilename(all: Bool) -> String {
+        if all { return "s-macrdp-presets.json" }
+        let raw = selectedPersonalPreset?.name ?? "preset"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_ "))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let collapsed = String(cleaned)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "-")
+        let stem = collapsed.isEmpty ? "s-macrdp-preset" : String(collapsed.prefix(48))
+        return "\(stem).json"
+    }
+
+    func exportPersonalPresetsData(all: Bool) throws -> Data {
+        let targets: [PersonalPreset]
+        if all {
+            targets = personalPresets
+        } else if let selected = selectedPersonalPreset {
+            targets = [selected]
+        } else {
+            targets = []
+        }
+        return try PersonalPresetStore.encode(targets)
+    }
+
+    func recordPresetExportSuccess(all: Bool, count: Int) {
+        presetError = nil
+        if all {
+            presetMessage = "Exported \(count) preset\(count == 1 ? "" : "s")."
+        } else {
+            presetMessage = "Preset exported."
+        }
+    }
+
+    func recordPresetError(_ error: Error) {
+        presetError = error.localizedDescription
+        presetMessage = nil
+    }
+
+    func importPersonalPresets(from url: URL) {
+        guard !presetLoadFailed else {
+            presetError = "Preset storage could not be read. Fix presets.json and reopen Settings before importing."
+            presetMessage = nil
+            return
+        }
+        do {
+            let incoming = try PersonalPresetStore.readExportFile(at: url)
+            let result = try PersonalPresetStore.merging(imported: incoming, into: personalPresets)
+            let count = result.importedIDs.count
+            let renameNote = result.renamedCount > 0
+                ? " (\(result.renamedCount) renamed to avoid conflict)"
+                : ""
+            let msg = "Imported \(count) preset\(count == 1 ? "" : "s")\(renameNote). Click Load to stage into draft."
+            persistPresets(result.merged, selected: result.importedIDs.first, message: msg)
+        } catch {
+            presetError = error.localizedDescription
+            presetMessage = nil
+        }
+    }
+
     private func persistPresets(_ values: [PersonalPreset], selected: UUID?, message: String) {
         guard !presetLoadFailed else {
             presetError = "Preset storage could not be read. Fix presets.json and reopen Settings before saving."
@@ -835,7 +872,7 @@ final class SettingsModel: ObservableObject {
         setFrameRate(preset.settings["FPS"] ?? "")
         setBitrate(preset.settings["BITRATE"] ?? "")
         setEncoderQueueDepth(preset.settings["H264_FRAMES_IN_FLIGHT"] ?? "")
-        clearLegacyVideoProfileFlags()
+        clearLegacyVideoProfileFlags(includeAudio: true)
         normalize()
         presetError = nil
         presetMessage = "Preset loaded into draft. Review settings, then Apply."
@@ -858,16 +895,19 @@ final class SettingsModel: ObservableObject {
         if let bitrate = profile.settings["BITRATE"], !bitrate.isEmpty {
             setBitrate(bitrate)
         }
-        clearLegacyVideoProfileFlags()
+        clearLegacyVideoProfileFlags(includeAudio: false)
         normalize()
     }
 
-    private func clearLegacyVideoProfileFlags() {
+    private func clearLegacyVideoProfileFlags(includeAudio: Bool = false) {
         var flags = [
             "--flush-interval-ms", "--width", "--height", "--hidpi",
             "--enable-h264", "--avc444", "--adaptive-bitrate",
-            "--enable-aac", "--audio-core-tap", "--enable-udp-multitransport", "--udp-migrate-egfx",
+            "--enable-udp-multitransport", "--udp-migrate-egfx",
         ]
+        if includeAudio {
+            flags.append(contentsOf: ["--enable-aac", "--audio-core-tap"])
+        }
         if (draft["BITRATE"] ?? "").isEmpty {
             flags.append("--bitrate")
         }
