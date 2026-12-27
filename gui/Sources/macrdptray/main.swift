@@ -325,31 +325,74 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Server status (parsed from the log)
 
-    /// Last ~32 KB of the server log split into lines (oldest first).
-    func logTail() -> [String] {
+    /// Last `window` bytes of the server log split into lines (oldest first).
+    func logTail(window: UInt64 = 32 * 1024) -> [String] {
         guard let h = try? FileHandle(forReadingFrom: logURL) else { return [] }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
-        let window: UInt64 = 32 * 1024
         try? h.seek(toOffset: size > window ? size - window : 0)
         let data = (try? h.readToEnd()) ?? Data()
         return String(decoding: data, as: UTF8.self)
             .split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
     }
 
-    /// Latest TCC grant state the server logged (nil = not seen in recent log).
-    /// The server logs "<X> permission already granted" / "<X> permission NOT
-    /// granted" at startup; we can't query another process's TCC directly.
+    /// Expanded log tail (up to 2 MB) used for startup-only messages such as
+    /// TCC permission grants so long active sessions don't push them out.
+    func permissionLogLines() -> [String] {
+        logTail(window: 2 * 1024 * 1024)
+    }
+
+    /// Latest TCC grant state the server logged (nil = not seen in log).
     func permissionStatus(logLines: [String]? = nil) -> (screen: Bool?, accessibility: Bool?) {
-        var screen: Bool?
-        var ax: Bool?
-        for line in logLines ?? logTail() { // later lines win → most recent startup
-            if line.contains("Screen Recording permission already granted") { screen = true } else if line
-                .contains("Screen Recording permission NOT granted") { screen = false }
-            if line.contains("Accessibility permission already granted") { ax = true } else if line
-                .contains("Accessibility permission NOT granted") { ax = false }
+        let parsed = PermissionProbeParser.parseFromLog(logLines ?? permissionLogLines())
+        return (parsed.screenRecording, parsed.accessibility)
+    }
+
+    /// Probe S MacRDP.app's live macOS Screen Recording and Accessibility TCC
+    /// grants via LaunchServices (`open -g -n -W`) so macOS attributes the
+    /// check to S MacRDP.app itself without showing a Dock icon or permission
+    /// prompt. Falls back to scanning the server log on older server builds.
+    func probePermissions() -> PermissionCheckResult {
+        if let serverApp = locateServerApp(),
+           let live = runLivePermissionProbe(serverApp: serverApp) {
+            return live
         }
-        return (screen, ax)
+        return PermissionProbeParser.parseFromLog(permissionLogLines())
+    }
+
+    private func runLivePermissionProbe(serverApp: URL) -> PermissionCheckResult? {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("macrdp-perm-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(
+                at: tempDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            return nil
+        }
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let outURL = tempDir.appendingPathComponent("status.json")
+        let result = run(
+            "/usr/bin/open",
+            [
+                "-g", "-n", "-W",
+                "-a", serverApp.path,
+                "--args",
+                "--check-permissions",
+                "--permissions-out", outURL.path,
+            ],
+            timeout: 5
+        )
+        guard result.code == 0,
+              let data = try? Data(contentsOf: outURL),
+              let parsed = PermissionProbeParser.decodeLiveJSON(data) else {
+            return nil
+        }
+        return parsed
     }
 
     /// Most recent error worth surfacing (auth failure / port in use / panic).
@@ -443,8 +486,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Check for Updates…", #selector(checkForUpdatesMenuAction)))
         menu.addItem(.separator())
         if st.loaded {
+            menu.addItem(item("Quit Controller Only (Keep Server Running)", #selector(quitControllerOnly)))
             menu.addItem(item("Quit S' MacRDP (Stop Server)", #selector(quitWithServer)))
-            menu.addItem(item("Quit Controller Only", #selector(quitControllerOnly)))
         } else {
             menu.addItem(item("Quit S' MacRDP", #selector(quitWithServer)))
         }

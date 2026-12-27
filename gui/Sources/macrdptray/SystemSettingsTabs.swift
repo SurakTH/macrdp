@@ -211,14 +211,15 @@ struct AdvancedTab: View {
 
 struct PermissionsTab: View {
     @ObservedObject var model: SettingsModel
-    @State private var screen: Bool?
-    @State private var accessibility: Bool?
+    @State private var result: PermissionCheckResult?
+    @State private var needsRestartToApply = false
     @State private var serverApp: URL?
+    @State private var checking = false
 
     var body: some View {
         Form {
-            Text("macrdp needs these grants (owned by the server binary, not this controller). "
-                + "Status reflects the server’s last permission check.")
+            Text("macrdp needs these grants (owned by S MacRDP.app, not this controller). "
+                + "Refresh probes S MacRDP.app live without showing a system prompt.")
                 .font(.caption).foregroundColor(.secondary)
             if let server = serverApp {
                 Section("Server to authorize") {
@@ -227,33 +228,76 @@ struct PermissionsTab: View {
                     Button("Show S MacRDP.app in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([server])
                     }
-                    Text("If more than one macrdp app is installed, add this exact app in System Settings. Restart the server after granting permissions.")
+                    Text("If more than one macrdp app is installed, add this exact app in System Settings.")
                         .font(.caption).foregroundColor(.secondary)
                 }
             }
+            if needsRestartToApply {
+                Section("Restart required") {
+                    Label(
+                        "Screen Recording is now granted, but macOS requires restarting the running server before it can capture the screen.",
+                        systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                    )
+                    .font(.callout)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Button("Restart Server to Apply") {
+                        model.beginServerAction(.restart)
+                    }
+                    .disabled(model.serverBusy || !model.serverStatusKnown)
+                }
+            }
             Section("Screen Recording") {
-                permRow(granted: screen) { model.controller.openScreenRecording() }
+                permRow(granted: result?.screenRecording) { model.controller.openScreenRecording() }
             }
             Section("Accessibility") {
-                permRow(granted: accessibility) { model.controller.openAccessibility() }
-                Text("If Windows can see the Mac but cannot control it, grant Accessibility to the server app above.")
+                permRow(granted: result?.accessibility) { model.controller.openAccessibility() }
+                Text("If Windows can see the Mac but cannot control it, grant Accessibility to S MacRDP.app above.")
                     .font(.caption).foregroundColor(.secondary)
             }
-            Button("Refresh status") { refresh() }
+            Section {
+                HStack(spacing: 10) {
+                    Button("Refresh status") { refresh() }
+                        .disabled(checking)
+                    if checking {
+                        ProgressView().controlSize(.small)
+                        Text("Checking S MacRDP.app…")
+                            .font(.caption).foregroundColor(.secondary)
+                    } else if let result {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Last checked: \(result.checkedAt.formatted(date: .omitted, time: .standard))")
+                                .font(.caption).foregroundColor(.secondary)
+                            Text(result.source.label)
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
         .onAppear(perform: refresh)
+        .onChange(of: model.serverRunning) { _ in refresh() }
     }
 
     private func refresh() {
+        guard !checking else { return }
+        checking = true
         let controller = model.controller
-        DispatchQueue.global(qos: .utility).async {
-            let ps = controller.permissionStatus()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let live = controller.probePermissions()
+            let logStatus = PermissionProbeParser.parseFromLog(controller.permissionLogLines())
+            let running = controller.agentState().pid != nil
             let app = controller.locateServerApp()
+            let restartNeeded = PermissionProbeParser.needsRestartToApply(
+                live: live,
+                runningServerLog: logStatus,
+                serverRunning: running
+            )
             DispatchQueue.main.async {
-                screen = ps.screen
-                accessibility = ps.accessibility
+                result = live
+                needsRestartToApply = restartNeeded
                 serverApp = app
+                checking = false
             }
         }
     }

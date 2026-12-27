@@ -88,7 +88,7 @@ use crate::capture::{primary_display_size, CaptureDisplay};
 #[cfg(test)]
 use crate::credentials::{check_password_file_access, MAX_PASSWORD_FILE_BYTES};
 use crate::credentials::{read_password_file, read_password_from_keychain};
-use crate::input::{ensure_accessibility_access, MacInputHandler};
+use crate::input::{ensure_accessibility_access, has_accessibility_access, MacInputHandler};
 use crate::tls::{default_cert_dir, make_tls_acceptor, TlsMaterial};
 
 const FALLBACK_WIDTH: u16 = 1280;
@@ -188,6 +188,15 @@ async fn ensure_screen_recording_access() -> Result<()> {
                 "Screen Recording permission NOT granted. Enable it for S MacRDP.app in \
                  System Settings → Privacy & Security, then restart macrdp."
             );
+            if has_accessibility_access() {
+                info!("Accessibility permission already granted");
+            } else {
+                warn!(
+                    "Accessibility permission NOT granted. macrdp will appear in \
+                     System Settings → Privacy & Security → Accessibility. Enable \
+                     it, then RESTART macrdp."
+                );
+            }
             if !std::io::stdout().is_terminal() {
                 // KeepAlive would relaunch an exited process and show another
                 // permission prompt. Wait for an explicit restart without
@@ -953,6 +962,100 @@ struct Args {
     /// interface entitlement (packaging/make-app.sh PROVISION_PROFILE=...). macOS-only.
     #[arg(long = "usb-spike")]
     usb_spike: bool,
+
+    /// Query this binary's live macOS Screen Recording and Accessibility TCC
+    /// grants without prompting, emit JSON, and exit immediately.
+    #[arg(long = "check-permissions")]
+    check_permissions: bool,
+
+    /// Optional output path for `--check-permissions` JSON (must reside in an
+    /// owner-only directory with no group/other write bits). Used when invoked
+    /// via LaunchServices (`open -g -n -W`) where stdout is not piped.
+    #[arg(long = "permissions-out", requires = "check_permissions")]
+    permissions_out: Option<PathBuf>,
+}
+
+fn format_permissions_json(screen_recording: bool, accessibility: bool) -> String {
+    format!(
+        "{{\"screen_recording\":{},\"accessibility\":{}}}\n",
+        screen_recording, accessibility
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn probe_current_permissions() -> (bool, bool) {
+    use core_graphics::access::ScreenCaptureAccess;
+    let screen = ScreenCaptureAccess.preflight();
+    let ax = has_accessibility_access();
+    (screen, ax)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_current_permissions() -> (bool, bool) {
+    (true, true)
+}
+
+fn write_permissions_json(path: &Path, json: &str) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("--permissions-out must include a parent directory"))?;
+    let parent_meta = std::fs::symlink_metadata(parent).with_context(|| {
+        format!(
+            "inspecting permissions output directory {}",
+            parent.display()
+        )
+    })?;
+    if !parent_meta.file_type().is_dir() {
+        anyhow::bail!(
+            "--permissions-out parent {} must be a real directory",
+            parent.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        if parent_meta.uid() != euid {
+            anyhow::bail!(
+                "--permissions-out parent {} is not owned by the current user",
+                parent.display()
+            );
+        }
+        if parent_meta.mode() & 0o022 != 0 {
+            anyhow::bail!(
+                "--permissions-out parent {} must not be group- or world-writable",
+                parent.display()
+            );
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("opening permissions output {}", path.display()))?;
+    file.write_all(json.as_bytes())
+        .with_context(|| format!("writing permissions output {}", path.display()))?;
+    file.flush()?;
+    Ok(())
+}
+
+fn run_check_permissions(out_path: Option<&Path>) -> Result<()> {
+    let (screen, ax) = probe_current_permissions();
+    let json = format_permissions_json(screen, ax);
+    if let Some(path) = out_path {
+        write_permissions_json(path, &json)?;
+    } else {
+        print!("{json}");
+    }
+    Ok(())
 }
 
 /// Prevent macOS from going to sleep, dimming/sleeping the display, idle-
@@ -2160,6 +2263,10 @@ fn main() -> Result<()> {
     // strictly BEFORE building the multi-threaded Tokio runtime so
     // `std::env::set_var` is guaranteed single-threaded (no POSIX getenv UB).
     let mut args = Args::parse();
+    if args.check_permissions {
+        run_check_permissions(args.permissions_out.as_deref())?;
+        return Ok(());
+    }
     let status_dir: Option<PathBuf> = args
         .config
         .as_deref()
@@ -4726,5 +4833,70 @@ mod config_tests {
         fs::remove_file(&path).ok();
         assert_eq!(args.cert.as_deref(), Some(Path::new("/etc/ssl/macrdp.pem")));
         assert_eq!(args.key.as_deref(), Some(Path::new("/etc/ssl/macrdp.key")));
+    }
+
+    #[test]
+    fn check_permissions_flags_parse_and_format_json() {
+        let parsed = Args::try_parse_from(["macrdp", "--check-permissions"]).unwrap();
+        assert!(parsed.check_permissions);
+        assert!(parsed.permissions_out.is_none());
+
+        let with_out = Args::try_parse_from([
+            "macrdp",
+            "--check-permissions",
+            "--permissions-out",
+            "/tmp/macrdp-perm/status.json",
+        ])
+        .unwrap();
+        assert!(with_out.check_permissions);
+        assert_eq!(
+            with_out.permissions_out.as_deref(),
+            Some(Path::new("/tmp/macrdp-perm/status.json"))
+        );
+
+        assert!(Args::try_parse_from(["macrdp", "--permissions-out", "/tmp/out.json"]).is_err());
+        assert_eq!(
+            format_permissions_json(true, false),
+            "{\"screen_recording\":true,\"accessibility\":false}\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_permissions_json_requires_private_dir_and_rejects_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "macrdp-perm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let out = base.join("status.json");
+        let payload = format_permissions_json(true, true);
+        write_permissions_json(&out, &payload).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), payload);
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target = base.join("real.txt");
+        fs::write(&target, "keep").unwrap();
+        let link = base.join("link.json");
+        symlink(&target, &link).unwrap();
+        assert!(write_permissions_json(&link, &payload).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(write_permissions_json(&base.join("open.json"), &payload).is_err());
+
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }
