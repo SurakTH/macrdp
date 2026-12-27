@@ -538,12 +538,32 @@ MacBook panel missing after disconnect.
 
 ## Controller video controls
 
-Stable uses the 1920×1080 AVC420 settings tested in Windows Remote Desktop
-over wired LAN. It uses 60 FPS, a 60 Mbps adaptive encoder target, TCP, one
-frame in flight, and two trailing pictures. Responsive capture, fast flush, and
-NV12 are off. For a slower connection, adjust the target in Video → Bitrate.
-Select the profile to review the changes, then choose Apply to save and restart
-a running managed server.
+The **Video** tab owns the segmented **H.264 | H.265 (HEVC) | Bitmap** switcher
+and built-in resolution profiles (`1080p / 60`, `1440p / 60`, `4K / 60`, plus
+`4K / 60 Sharp Text (LAN)` for H.264 and `Sharp Text (HiDPI · 12 FPS)` for
+Bitmap). Switching codecs remembers each codec's profile, bitrate, resolution,
+and video tuning independently in `codec_profiles.json` without modifying
+Network, Audio, Virtual Display, Diagnostics, or Shortcut settings.
+
+Built-in H.264 and H.265 profiles are tuned for both Wi-Fi and LAN: they enable
+zero-copy GPU **NV12 capture** (`CAPTURE_NV12=1`), **H.264 Main Profile**
+(`H264_MAIN_PROFILE=1`, CABAC without B-frames, with automatic Baseline
+fallback), **Responsive capture** (`RESPONSIVE_CAPTURE=1`), **Adaptive
+bitrate** (`ADAPTIVE_BITRATE=1`), **TCP video pacing** (`3` unacknowledged
+frames for 1080p/1440p, `2` for 4K), 2 encoder frames in flight, 2 trailing
+flush frames, and `KEYFRAME_ON_CHANGE=0`:
+
+- **H.264**: `1080p / 60` (**25 Mbps**), `1440p / 60` (**45 Mbps**), `4K / 60`
+  (**60 Mbps**), and `4K / 60 Sharp Text (LAN)` (**90 Mbps**).
+- **H.265 (HEVC)**: `1080p / 60` (**18 Mbps**, high-speed off for sharpest
+  text), `1440p / 60` (**32 Mbps**, high-speed off), and `4K / 60` (**55 Mbps**,
+  `HEVC_HIGH_SPEED=1` for low 4K latency).
+
+Select any profile to review pending changes, then click **Apply** to save and
+restart a running managed server. Use the **Presets…** button in the bottom
+action bar to save, load, rename, delete, or **import/export `.json` files**
+for Personal Presets (covering Video, Audio, UDP, and Shortcut settings while
+excluding network exposure, passwords, and `EXTRA_FLAGS`).
 
 Video → Capture resolution controls the physical-screen capture via
 `CAPTURE_SIZE=WIDTHxHEIGHT`. Presets cover 720p through 4K, with a custom field.
@@ -551,47 +571,21 @@ Dimensions must be even and within 200–8192. Empty restores automatic sizing
 and removes old width/height pins from EXTRA_FLAGS. Virtual displays retain
 their independent VD_WIDTH/VD_HEIGHT and ignore CAPTURE_SIZE.
 
-Fast flush is optional. Its interval accepts 8–1000 ms, with quick choices at
-8, 10, 12, and 16 ms; enabling a fresh toggle starts at 10 ms. The tested client
-felt faster at 8 ms but sometimes showed image artifacts. Disabling the toggle
-restores capture cadence. Normal profiles also turn the experiment off.
+Fast flush is optional (under **Video → Advanced Video**). Its interval accepts
+8–1000 ms, with quick choices at 8, 10, 12, and 16 ms; enabling a fresh toggle
+starts at 10 ms. The tested client felt faster at 8 ms but sometimes showed
+image artifacts. Disabling the toggle restores capture cadence. Built-in
+profiles keep fast flush off.
 
 In **Video → Advanced Video**, **Encoder queue depth** controls how many
 frames can be in the encode and send pipeline at once. An empty field uses
-the server default of 2. For a 4K/60 comparison, keep resolution, bitrate,
-transport and flush settings fixed, then compare depths 1 and 2 during the
-same scrolling or motion sequence. Check both frame rate and input response.
-
-**Video → TCP video pacing** limits how far H.264/H.265 on TCP can run ahead of
-client acknowledgements. The switch suggests 3 outstanding frames when enabled,
-and the field accepts an explicit limit. Enter 0 to disable it. The server reads
-`H264_MAX_UNACKED_FRAMES` (CLI `--h264-max-unacked-frames`). Older configs
-with only `TCP_VIDEO_BACKPRESSURE=1` use a limit of 3. When both keys are
-present, the numeric value takes precedence. Status shows the saved limit.
-Compare limits with resolution, encoder depth, and bitrate held constant.
-
-**Video → Advanced Video → NV12 capture for AVC420 and HEVC** reduces capture
-CPU use on large displays and uses the same periodic and recovery keyframe
-schedule as BGRA (enabled by default in the 4K and HEVC profiles).
-
-Both **Connection** and **Video** use a segmented **H.264 | H.265 (HEVC) |
-Bitmap** switcher that remembers each codec's profile, bitrate, resolution, and
-tuning independently in `codec_profiles.json`. The built-in H.265 profiles use
-adaptive ceilings of **20 Mbps** (`1080p/60 HEVC Preview`), **35 Mbps**
-(`1440p/60 HEVC Preview`), and **60 Mbps** (`4K/60 HEVC Preview`), and all
-built-in profiles enable **Core Audio Tap** (`AUDIO_CORE_TAP=1`) by default.
-
-**Connection → 4K/60 Preview** stages a 3840 × 2160 physical capture, a 60 FPS
-limit, NV12, and an adaptive bitrate ceiling of 60 Mbps over TCP. It keeps the
-encoder queue at two frames and uses the standard flush cadence. A virtual display
-keeps its own resolution and may follow the client request. Choose Stable to
-restore the profile for 1080p typing. Use **Performance** to compare queued
-FPS, acknowledgement latency, and encoder or pacing skips during the same
-motion sequence.
-
-**Connection → 4K/60 Sharp Text (LAN)** raises the adaptive ceiling to 100 Mbps
-for finer lettering during scrolling. It uses the same capture, encoder queue and
-flush settings as 4K/60 Preview. The higher ceiling suits a fast wired link.
+the server default of 2. **TCP video pacing** limits how far H.264/H.265 on TCP
+can run ahead of client acknowledgements (`H264_MAX_UNACKED_FRAMES`, CLI
+`--h264-max-unacked-frames`; enter `0` to disable; legacy
+`TCP_VIDEO_BACKPRESSURE=1` maps to `3`). **NV12 capture for AVC420 and HEVC**
+reduces capture CPU use on large displays and is enabled by default across all
+built-in H.264 and H.265 profiles. Use **Performance** to compare queued FPS,
+acknowledgement latency, and encoder or pacing skips during motion.
 
 **Display → Virtual display → Resolution** includes 3840 × 2160 (4K).
 Enable **Keep the selected resolution** (`VD_FIXED_SIZE=1`) to retain that

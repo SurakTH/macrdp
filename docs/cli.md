@@ -565,6 +565,19 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   second, e.g. for the Windows connection-quality dialog.
                           #   Only clients that open the MCS message channel take
                           #   part (mstsc does). Idea from #235.
+--check-permissions       # One-shot read-only probe: checks this binary's live
+                          #   macOS Screen Recording (`CGPreflightScreenCaptureAccess`)
+                          #   and Accessibility (`AXIsProcessTrusted`) TCC grants
+                          #   without triggering any system dialog, emits JSON
+                          #   (`{"screen_recording":true,"accessibility":true}`), and
+                          #   exits immediately. Used by S' MacRDP Controller's
+                          #   Permissions tab via LaunchServices (`open -g -n -W`) so
+                          #   macOS evaluates TCC against S MacRDP.app itself.
+--permissions-out PATH    # Optional output file for `--check-permissions` JSON
+                          #   (requires `--check-permissions`). The parent directory
+                          #   must be owned by the current user with no group/other
+                          #   write bits; the file is written with `O_NOFOLLOW` and
+                          #   mode `0600`.
 ```
 
 Auth hardening (env-only, **on by default**). macrdp rate-limits and briefly
