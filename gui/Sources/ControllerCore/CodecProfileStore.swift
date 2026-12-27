@@ -10,15 +10,14 @@ public struct CodecProfileStore {
     public init(url: URL) { self.url = url }
 
     /// Keys remembered per video codec. Network exposure, virtual display layout,
-    /// and keyboard shortcuts are deliberately excluded.
+    /// audio, diagnostics, and keyboard shortcuts are deliberately excluded.
     public static let codecScopedKeys: Set<String> = [
         "HIDPI", "CAPTURE_SIZE", "FPS", "BITRATE", "ADAPTIVE_BITRATE",
         "AVC444", "HEVC_HIGH_SPEED", "H264_MAIN_PROFILE",
         "KEYFRAME_INTERVAL", "KEYFRAME_ON_CHANGE", "KEYFRAME_CHANGE_PCT", "KEYFRAME_CLICK_PCT",
         "H264_FRAMES_IN_FLIGHT", "FLUSH_FRAMES", "FLUSH_INTERVAL_MS", "RESPONSIVE_CAPTURE",
         "TCP_VIDEO_BACKPRESSURE", "H264_MAX_UNACKED_FRAMES", "CAPTURE_NV12",
-        "ENABLE_AAC", "AUDIO_CORE_TAP", "ENABLE_UDP_MULTITRANSPORT", "UDP_MIGRATE_EGFX",
-        "ENABLE_LOSSY_AUDIO", "UNMINIMIZE", "BLANK_RECOVERY", "STATS_ENDPOINT",
+        "ENABLE_UDP_MULTITRANSPORT", "UDP_MIGRATE_EGFX",
     ]
 
     public static func extract(from config: [String: String]) -> [String: String] {

@@ -39,9 +39,13 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.draft["TCP_VIDEO_BACKPRESSURE"], "0")
         model.revert()
         XCTAssertEqual(model.tcpPacingLimit, "4")
-        model.applyProfile(.stable)
+        model.applyProfile(.h264_1080)
+        XCTAssertTrue(model.tcpPacingEnabled)
+        XCTAssertEqual(model.tcpPacingLimit, "3")
+        XCTAssertEqual(model.selectedProfile, .h264_1080)
+        model.applyProfile(.bitmapSharp)
         XCTAssertFalse(model.tcpPacingEnabled)
-        XCTAssertEqual(model.selectedProfile, .stable)
+        XCTAssertEqual(model.selectedProfile, .bitmapSharp)
         XCTAssertEqual(SettingsModel.pacingLimit(in: ["TCP_VIDEO_BACKPRESSURE": "1"]), "3")
         XCTAssertEqual(SettingsModel.pacingLimit(in: ["EXTRA_FLAGS": "--h264-max-unacked-frames=6"]), "6")
     }
@@ -87,7 +91,7 @@ final class SettingsModelTests: XCTestCase {
             "VIRTUAL_DISPLAY": "1", "EXTRA_FLAGS": "--no-client-resolution --stretch",
         ])
         XCTAssertTrue(model.fixedVirtualResolution)
-        model.applyProfile(.stable)
+        model.applyProfile(.h264_1080)
         XCTAssertTrue(model.fixedVirtualResolution)
         model.setResolution("3840x2160")
         model.setFixedVirtualResolution(false)
@@ -98,60 +102,70 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.draft["VD_FIXED_SIZE"], "1")
     }
 
-    func testFourKPreviewStagesVideoAndStableCanRestoreItsDefaults() {
-        var initial = PerformanceProfile.stable.settings
+    func testFourKProfileStagesVideoAnd1080pCanRestoreItsDefaults() {
+        var initial = PerformanceProfile.h264_1080.settings
         initial.merge(["VIRTUAL_DISPLAY": "1", "VD_WIDTH": "2560", "VD_HEIGHT": "1440",
                        "BIND": "127.0.0.1:4390",
                        "EXTRA_FLAGS": "--avc444 --enable-h264 --enable-udp-multitransport --stretch"]) { _, new in new }
         let model = SettingsModel(controller: controller, initialConfig: initial)
-        model.applyProfile(.fourK)
-        XCTAssertEqual(model.selectedProfile, .fourK)
+        model.applyProfile(.h264_4k)
+        XCTAssertEqual(model.selectedProfile, .h264_4k)
         XCTAssertTrue(model.bool("CAPTURE_NV12"))
+        XCTAssertTrue(model.bool("H264_MAIN_PROFILE"))
         XCTAssertTrue(model.bool("RESPONSIVE_CAPTURE"))
         XCTAssertEqual(model.frameRate, "60")
         XCTAssertEqual(model.captureResolutionChoice, "3840x2160")
         XCTAssertEqual(model.bitrateMbps, "60")
         XCTAssertEqual(model.encoderQueueDepth, "2")
         XCTAssertFalse(model.fastFlushEnabled)
-        XCTAssertFalse(model.tcpPacingEnabled)
+        XCTAssertTrue(model.tcpPacingEnabled)
+        XCTAssertEqual(model.tcpPacingLimit, "2")
         XCTAssertEqual(model.resolution, "2560x1440")
         XCTAssertEqual(model.bindDisplay, "127.0.0.1:4390")
         XCTAssertEqual(model.draft["EXTRA_FLAGS"], "--stretch")
-        let preview = model.draft
-        model.applyProfile(.fourKText)
-        XCTAssertEqual(model.selectedProfile, .fourKText)
-        XCTAssertEqual(model.bitrateMbps, "100")
-        XCTAssertEqual(model.draft, preview.merging(["BITRATE": "100"]) { _, new in new })
-        model.applyProfile(.stable)
-        XCTAssertEqual(model.selectedProfile, .stable)
+        let fourK = model.draft
+        model.applyProfile(.h264_4kText)
+        XCTAssertEqual(model.selectedProfile, .h264_4kText)
+        XCTAssertEqual(model.bitrateMbps, "90")
+        XCTAssertEqual(model.draft, fourK.merging(["BITRATE": "90"]) { _, new in new })
+        model.applyProfile(.h264_1440)
+        XCTAssertEqual(model.selectedProfile, .h264_1440)
+        XCTAssertEqual(model.captureResolutionChoice, "2560x1440")
+        XCTAssertEqual(model.bitrateMbps, "45")
+        XCTAssertEqual(model.tcpPacingLimit, "3")
+        XCTAssertTrue(model.bool("CAPTURE_NV12"))
+        model.applyProfile(.h264_1080)
+        XCTAssertEqual(model.selectedProfile, .h264_1080)
         XCTAssertEqual(model.captureResolutionChoice, "1920x1080")
+        XCTAssertEqual(model.bitrateMbps, "25")
         XCTAssertEqual(model.encoderQueueDepth, "2")
-        XCTAssertFalse(model.bool("CAPTURE_NV12"))
+        XCTAssertTrue(model.bool("CAPTURE_NV12"))
+        XCTAssertTrue(model.bool("H264_MAIN_PROFILE"))
     }
 
     func testPerformanceProfilesPreviewEffectiveChangesAndPreserveShortcuts() {
-        var initial = PerformanceProfile.stable.settings
+        var initial = PerformanceProfile.h264_1080.settings
         initial["MAP_CTRL_TO_CMD"] = "0"
         initial["EXTRA_FLAGS"] = "--alt-tab-switch"
         let model = SettingsModel(controller: controller, initialConfig: initial)
-        XCTAssertEqual(model.selectedProfile, .stable)
+        XCTAssertEqual(model.selectedProfile, .h264_1080)
         XCTAssertTrue(model.pendingProfileChanges.isEmpty)
-        model.applyProfile(.fourKText)
-        XCTAssertEqual(model.selectedProfile, .fourKText)
+        model.applyProfile(.h264_4kText)
+        XCTAssertEqual(model.selectedProfile, .h264_4kText)
         XCTAssertEqual(model.draft["MAP_CTRL_TO_CMD"], "0")
         XCTAssertNil(model.draft["ALT_TAB_SWITCH"])
         XCTAssertEqual(model.draft["EXTRA_FLAGS"], "--alt-tab-switch")
         XCTAssertTrue(model.pendingProfileChanges.contains(.init(
             label: "Capture size", saved: "1920 × 1080", pending: "3840 × 2160")))
         XCTAssertTrue(model.pendingProfileChanges.contains(.init(
-            label: "Bitrate ceiling", saved: "60 Mbps", pending: "100 Mbps")))
+            label: "Bitrate ceiling", saved: "25 Mbps", pending: "90 Mbps")))
         XCTAssertNil(model.profileVirtualDisplaySize)
         model.revert()
         XCTAssertTrue(model.pendingProfileChanges.isEmpty)
 
         initial.merge(["VIRTUAL_DISPLAY": "1", "VD_WIDTH": "2560", "VD_HEIGHT": "1440"]) { _, new in new }
         let virtual = SettingsModel(controller: controller, initialConfig: initial)
-        virtual.applyProfile(.fourKText)
+        virtual.applyProfile(.h264_4kText)
         XCTAssertEqual(virtual.profileVirtualDisplaySize, "2560 × 1440")
         XCTAssertFalse(virtual.pendingProfileChanges.contains { $0.label == "Capture size" })
     }
@@ -180,7 +194,7 @@ final class SettingsModelTests: XCTestCase {
         model.setBool("AUDIO_CORE_TAP", true)
         model.personalPresetName = "New"
         model.savePersonalPreset()
-        model.applyProfile(.stable)
+        model.applyProfile(.bitmapSharp)
         XCTAssertFalse(model.bool("CAPTURE_NV12"))
         XCTAssertFalse(model.bool("H264_MAIN_PROFILE"))
         model.setBool("AUDIO_CORE_TAP", false)
@@ -198,7 +212,7 @@ final class SettingsModelTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = PersonalPresetStore(url: folder.appendingPathComponent("presets.json"))
-        var initial = PerformanceProfile.stable.settings
+        var initial = PerformanceProfile.h264_1080.settings
         initial.merge(["BIND": "0.0.0.0:4400", "ALLOW_IP": "192.168.1.2", "VIRTUAL_DISPLAY": "1", "VD_WIDTH": "2560"]) { _, v in v }
         var saves = 0
         var actions = 0
@@ -211,7 +225,7 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(try store.load().count, 1)
         XCTAssertEqual(saves, 0)
         XCTAssertEqual(actions, 0)
-        model.applyProfile(.native)
+        model.applyProfile(.bitmapSharp)
         model.loadPersonalPreset()
         XCTAssertEqual(model.fastFlushInterval, "10")
         XCTAssertEqual(model.draft["ENABLE_H264"], "1")
@@ -238,7 +252,7 @@ final class SettingsModelTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent("presets.json")
         try Data("broken".utf8).write(to: url)
-        let model = SettingsModel(controller: controller, initialConfig: PerformanceProfile.stable.settings,
+        let model = SettingsModel(controller: controller, initialConfig: PerformanceProfile.h264_1080.settings,
                                   presetStore: PersonalPresetStore(url: url))
         model.personalPresetName = "New"
         model.savePersonalPreset()
@@ -368,7 +382,7 @@ final class SettingsModelTests: XCTestCase {
             performAction: { _, _ in XCTFail("Must not start a stopped server") })
         model.apply()
         XCTAssertEqual(saves, 0)
-        model.applyProfile(.lan)
+        model.applyProfile(.h264_1440)
         model.apply()
         XCTAssertEqual(saves, 1)
         XCTAssertNotNil(model.applySuccessMessage)
@@ -401,7 +415,7 @@ final class SettingsModelTests: XCTestCase {
     }
 
     func testFastFlushIsIndependentAndProfilesRestoreStableCadence() {
-        let initial = PerformanceProfile.ultimate.settings
+        let initial = PerformanceProfile.h264_1080.settings
         let model = SettingsModel(controller: controller, initialConfig: initial)
         XCTAssertFalse(model.fastFlushEnabled)
         model.setFastFlushEnabled(true)
@@ -517,42 +531,48 @@ final class SettingsModelTests: XCTestCase {
 
     func test1440pHEVCProfileStagesTcpSettingsAndShowsPendingChanges() {
         let model = SettingsModel(controller: controller, initialConfig: ["BIND": "192.168.137.2:3390"])
-        model.applyProfile(.hevc1440)
-        XCTAssertEqual(model.selectedProfile, .hevc1440)
+        model.applyProfile(.hevc_1440)
+        XCTAssertEqual(model.selectedProfile, .hevc_1440)
         XCTAssertEqual(model.videoCodecPreference, .hevc)
         XCTAssertEqual(model.draft["CAPTURE_SIZE"], "2560x1440")
         XCTAssertEqual(model.draft["FPS"], "60")
-        XCTAssertEqual(model.draft["BITRATE"], "35")
+        XCTAssertEqual(model.draft["BITRATE"], "32")
         XCTAssertTrue(model.bool("CAPTURE_NV12"))
+        XCTAssertFalse(model.bool("HEVC_HIGH_SPEED"))
+        XCTAssertEqual(model.tcpPacingLimit, "3")
         XCTAssertFalse(model.bool("ENABLE_UDP_MULTITRANSPORT"))
         XCTAssertTrue(model.pendingProfileChanges.contains { $0.label == "Capture size" && $0.pending == "2560 × 1440" })
         XCTAssertEqual(model.draft["BIND"], "192.168.137.2:3390")
         XCTAssertNil(model.saved["CAPTURE_SIZE"])
-        model.applyProfile(.hevc1080)
-        XCTAssertEqual(model.draft["BITRATE"], "20")
-        model.applyProfile(.hevc4K)
-        XCTAssertEqual(model.draft["BITRATE"], "60")
+        model.applyProfile(.hevc_1080)
+        XCTAssertEqual(model.draft["BITRATE"], "18")
+        XCTAssertFalse(model.bool("HEVC_HIGH_SPEED"))
+        model.applyProfile(.hevc_4k)
+        XCTAssertEqual(model.draft["BITRATE"], "55")
+        XCTAssertEqual(model.tcpPacingLimit, "2")
         XCTAssertTrue(model.pendingProfileChanges.contains { $0.label == "Prioritize HEVC encoding speed" && $0.pending == "On" })
     }
 
-    func testStableProfileIsTheAcceptedVideoSettingsWithFastFlushOff() {
+    func test1080pH264ProfileIsTheAcceptedVideoSettingsWithFastFlushOff() {
         let model = SettingsModel(controller: controller, initialConfig: ["BIND": "0.0.0.0:3390"])
         model.setFastFlushInterval("8")
         model.setBool("PREFER_HEVC", true)
         model.setBool("HEVC_HIGH_SPEED", true)
-        model.applyProfile(.stable)
+        model.applyProfile(.h264_1080)
         XCTAssertFalse(model.bool("PREFER_HEVC"))
         XCTAssertFalse(model.bool("HEVC_HIGH_SPEED"))
-        XCTAssertEqual(model.selectedProfile, .stable)
+        XCTAssertEqual(model.selectedProfile, .h264_1080)
         XCTAssertEqual(model.draft["CAPTURE_SIZE"], "1920x1080")
         XCTAssertEqual(model.frameRate, "60")
-        XCTAssertEqual(model.bitrateMbps, "60")
+        XCTAssertEqual(model.bitrateMbps, "25")
         XCTAssertEqual(model.draft["FLUSH_FRAMES"], "2")
         XCTAssertEqual(model.draft["H264_FRAMES_IN_FLIGHT"], "2")
         XCTAssertEqual(model.draft["ENABLE_UDP_MULTITRANSPORT"], "0")
         XCTAssertFalse(model.fastFlushEnabled)
-        XCTAssertFalse(model.bool("RESPONSIVE_CAPTURE"))
-        XCTAssertFalse(model.bool("CAPTURE_NV12"))
+        XCTAssertTrue(model.bool("RESPONSIVE_CAPTURE"))
+        XCTAssertTrue(model.bool("CAPTURE_NV12"))
+        XCTAssertTrue(model.bool("H264_MAIN_PROFILE"))
+        XCTAssertEqual(model.tcpPacingLimit, "3")
         XCTAssertEqual(model.bindDisplay, "0.0.0.0:3390")
     }
 
@@ -596,8 +616,8 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.string("EXTRA_FLAGS"), "--stretch --unminimize")
         XCTAssertEqual(model.bitrateMbps, "17")
         model.setString("EXTRA_FLAGS", "--bitrate=9 --stretch")
-        model.applyProfile(.ultimate)
-        XCTAssertEqual(model.bitrateMbps, "25")
+        model.applyProfile(.hevc_1080)
+        XCTAssertEqual(model.bitrateMbps, "18")
         XCTAssertEqual(model.string("EXTRA_FLAGS"), "--stretch")
     }
 
@@ -609,7 +629,7 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.frameRate, "")
         XCTAssertEqual(model.string("EXTRA_FLAGS"), "--stretch")
         model.setString("EXTRA_FLAGS", "--fps=24 --stretch")
-        model.applyProfile(.lan)
+        model.applyProfile(.h264_1440)
         XCTAssertEqual(model.frameRate, "60")
         XCTAssertEqual(model.string("EXTRA_FLAGS"), "--stretch")
     }
@@ -728,20 +748,35 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(Set(grouped), Set(PerformanceProfile.allCases))
         XCTAssertEqual(grouped.count, PerformanceProfile.allCases.count)
 
-        let model = SettingsModel(controller: controller, initialConfig: PerformanceProfile.hevc1080.settings)
-        XCTAssertEqual(model.bitrateMbps, "20")
-        model.setBool("H264_MAIN_PROFILE", true)
+        let model = SettingsModel(controller: controller, initialConfig: PerformanceProfile.hevc_1080.settings)
+        XCTAssertEqual(model.bitrateMbps, "18")
+        model.setBool("H264_MAIN_PROFILE", false)
         XCTAssertTrue(model.pendingProfileChanges.contains {
-            $0.label == "H.264 Main Profile" && $0.saved == "Off" && $0.pending == "On"
+            $0.label == "H.264 Main Profile" && $0.saved == "On" && $0.pending == "Off"
         })
     }
 
-    func testAllBuiltInProfilesEnableCoreAudioTapByDefault() {
+    func testBuiltInProfilesOnlyModifyVideoSettingsAndPreserveAudioInputDiagnostics() {
+        let nonVideoInitial: [String: String] = [
+            "ENABLE_AAC": "1",
+            "AUDIO_CORE_TAP": "0",
+            "ENABLE_LOSSY_AUDIO": "1",
+            "UNMINIMIZE": "1",
+            "BLANK_RECOVERY": "1",
+            "STATS_ENDPOINT": "0",
+            "EXTRA_FLAGS": "--enable-aac --audio-core-tap",
+        ]
+        let model = SettingsModel(controller: controller, initialConfig: nonVideoInitial)
         for profile in PerformanceProfile.allCases {
-            XCTAssertEqual(
-                profile.settings["AUDIO_CORE_TAP"], "1",
-                "\(profile.rawValue) should prefer Core Audio Tap by default"
-            )
+            model.applyProfile(profile)
+            XCTAssertEqual(model.selectedProfile, profile)
+            XCTAssertEqual(model.draft["ENABLE_AAC"], "1", profile.rawValue)
+            XCTAssertEqual(model.draft["AUDIO_CORE_TAP"], "0", profile.rawValue)
+            XCTAssertEqual(model.draft["ENABLE_LOSSY_AUDIO"], "1", profile.rawValue)
+            XCTAssertEqual(model.draft["UNMINIMIZE"], "1", profile.rawValue)
+            XCTAssertEqual(model.draft["BLANK_RECOVERY"], "1", profile.rawValue)
+            XCTAssertEqual(model.draft["STATS_ENDPOINT"], "0", profile.rawValue)
+            XCTAssertEqual(model.draft["EXTRA_FLAGS"], "--enable-aac --audio-core-tap", profile.rawValue)
         }
     }
 
@@ -750,7 +785,7 @@ final class SettingsModelTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let codecStore = CodecProfileStore(url: dir.appendingPathComponent("codec_profiles.json"))
 
-        var initial = PerformanceProfile.stable.settings
+        var initial = PerformanceProfile.h264_1080.settings
         initial["BIND"] = "0.0.0.0:3390"
         let model = SettingsModel(
             controller: controller,
@@ -762,36 +797,44 @@ final class SettingsModelTests: XCTestCase {
             codecStore: codecStore
         )
 
-        // First-time switch from H.264 Stable (1080p) -> H.265 seeds 1080p HEVC (20 Mbps).
+        // First-time switch from H.264 1080p -> H.265 seeds 1080p HEVC (18 Mbps).
         model.setVideoCodecPreference(.hevc)
         XCTAssertEqual(model.videoCodecPreference, .hevc)
-        XCTAssertEqual(model.selectedProfile, .hevc1080)
-        XCTAssertEqual(model.bitrateMbps, "20")
+        XCTAssertEqual(model.selectedProfile, .hevc_1080)
+        XCTAssertEqual(model.bitrateMbps, "18")
 
-        // Customize H.265 to 1440p (35 Mbps) and apply.
-        model.applyProfile(.hevc1440)
-        XCTAssertEqual(model.bitrateMbps, "35")
+        // Customize H.265 to 1440p (32 Mbps) and apply.
+        model.applyProfile(.hevc_1440)
+        XCTAssertEqual(model.bitrateMbps, "32")
         model.apply()
 
-        // Switch back to H.264: restores Stable (1080p, 60 Mbps) without clobbering network.
+        // Switch back to H.264: restores 1080p / 60 (25 Mbps) without clobbering network.
         model.setVideoCodecPreference(.h264)
         XCTAssertEqual(model.videoCodecPreference, .h264)
-        XCTAssertEqual(model.selectedProfile, .stable)
-        XCTAssertEqual(model.bitrateMbps, "60")
+        XCTAssertEqual(model.selectedProfile, .h264_1080)
+        XCTAssertEqual(model.bitrateMbps, "25")
         XCTAssertEqual(model.draft["BIND"], "0.0.0.0:3390")
 
-        // Customize H.264 bitrate to 45 Mbps, then switch back to H.265 -> restores 1440p / 35 Mbps.
+        // Customize H.264 bitrate to 45 Mbps and turn Main Profile off, then switch back to H.265 -> restores 1440p / 32 Mbps.
         model.setBitrate("45")
-        model.setBool("H264_MAIN_PROFILE", true)
+        model.setBool("H264_MAIN_PROFILE", false)
         model.setVideoCodecPreference(.hevc)
-        XCTAssertEqual(model.selectedProfile, .hevc1440)
-        XCTAssertEqual(model.bitrateMbps, "35")
-        XCTAssertFalse(model.bool("H264_MAIN_PROFILE"))
+        XCTAssertEqual(model.selectedProfile, .hevc_1440)
+        XCTAssertEqual(model.bitrateMbps, "32")
+        XCTAssertTrue(model.bool("H264_MAIN_PROFILE"))
 
-        // Switch to H.264 again -> restores custom 45 Mbps + Main Profile.
+        // Switch to H.264 again -> restores custom 45 Mbps + Main Profile off.
         model.setVideoCodecPreference(.h264)
         XCTAssertEqual(model.bitrateMbps, "45")
-        XCTAssertTrue(model.bool("H264_MAIN_PROFILE"))
+        XCTAssertFalse(model.bool("H264_MAIN_PROFILE"))
+
+        // First-time switch from 1440p H.264 -> HEVC seeds 1440p HEVC and vice versa.
+        let tierModel = SettingsModel(controller: controller, initialConfig: PerformanceProfile.h264_1440.settings)
+        tierModel.setVideoCodecPreference(.hevc)
+        XCTAssertEqual(tierModel.selectedProfile, .hevc_1440)
+        let reverseTierModel = SettingsModel(controller: controller, initialConfig: PerformanceProfile.hevc_1440.settings)
+        reverseTierModel.setVideoCodecPreference(.h264)
+        XCTAssertEqual(reverseTierModel.selectedProfile, .h264_1440)
 
         // If a key exists in saved config.env (e.g. FLUSH_INTERVAL_MS=10) but is
         // absent from the target codec's snapshot, switching clears it explicitly
@@ -819,7 +862,7 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(writes.last?["FLUSH_INTERVAL_MS"], "")
     }
 
-    func testFrameRateTrimsWhitespaceAndNativeProfileStripsLegacyBitrate() {
+    func testFrameRateTrimsWhitespaceAndBitmapProfileStripsLegacyBitrate() {
         let model = SettingsModel(controller: controller, initialConfig: [
             "BIND": "0.0.0.0:3390",
             "ENABLE_H264": "1",
@@ -829,21 +872,21 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(model.draft["FPS"], "60")
         XCTAssertNil(model.validationError)
 
-        model.applyProfile(.native)
+        model.applyProfile(.bitmapSharp)
         XCTAssertEqual(model.draft["EXTRA_FLAGS"], "--stretch")
     }
 
-    func testBitmapRoundTripFromHEVCKeepsNativeProfileAndPresetsRespectCodecSnapshots() throws {
+    func testBitmapRoundTripFromHEVCKeepsBitmapProfileAndPresetsRespectCodecSnapshots() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let codecStore = CodecProfileStore(url: dir.appendingPathComponent("codec_profiles.json"))
         let presetStore = PersonalPresetStore(url: dir.appendingPathComponent("presets.json"))
-        let h264Preset = PersonalPreset(name: "1080p H264", settings: PerformanceProfile.stable.settings)
+        let h264Preset = PersonalPreset(name: "1080p H264", settings: PerformanceProfile.h264_1080.settings)
         try presetStore.save([h264Preset])
 
         let model = SettingsModel(
             controller: controller,
-            initialConfig: PerformanceProfile.hevc1440.settings,
+            initialConfig: PerformanceProfile.hevc_1440.settings,
             saveSettings: { _ in },
             performAction: { _, done in
                 done(ServerActionResult(success: true, message: "ok", running: false, repaired: false, needsPermissionAttention: false))
@@ -853,14 +896,14 @@ final class SettingsModelTests: XCTestCase {
         )
 
         // Switching HEVC -> Bitmap -> HEVC -> Bitmap must reset PREFER_HEVC="0"
-        // on every Bitmap visit so PerformanceProfile.native still matches.
+        // on every Bitmap visit so PerformanceProfile.bitmapSharp still matches.
         model.setVideoCodecPreference(.bitmap)
-        XCTAssertEqual(model.selectedProfile, .native)
+        XCTAssertEqual(model.selectedProfile, .bitmapSharp)
         XCTAssertEqual(model.draft["PREFER_HEVC"], "0")
         model.setVideoCodecPreference(.hevc)
-        XCTAssertEqual(model.selectedProfile, .hevc1440)
+        XCTAssertEqual(model.selectedProfile, .hevc_1440)
         model.setVideoCodecPreference(.bitmap)
-        XCTAssertEqual(model.selectedProfile, .native)
+        XCTAssertEqual(model.selectedProfile, .bitmapSharp)
         XCTAssertEqual(model.draft["PREFER_HEVC"], "0")
 
         // Set Up Remote Desktop preset from Bitmap restores/seeds H.264 instead of
@@ -878,7 +921,7 @@ final class SettingsModelTests: XCTestCase {
         model.selectPersonalPreset(h264Preset.id)
         model.loadPersonalPreset()
         XCTAssertEqual(model.videoCodecPreference, .h264)
-        XCTAssertEqual(model.bitrateMbps, "60")
+        XCTAssertEqual(model.bitrateMbps, "25")
         model.setVideoCodecPreference(.hevc)
         XCTAssertEqual(model.bitrateMbps, "42")
 
@@ -886,5 +929,27 @@ final class SettingsModelTests: XCTestCase {
         model.applyRemoteDesktopPreset()
         XCTAssertEqual(model.videoCodecPreference, .hevc)
         XCTAssertEqual(model.bitrateMbps, "42")
+    }
+
+    func testPersonalPresetExportAndImportAutoRenamesConflictsWithoutChangingDraft() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PersonalPresetStore(url: dir.appendingPathComponent("presets.json"))
+        let model = SettingsModel(controller: controller, initialConfig: PerformanceProfile.h264_1080.settings,
+                                  presetStore: store)
+        model.personalPresetName = "Studio 4K"
+        model.savePersonalPreset()
+        let exported = try model.exportPersonalPresetsData(all: false)
+        let exportURL = dir.appendingPathComponent(model.suggestedPresetExportFilename(all: false))
+        try exported.write(to: exportURL, options: .atomic)
+
+        model.setBitrate("77")
+        model.importPersonalPresets(from: exportURL)
+        XCTAssertNil(model.presetError)
+        XCTAssertEqual(model.personalPresets.count, 2)
+        XCTAssertTrue(model.personalPresets.contains { $0.name == "Studio 4K" })
+        XCTAssertTrue(model.personalPresets.contains { $0.name == "Studio 4K (Imported)" })
+        // Importing does not overwrite the active draft.
+        XCTAssertEqual(model.bitrateMbps, "77")
     }
 }

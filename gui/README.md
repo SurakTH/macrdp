@@ -85,26 +85,40 @@ automatic). Invalid FPS, bitrate, and client IP values prevent Apply. Turning of
 H.264 also turns off dependent AVC444 and UDP video migration settings. Choosing
 a bitrate removes old `--bitrate` overrides from Extra flags.
 
-The Connection and Video tabs share a segmented codec switcher (**H.264** |
-**H.265 (HEVC)** | **Bitmap**). Switching codecs remembers each codec's own
-profile, bitrate, resolution, and tuning separately in
-`~/Library/Application Support/s-macrdp/codec_profiles.json` without changing
-Network, Virtual Display, or shortcut settings. All built-in profiles prefer
-**Core Audio Tap** (`AUDIO_CORE_TAP=1`, with automatic ScreenCaptureKit
-fallback).
+The sidebar groups tabs into **Monitor** (`Status`, `Performance`), **Configure**
+(`Connection`, `Video`, `Display`, `Audio`, `Input`, `Redirection`), and **System**
+(`Permissions`, `Advanced`). A **Presets…** button in the bottom action bar opens
+the Personal Presets popover from any tab to save, load, rename, delete, or
+**import/export `.json` files** covering Video, Audio, UDP, and Shortcut settings
+(duplicate names on import are automatically renamed so existing presets are
+never overwritten).
+
+The **Video** tab owns the segmented codec switcher (**H.264** |
+**H.265 (HEVC)** | **Bitmap**) and built-in profiles. Switching codecs remembers
+each codec's own profile, bitrate, resolution, and video tuning separately in
+`~/Library/Application Support/s-macrdp/codec_profiles.json` without modifying
+Network, Audio, Virtual Display, Diagnostics, or Shortcut settings. Built-in
+H.264/H.265 profiles enable NV12 capture, H.264 Main Profile (with automatic
+Baseline fallback), responsive capture, adaptive bitrate, and TCP video pacing
+(`3` frames for 1080p/1440p, `2` frames for 4K) so they perform well on both
+Wi-Fi and LAN:
 
 | Codec | Profile | Intended use |
 |---|---|---|
-| H.264 | **Stable** | 1080p AVC420 at 60 FPS with a 60 Mbps adaptive encoder target over TCP, tested on wired LAN. |
-| H.264 | **4K/60 Preview** | 4K AVC420 at 60 FPS with NV12 capture and a 60 Mbps adaptive ceiling over TCP. |
-| H.264 | **4K/60 Sharp Text (LAN)** | 4K AVC420 at 60 FPS with a 100 Mbps adaptive ceiling for fast wired LANs. |
-| H.264 | **Ultimate** | Balanced AVC420: 60 FPS, 25 Mbps adaptive, UDP offered, AAC audio. |
-| H.264 | **LAN Max** | HiDPI AVC420 at 60 FPS, 50 Mbps, stable TCP and PCM audio. |
-| H.264 | **Fast** | Lowest latency: AVC420 at 60 FPS, 50 Mbps and a one-frame pipeline. |
-| H.265 | **1080p/60 HEVC Preview** | 1080p/60 HEVC (Windows App) with NV12 capture and a 20 Mbps adaptive ceiling. |
-| H.265 | **1440p/60 HEVC Preview** | 2560 × 1440 at 60 FPS HEVC with NV12 capture and a 35 Mbps adaptive ceiling. |
-| H.265 | **4K/60 HEVC Preview** | 4K/60 HEVC with high-speed encoding, NV12 capture, 60 Mbps adaptive ceiling, and 2-frame TCP pacing. |
-| Bitmap | **Native** | Sharpest static text/UI: HiDPI bitmap/RemoteFX at a stable 12 FPS. |
+| H.264 | **1080p / 60** | 1920 × 1080 H.264 Main Profile at 60 FPS, NV12, 3-frame TCP pacing, 25 Mbps adaptive ceiling. |
+| H.264 | **1440p / 60** | 2560 × 1440 H.264 Main Profile at 60 FPS, NV12, 3-frame TCP pacing, 45 Mbps adaptive ceiling. |
+| H.264 | **4K / 60** | 3840 × 2160 H.264 Main Profile at 60 FPS, NV12, 2-frame TCP pacing, 60 Mbps adaptive ceiling. |
+| H.264 | **4K / 60 Sharp Text (LAN)** | 4K / 60 H.264 Main Profile with a 90 Mbps adaptive ceiling for fast wired LANs. |
+| H.265 | **1080p / 60** | 1920 × 1080 HEVC at 60 FPS, NV12, 3-frame TCP pacing, 18 Mbps adaptive ceiling (max text sharpness). |
+| H.265 | **1440p / 60** | 2560 × 1440 HEVC at 60 FPS, NV12, 3-frame TCP pacing, 32 Mbps adaptive ceiling (max text sharpness). |
+| H.265 | **4K / 60** | 3840 × 2160 HEVC at 60 FPS with high-speed encoding, NV12, 2-frame TCP pacing, 55 Mbps adaptive ceiling. |
+| Bitmap | **Sharp Text (HiDPI · 12 FPS)** | Sharpest static text/UI: HiDPI bitmap/RemoteFX at a stable 12 FPS. |
+
+**Connection** focuses strictly on Network access (LAN toggle, Port, Allowed
+client IPs) and Account Password. **Display** includes the one-click **Set Up
+Headless Remote Desktop** quick setup. **Video → Advanced Video** holds TCP video
+pacing, encoder queue depth, responsive capture, fast flush, NV12, and
+experimental AVC444 diagnostics.
 
 The Connection tab's **Port** field changes the RDP listening port (default
 3390; valid range 1–65535). Apply saves it and restarts a running server, so
@@ -163,12 +177,17 @@ all-IDR encoding, which is heavy over TCP; leave it off for normal work.
   Keychain password (`"s-macrdp"`). Missing passwords surface on launch, in a
   top Status banner, and in the menu bar.
 - **Open Logs** — opens `~/Library/Logs/s-macrdp.log`.
-- **Permissions** — Screen Recording / Accessibility with **live ✓ / needs-grant
-  status** (parsed from the server log); clicking opens the System Settings pane.
-- **Quit S' MacRDP (Stop Server) · Quit Controller Only** — quitting (`Cmd+Q`
-  or the primary quit item) warns that active RDP sessions will disconnect,
-  offers **Quit & Stop Server**, **Quit Controller Only**, or **Cancel**, and
-  cleanly unloads the server LaunchAgent before exiting when stopping the server.
+- **Permissions** — Screen Recording / Accessibility with **live status** probed
+  directly against `S MacRDP.app` via `macrdp --check-permissions` (falling back
+  to the server log on older server builds); clicking **Refresh status** updates
+  immediately and offers **Restart Server to Apply** if Screen Recording was
+  granted while the server was already running.
+- **Quit Controller Only (Keep Server Running) · Quit S' MacRDP (Stop Server)** —
+  places the primary full-quit item (**Quit S' MacRDP (Stop Server)**) at the
+  very bottom of the menu bar menu. Quitting (`Cmd+Q` or the bottom quit item)
+  warns that active RDP sessions will disconnect, offers **Quit & Stop Server**,
+  **Quit Controller Only**, or **Cancel**, and cleanly unloads the server
+  LaunchAgent before exiting when stopping the server.
 
 ## Distribution (paid product)
 

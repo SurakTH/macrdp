@@ -5064,6 +5064,22 @@ mod macos {
     }
 }
 
+/// Read-only Accessibility (AX) probe that never surfaces a macOS system
+/// prompt. Used by `--check-permissions` and non-interactive status checks.
+#[cfg(target_os = "macos")]
+pub fn has_accessibility_access() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+    unsafe { AXIsProcessTrusted() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_accessibility_access() -> bool {
+    true
+}
+
 /// Probe whether this process has Accessibility (AX) permission, prompting if
 /// not. Without it, posted CGEvents are silently dropped by the WindowServer.
 #[cfg(target_os = "macos")]
