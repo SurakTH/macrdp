@@ -21,11 +21,29 @@ import AppKit
 import Darwin
 import UniformTypeIdentifiers
 
+func writeStderr(_ s: String) {
+    let data = Data(s.utf8)
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var written = 0
+        while written < raw.count {
+            let n = Darwin.write(STDERR_FILENO, base.advanced(by: written), raw.count - written)
+            if n > 0 {
+                written += n
+            } else if n < 0, errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+}
+
 let HUD_SOCKET_PATH: String = {
     if let s = ProcessInfo.processInfo.environment["MACRDP_HUD_SOCKET"], !s.isEmpty {
         return s
     }
-    FileHandle.standardError.write("hud: MACRDP_HUD_SOCKET is not set — exiting\n".data(using: .utf8)!)
+    writeStderr("hud: MACRDP_HUD_SOCKET is not set — exiting\n")
     exit(1)
 }()
 
@@ -318,7 +336,7 @@ final class IpcServer {
         signal(SIGPIPE, SIG_IGN)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            FileHandle.standardError.write("hud: socket(AF_UNIX) failed — exiting\n".data(using: .utf8)!)
+            writeStderr("hud: socket(AF_UNIX) failed — exiting\n")
             exit(1)
         }
 
@@ -327,7 +345,7 @@ final class IpcServer {
         let pathBytes = Array(HUD_SOCKET_PATH.utf8)
         let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
         guard !pathBytes.isEmpty && pathBytes.count <= maxPathLen else {
-            FileHandle.standardError.write("hud: socket path too long — exiting\n".data(using: .utf8)!)
+            writeStderr("hud: socket path too long — exiting\n")
             close(fd)
             exit(1)
         }
@@ -342,7 +360,7 @@ final class IpcServer {
         var existingStat = stat()
         if lstat(HUD_SOCKET_PATH, &existingStat) == 0 {
             guard (existingStat.st_mode & S_IFMT) == S_IFSOCK else {
-                FileHandle.standardError.write("hud: refusing to unlink non-socket at \(HUD_SOCKET_PATH) — exiting\n".data(using: .utf8)!)
+                writeStderr("hud: refusing to unlink non-socket at \(HUD_SOCKET_PATH) — exiting\n")
                 close(fd)
                 exit(1)
             }
@@ -358,23 +376,23 @@ final class IpcServer {
         }
         _ = umask(prevMask)
         guard bound == 0 else {
-            FileHandle.standardError.write("hud: bind(\(HUD_SOCKET_PATH)) failed: \(String(cString: strerror(errno))) — exiting\n".data(using: .utf8)!)
+            writeStderr("hud: bind(\(HUD_SOCKET_PATH)) failed: \(String(cString: strerror(errno))) — exiting\n")
             close(fd)
             exit(1)
         }
         guard chmod(HUD_SOCKET_PATH, 0o600) == 0 else {
-            FileHandle.standardError.write("hud: chmod 0600 failed — exiting\n".data(using: .utf8)!)
+            writeStderr("hud: chmod 0600 failed — exiting\n")
             _ = unlink(HUD_SOCKET_PATH)
             close(fd)
             exit(1)
         }
         guard listen(fd, 4) == 0 else {
-            FileHandle.standardError.write("hud: listen() failed — exiting\n".data(using: .utf8)!)
+            writeStderr("hud: listen() failed — exiting\n")
             _ = unlink(HUD_SOCKET_PATH)
             close(fd)
             exit(1)
         }
-        FileHandle.standardError.write("hud: listening on \(HUD_SOCKET_PATH)\n".data(using: .utf8)!)
+        writeStderr("hud: listening on \(HUD_SOCKET_PATH)\n")
 
         let myUid = geteuid()
         while true {
@@ -537,6 +555,7 @@ func watchParent(_ pid: pid_t) {
 
 // MARK: - Entry
 
+signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory) // no Dock icon; safe runloop. (.prohibited is a post-spike option)
 let controller = HudController()

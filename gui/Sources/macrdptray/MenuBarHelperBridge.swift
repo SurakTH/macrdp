@@ -11,17 +11,27 @@ private let menuBridgeLogger = Logger(subsystem: "io.github.surakth.macrdp.contr
 /// Menu Bar clicks while the main Controller stays a full `.regular` Dock app.
 final class MenuBarHelperBridge: @unchecked Sendable {
     private let onAction: (MenuBarAction) -> Void
+    private let onFallbackRequired: () -> Void
     private let lock = NSLock()
-    private let writeLock = NSLock()
+    private let writeQueue = DispatchQueue(
+        label: "io.github.surakth.macrdp.controller.menubar.write",
+        qos: .userInitiated
+    )
     private var process: Process?
     private var inWriteHandle: FileHandle?
     private var latestSnapshot: MenuBarSnapshot?
+    private var lastSentSnapshot: MenuBarSnapshot?
+    private var drainScheduled = false
     private var stopped = false
     private var restartCount = 0
     private var lastLaunchUptime: TimeInterval = 0
 
-    init(onAction: @escaping (MenuBarAction) -> Void) {
+    init(
+        onAction: @escaping (MenuBarAction) -> Void,
+        onFallbackRequired: @escaping () -> Void = {}
+    ) {
         self.onAction = onAction
+        self.onFallbackRequired = onFallbackRequired
     }
 
     /// Locate the embedded helper executable inside `S MacRDP Controller.app`,
@@ -58,32 +68,65 @@ final class MenuBarHelperBridge: @unchecked Sendable {
         return launch(helperURL: helperURL)
     }
 
+    /// Coalesce and push a menu snapshot to the helper asynchronously off the
+    /// main thread so a stalled helper pipe can never block AppKit.
     func send(_ snapshot: MenuBarSnapshot) {
-        guard let data = try? MenuBarIPC.encodeLine(snapshot) else { return }
-        writeLock.lock()
-        defer { writeLock.unlock() }
         lock.lock()
+        let unchanged = (snapshot == latestSnapshot && snapshot == lastSentSnapshot)
         latestSnapshot = snapshot
-        let handle = inWriteHandle
+        let shouldSchedule = !unchanged && !drainScheduled && !stopped && inWriteHandle != nil
+        if shouldSchedule {
+            drainScheduled = true
+        }
         lock.unlock()
-        guard let handle else { return }
-        writeAll(data, to: handle.fileDescriptor)
+        if shouldSchedule {
+            scheduleWriteDrain()
+        }
     }
 
     func stop() {
-        writeLock.lock()
         lock.lock()
         stopped = true
         let proc = process
         let handle = inWriteHandle
         process = nil
         inWriteHandle = nil
+        lastSentSnapshot = nil
+        drainScheduled = false
         lock.unlock()
-        try? handle?.close()
-        writeLock.unlock()
 
+        // Terminate the helper FIRST so any in-flight blocking write on
+        // `writeQueue` immediately unwinds with EPIPE before closing the fd.
         if let proc, proc.isRunning {
             proc.terminate()
+        }
+        if let handle {
+            writeQueue.async {
+                try? handle.close()
+            }
+        }
+    }
+
+    private func scheduleWriteDrain() {
+        writeQueue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                self.lock.lock()
+                guard !self.stopped,
+                      let handle = self.inWriteHandle,
+                      let snapshot = self.latestSnapshot,
+                      snapshot != self.lastSentSnapshot else {
+                    self.drainScheduled = false
+                    self.lock.unlock()
+                    return
+                }
+                self.lastSentSnapshot = snapshot
+                self.lock.unlock()
+
+                if let data = try? MenuBarIPC.encodeLine(snapshot) {
+                    self.writeAll(data, to: handle.fileDescriptor)
+                }
+            }
         }
     }
 
@@ -114,11 +157,9 @@ final class MenuBarHelperBridge: @unchecked Sendable {
         try? inPipe.fileHandleForReading.close()
         try? outPipe.fileHandleForWriting.close()
 
-        writeLock.lock()
         lock.lock()
         if stopped {
             lock.unlock()
-            writeLock.unlock()
             try? inPipe.fileHandleForWriting.close()
             try? outPipe.fileHandleForReading.close()
             if proc.isRunning { proc.terminate() }
@@ -126,14 +167,17 @@ final class MenuBarHelperBridge: @unchecked Sendable {
         }
         process = proc
         inWriteHandle = inPipe.fileHandleForWriting
+        lastSentSnapshot = nil
         lastLaunchUptime = ProcessInfo.processInfo.systemUptime
-        let pendingSnapshot = latestSnapshot
+        let shouldDrain = latestSnapshot != nil && !drainScheduled
+        if shouldDrain {
+            drainScheduled = true
+        }
         lock.unlock()
 
-        if let pendingSnapshot, let data = try? MenuBarIPC.encodeLine(pendingSnapshot) {
-            writeAll(data, to: inPipe.fileHandleForWriting.fileDescriptor)
+        if shouldDrain {
+            scheduleWriteDrain()
         }
-        writeLock.unlock()
 
         startStdoutReader(handle: outPipe.fileHandleForReading)
 
@@ -165,11 +209,13 @@ final class MenuBarHelperBridge: @unchecked Sendable {
                     if byte == 0x0A {
                         if !dropOversizedLine, let action = MenuBarIPC.decodeAction(from: buffer) {
                             menuBridgeLogger.notice("Received action from macrdpmenu: \(action.rawValue, privacy: .public)")
-                            // Dispatch directly onto the Main CFRunLoop rather than
-                            // DispatchQueue.main so NSApp.terminate(nil) / NSAlert.runModal()
-                            // never run inside _dispatch_main_queue_drain and deadlock
-                            // async DispatchQueue.main replies (e.g. applicationShouldTerminate).
-                            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                            // Dispatch directly onto the Main CFRunLoop in defaultMode
+                            // (NOT DispatchQueue.main and NOT commonModes) so:
+                            // (1) NSApp.terminate / NSAlert.runModal never execute inside
+                            //     _dispatch_main_queue_drain, and
+                            // (2) Menu Bar clicks never re-enter an already-active modal
+                            //     panel (NSModalPanelRunLoopMode).
+                            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
                                 self?.onAction(action)
                             }
                             CFRunLoopWakeUp(CFRunLoopGetMain())
@@ -190,11 +236,9 @@ final class MenuBarHelperBridge: @unchecked Sendable {
     }
 
     private func handleTermination(exited: Process, helperURL: URL) {
-        writeLock.lock()
         lock.lock()
         guard !stopped, process === exited else {
             lock.unlock()
-            writeLock.unlock()
             return
         }
         let uptime = ProcessInfo.processInfo.systemUptime - lastLaunchUptime
@@ -206,22 +250,39 @@ final class MenuBarHelperBridge: @unchecked Sendable {
         let oldHandle = inWriteHandle
         process = nil
         inWriteHandle = nil
+        lastSentSnapshot = nil
+        drainScheduled = false
         lock.unlock()
-        try? oldHandle?.close()
-        writeLock.unlock()
+
+        if let oldHandle {
+            writeQueue.async {
+                try? oldHandle.close()
+            }
+        }
 
         menuBridgeLogger.notice("macrdpmenu helper exited status=\(exited.terminationStatus) attempt=\(attempt)")
-        guard attempt <= 5 else { return }
+        guard attempt <= 5 else {
+            triggerFallback()
+            return
+        }
         let delay = min(8.0, pow(2.0, Double(attempt - 1)))
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             let shouldRelaunch = !self.stopped && self.process == nil
             self.lock.unlock()
-            if shouldRelaunch {
-                _ = self.launch(helperURL: helperURL)
+            if shouldRelaunch, !self.launch(helperURL: helperURL) {
+                self.triggerFallback()
             }
         }
+    }
+
+    private func triggerFallback() {
+        menuBridgeLogger.error("macrdpmenu helper unavailable; activating in-process statusItem fallback")
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            self?.onFallbackRequired()
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     private func writeAll(_ data: Data, to fd: Int32) {

@@ -46,11 +46,29 @@
 import Cocoa
 import Darwin
 
+func writeStderr(_ s: String) {
+    let data = Data(s.utf8)
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var written = 0
+        while written < raw.count {
+            let n = Darwin.write(STDERR_FILENO, base.advanced(by: written), raw.count - written)
+            if n > 0 {
+                written += n
+            } else if n < 0, errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+}
+
 let SHIELD_SOCKET_PATH: String = {
     if let s = ProcessInfo.processInfo.environment["MACRDP_SHIELD_SOCKET"], !s.isEmpty {
         return s
     }
-    FileHandle.standardError.write("macrdpshield: MACRDP_SHIELD_SOCKET is not set — exiting\n".data(using: .utf8)!)
+    writeStderr("macrdpshield: MACRDP_SHIELD_SOCKET is not set — exiting\n")
     exit(1)
 }()
 
@@ -67,7 +85,7 @@ func monotonicNow() -> Double {
 }
 
 func logLine(_ s: String) {
-    FileHandle.standardError.write("macrdpshield: \(s)\n".data(using: .utf8)!)
+    writeStderr("macrdpshield: \(s)\n")
 }
 
 // MARK: - Shield windows
@@ -406,6 +424,7 @@ func watchParent(_ pid: Int32) {
 
 // MARK: - Entry
 
+signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 

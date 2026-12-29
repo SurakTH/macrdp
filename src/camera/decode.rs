@@ -325,6 +325,10 @@ pub struct H264Decoder {
     /// Last time a VTDecompressionSession was built, to rate-limit malicious
     /// per-frame SPS/PPS cycling that would otherwise thrash VideoToolbox.
     last_session_build: Option<Instant>,
+    /// Latched when SPS/PPS changed while a rebuild was rate-limited so the
+    /// stale session is still torn down and rebuilt once the cooldown elapses
+    /// (instead of comparing equal to the updated `sps`/`pps` forever).
+    pending_session_rebuild: bool,
 }
 
 const MIN_SESSION_REBUILD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -352,6 +356,7 @@ impl H264Decoder {
             cb_state,
             warned: false,
             last_session_build: None,
+            pending_session_rebuild: false,
         })
     }
 
@@ -389,14 +394,19 @@ impl H264Decoder {
         }
 
         if params_changed && !self.session.is_null() {
+            self.pending_session_rebuild = true;
+        }
+        if self.pending_session_rebuild && !self.session.is_null() {
             if self
                 .last_session_build
                 .is_some_and(|t| t.elapsed() < MIN_SESSION_REBUILD_INTERVAL)
             {
-                // Rate-limit session teardown/recreation against per-frame SPS/PPS cycling.
+                // Rate-limit session teardown/recreation against per-frame SPS/PPS cycling,
+                // keeping `pending_session_rebuild = true` so we rebuild once cooldown ends.
                 return;
             }
             self.teardown_session();
+            self.pending_session_rebuild = false;
             self.warned = false;
         }
 
@@ -623,5 +633,38 @@ impl<'a> Iterator for AnnexBNals<'a> {
         };
         self.pos = nal_end;
         Some(&self.buf[nal_start..nal_end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limited_sps_change_latches_pending_rebuild() {
+        let mut dec = H264Decoder::new(640, 480, None).unwrap();
+        // Simulate an active session built just now with SPS A.
+        dec.sps = Some(vec![0x67, 0x42, 0x00, 0x1e]);
+        dec.pps = Some(vec![0x68, 0xce, 0x38, 0x80]);
+        dec.last_session_build = Some(Instant::now());
+        // Use a non-null sentinel pointer (never dereferenced while rate-limited).
+        dec.session = 0x1 as VtDecompressionSessionRef;
+
+        // Frame 1 arrives within 500 ms with SPS B: updates `sps`, latches
+        // `pending_session_rebuild`, and returns early without touching `session`.
+        let frame_b = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, // SPS B
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80, // PPS
+        ];
+        dec.decode(&frame_b);
+        assert!(dec.pending_session_rebuild);
+
+        // Frame 2 repeats SPS B while still inside the cooldown window:
+        // `params_changed` is false, yet `pending_session_rebuild` stays true.
+        dec.decode(&frame_b);
+        assert!(dec.pending_session_rebuild);
+
+        // Clear sentinel before Drop runs teardown_session().
+        dec.session = ptr::null();
     }
 }

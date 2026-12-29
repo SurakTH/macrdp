@@ -21,6 +21,8 @@ private let logger = Logger(subsystem: "io.github.surakth.macrdp.controller.menu
 final class MenuBarHelperDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
+    private var menuIsOpen = false
+    private var needsMenuRebuild = false
     private var snapshot = MenuBarSnapshot(
         header: "S' MacRDP Controller",
         running: false,
@@ -56,14 +58,35 @@ final class MenuBarHelperDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        rebuildMenu()
+        if !menuIsOpen {
+            rebuildMenu()
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
+        if needsMenuRebuild {
+            needsMenuRebuild = false
+            rebuildMenu()
+        }
     }
 
     private func apply(_ next: MenuBarSnapshot) {
+        guard next != snapshot else { return }
         snapshot = next
         statusItem.button?.alphaValue = next.running ? 1.0 : 0.4
         statusItem.button?.toolTip = next.tooltip
-        rebuildMenu()
+        if menuIsOpen {
+            // Never tear down / recreate menu items while the user is hovering
+            // or clicking inside the open dropdown; apply after close instead.
+            needsMenuRebuild = true
+        } else {
+            rebuildMenu()
+        }
     }
 
     private func rebuildMenu() {
@@ -133,17 +156,15 @@ final class MenuBarHelperDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 
     /// Hand cooperative activation (macOS 14–27) from this active helper to the
     /// background `.regular` Controller app before dispatching actions that may
-    /// present a window or modal alert.
+    /// present a window or modal alert (including Stop/Restart error or password
+    /// prompts; yielding grants permission without forcing a Space switch unless
+    /// the Controller explicitly activates).
     private func yieldActivationIfNeeded(for action: MenuBarAction) {
-        switch action {
-        case .showSettings, .setPassword, .checkForUpdates, .quitWithServer, .quitControllerOnly, .start:
-            if #available(macOS 14.0, *),
-               let pid = parentPID,
-               let parentApp = NSRunningApplication(processIdentifier: pid) {
-                NSApp.yieldActivation(to: parentApp)
-            }
-        case .stop, .restart:
-            break
+        _ = action
+        if #available(macOS 14.0, *),
+           let pid = parentPID,
+           let parentApp = NSRunningApplication(processIdentifier: pid) {
+            NSApp.yieldActivation(to: parentApp)
         }
     }
 

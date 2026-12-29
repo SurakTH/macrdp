@@ -147,6 +147,9 @@ enum ConnState {
     /// so a spoofed source can't make it do work or send traffic for it.
     SynReceived,
     Established,
+    /// Closed due to unrecoverable congestion (e.g. outbound queue overflow)
+    /// so partial TLS/DTLS framing corruption is never emitted.
+    Closed,
 }
 
 struct Unacked {
@@ -267,12 +270,22 @@ impl RdpeudpState {
     }
 
     /// Queue application bytes for reliable delivery, then pump.
+    ///
+    /// Enforces `MAX_OUT_QUEUE_BYTES` atomically: if appending `data` would
+    /// exceed the cap, we fail-close the tunnel instead of silently truncating
+    /// mid-chunk (which would chop TLS ciphertext records or DTLS datagrams in
+    /// half and permanently corrupt upper-layer framing).
     pub fn enqueue(&mut self, now_ms: u64, data: &[u8]) -> StepOutput {
-        let room = MAX_OUT_QUEUE_BYTES.saturating_sub(self.out_queue.len());
-        if room > 0 {
-            let take = data.len().min(room);
-            self.out_queue.extend(data[..take].iter().copied());
+        if self.state == ConnState::Closed {
+            return StepOutput::default();
         }
+        if self.out_queue.len().saturating_add(data.len()) > MAX_OUT_QUEUE_BYTES {
+            self.out_queue.clear();
+            self.unacked.clear();
+            self.state = ConnState::Closed;
+            return StepOutput::default();
+        }
+        self.out_queue.extend(data.iter().copied());
         let mut out = StepOutput::default();
         self.pump(now_ms, &mut out);
         out
@@ -292,6 +305,9 @@ impl RdpeudpState {
     }
 
     fn handle(&mut self, dg: &Datagram, out: &mut StepOutput) {
+        if self.state == ConnState::Closed {
+            return;
+        }
         // Learn the peer's first sequence number from its SYN / SYN+ACK.
         if let Some(syn) = &dg.syn {
             self.peer_recv_window = self.peer_recv_window.max(dg.fec.recv_window).max(1);
@@ -334,7 +350,7 @@ impl RdpeudpState {
             match self.state {
                 // Never accept non-SYN datagrams before the SYN handshake has
                 // started (return-routability guard for GHSA-hj29-c88f-pgxc).
-                ConnState::Listen | ConnState::SynSent => return,
+                ConnState::Listen | ConnState::SynSent | ConnState::Closed => return,
                 ConnState::SynReceived => {
                     // Return routability: only a peer that received our SYN+ACK knows
                     // the ISN it carried. Anything else is dropped unprocessed.
@@ -1714,12 +1730,38 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_caps_out_queue_size() {
-        let mut state = RdpeudpState::new(Role::Server, Config::default());
+    fn enqueue_overflow_fail_closes_without_partial_truncation() {
+        let (mut client, mut server, now) = handshook();
+        assert!(server.is_established());
         let chunk = vec![0x42u8; 1024 * 1024];
-        for _ in 0..8 {
-            state.enqueue(0, &chunk);
+        // First enqueue fills the in-flight `unacked` window and buffers the
+        // rest in `out_queue`; top `out_queue` up to the exact cap.
+        for _ in 0..4 {
+            server.enqueue(now, &chunk);
         }
-        assert!(state.out_queue.len() <= MAX_OUT_QUEUE_BYTES);
+        assert!(server.is_established());
+        let remaining = MAX_OUT_QUEUE_BYTES - server.out_queue.len();
+        if remaining > 0 {
+            server.enqueue(now, &vec![0x43u8; remaining]);
+        }
+        assert!(server.is_established());
+        assert_eq!(server.out_queue.len(), MAX_OUT_QUEUE_BYTES);
+        // Pushing past the cap must fail-close cleanly rather than chopping a
+        // TLS/DTLS record in half.
+        let out = server.enqueue(now, &[0x99u8; 16]);
+        assert!(out.to_send.is_empty());
+        assert_eq!(server.state, ConnState::Closed);
+        assert!(!server.is_established());
+        assert!(server.out_queue.is_empty());
+        assert!(server.unacked.is_empty());
+        // Subsequent enqueues and inbound frames stay closed.
+        assert!(server.enqueue(now + 1, &[0xAA]).to_send.is_empty());
+        let client_out = client.enqueue(now + 1, b"ping");
+        if let Some(pkt) = client_out.to_send.first() {
+            let rx = server.step(now + 2, Some(pkt));
+            assert!(rx.delivered.is_empty());
+            assert!(rx.to_send.is_empty());
+            assert_eq!(server.state, ConnState::Closed);
+        }
     }
 }

@@ -134,13 +134,17 @@ extension AppController {
             return
         }
         CameraExtensionManager.shared.activate { [weak self] result in
-            DispatchQueue.main.async { self?.presentCameraResult(result, action: .activate) }
+            AppController.runOnMainRunLoop { [weak self] in
+                self?.presentCameraResult(result, action: .activate)
+            }
         }
     }
 
     @objc func disableCameraRedirection() {
         CameraExtensionManager.shared.deactivate { [weak self] result in
-            DispatchQueue.main.async { self?.presentCameraResult(result, action: .deactivate) }
+            AppController.runOnMainRunLoop { [weak self] in
+                self?.presentCameraResult(result, action: .deactivate)
+            }
         }
     }
 

@@ -347,6 +347,8 @@ mod imp {
     const USB_REQ_GET_DESCRIPTOR: u8 = 0x06;
     const USB_DESCRIPTOR_TYPE_DEVICE: u8 = 1;
     const USB_DESCRIPTOR_TYPE_CONFIGURATION: u8 = 2;
+    const USB_DESCRIPTOR_TYPE_OTHER_SPEED_CONFIG: u8 = 7;
+    const MAX_USB_CONFIGURATIONS: u8 = 8;
     const MAX_CONFIG_DESCRIPTOR_BYTES: usize = 4096;
     const MAX_QUEUED_TRANSFERS: usize = 256;
     const MAX_CONCURRENT_TRANSFERS: usize = 64;
@@ -444,10 +446,21 @@ mod imp {
     }
 
     /// The ctx handed to the C callbacks: a bounded channel into the driver
-    /// loop. Leaked for the controller's lifetime (a late callback after
-    /// teardown is harmless — `try_send` just drops once the receiver is gone).
+    /// loop plus an atomic controller pointer so a `try_send` overflow can
+    /// immediately complete the kernel transfer with `STATUS_STALL` instead of
+    /// leaking `token` in `usb_spike.m`'s `tokenMap`/`prefetchReads`.
     struct CallbackCtx {
         tx: tokio::sync::mpsc::Sender<TransferReq>,
+        controller: std::sync::Arc<std::sync::atomic::AtomicPtr<c_void>>,
+    }
+
+    fn stall_dropped_transfer(ctx: &CallbackCtx, token: u64) {
+        let raw = ctx.controller.load(std::sync::atomic::Ordering::Acquire);
+        if !raw.is_null() {
+            unsafe {
+                macrdp_usb_complete_transfer(raw, token, std::ptr::null(), 0, STATUS_STALL);
+            }
+        }
     }
 
     extern "C" fn control_in_cb(ctx: *mut c_void, token: u64, setup8: *const u8, max_len: u32) {
@@ -456,11 +469,17 @@ mod imp {
         let ctx = unsafe { &*(ctx as *const CallbackCtx) };
         let mut setup = [0u8; 8];
         unsafe { std::ptr::copy_nonoverlapping(setup8, setup.as_mut_ptr(), 8) };
-        let _ = ctx.tx.try_send(TransferReq::ControlIn {
-            token,
-            setup,
-            max_len,
-        });
+        if ctx
+            .tx
+            .try_send(TransferReq::ControlIn {
+                token,
+                setup,
+                max_len,
+            })
+            .is_err()
+        {
+            stall_dropped_transfer(ctx, token);
+        }
     }
 
     extern "C" fn control_out_cb(
@@ -480,9 +499,13 @@ mod imp {
         } else {
             Vec::new()
         };
-        let _ = ctx
+        if ctx
             .tx
-            .try_send(TransferReq::ControlOut { token, setup, data });
+            .try_send(TransferReq::ControlOut { token, setup, data })
+            .is_err()
+        {
+            stall_dropped_transfer(ctx, token);
+        }
     }
 
     extern "C" fn bulk_cb(
@@ -502,13 +525,19 @@ mod imp {
         } else {
             Vec::new()
         };
-        let _ = ctx.tx.try_send(TransferReq::Bulk {
-            token,
-            endpoint_address: endpoint_address as u8,
-            is_in,
-            length: out_len,
-            data,
-        });
+        if ctx
+            .tx
+            .try_send(TransferReq::Bulk {
+                token,
+                endpoint_address: endpoint_address as u8,
+                is_in,
+                length: out_len,
+                data,
+            })
+            .is_err()
+        {
+            stall_dropped_transfer(ctx, token);
+        }
     }
 
     /// Owns the opaque UserHCI controller handle; `destroy` on drop. Only the
@@ -517,7 +546,10 @@ mod imp {
     /// tokio threads: concurrent `complete_*` calls just enqueue blocks on the one
     /// serial queue (Send for the move into tasks, Sync for `Arc` sharing between
     /// them; `destroy` needs `&mut`/drop, so it can't race the shared calls).
-    struct ControllerHandle(*mut c_void);
+    struct ControllerHandle {
+        raw: *mut c_void,
+        cb_controller: std::sync::Arc<std::sync::atomic::AtomicPtr<c_void>>,
+    }
     unsafe impl Send for ControllerHandle {}
     unsafe impl Sync for ControllerHandle {}
     impl ControllerHandle {
@@ -527,19 +559,23 @@ mod imp {
         fn complete_in(&self, token: u64, bytes: &[u8], max_len: u32, status: i32) {
             let clamped = &bytes[..bytes.len().min(max_len as usize)];
             let len = u32::try_from(clamped.len()).unwrap_or(u32::MAX);
-            unsafe { macrdp_usb_complete_transfer(self.0, token, clamped.as_ptr(), len, status) };
+            unsafe { macrdp_usb_complete_transfer(self.raw, token, clamped.as_ptr(), len, status) };
         }
 
         /// Complete an OUT transfer: no data to copy back; `moved` is the number of
         /// bytes the device accepted (reported as the transfer length).
         fn complete_out(&self, token: u64, moved: u32, status: i32) {
-            unsafe { macrdp_usb_complete_transfer(self.0, token, std::ptr::null(), moved, status) };
+            unsafe {
+                macrdp_usb_complete_transfer(self.raw, token, std::ptr::null(), moved, status)
+            };
         }
     }
     impl Drop for ControllerHandle {
         fn drop(&mut self) {
-            let raw = self.0;
-            self.0 = std::ptr::null_mut();
+            self.cb_controller
+                .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+            let raw = self.raw;
+            self.raw = std::ptr::null_mut();
             if raw.is_null() {
                 return;
             }
@@ -591,27 +627,47 @@ mod imp {
             }
         };
 
-        let (cached_cfg_desc, pipes_res) = match fetch_and_select_client_config(&handle).await {
-            Ok((cfg_desc, pipes_res)) => (cfg_desc, pipes_res),
-            Err(e) => {
-                warn!(error = %e, "USB redirection: configuration descriptor fetch failed — refusing to present");
+        let num_configs = cached_dev_desc[17];
+        if !(1..=MAX_USB_CONFIGURATIONS).contains(&num_configs) {
+            warn!(
+                num_configs,
+                "USB redirection: invalid bNumConfigurations (expected 1..={MAX_USB_CONFIGURATIONS}) — refusing to present"
+            );
+            return;
+        }
+
+        // Fetch and validate EVERY configuration descriptor advertised by
+        // `bNumConfigurations` BEFORE instantiating UserHCI so a hostile client
+        // cannot hide a blocked HID/CDC interface in Configuration 1+.
+        let mut cached_cfgs: Vec<Vec<u8>> = Vec::with_capacity(usize::from(num_configs));
+        for cfg_idx in 0..num_configs {
+            let cfg_desc = match fetch_client_config_descriptor(&handle, cfg_idx).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    warn!(cfg_idx, error = %e, "USB redirection: configuration descriptor fetch failed — refusing to present");
+                    return;
+                }
+            };
+            if let Err(reason) = super::check_usb_class_policy(device_class, &cfg_desc) {
+                warn!(cfg_idx, reason = %reason, "USB redirection: blocked device by USB class policy");
                 return;
             }
-        };
+            if let Err(reason) = super::check_usb_class_policy(cached_dev_desc[4], &cfg_desc) {
+                warn!(cfg_idx, reason = %reason, "USB redirection: blocked device by raw descriptor class policy");
+                return;
+            }
+            cached_cfgs.push(cfg_desc);
+        }
 
-        if let Err(reason) = super::check_usb_class_policy(device_class, &cached_cfg_desc) {
-            warn!(reason = %reason, "USB redirection: blocked device by USB class policy");
-            return;
-        }
-        // Also validate the device class byte inside the cached raw descriptor
-        // so it matches the checked descriptor.
-        if let Err(reason) = super::check_usb_class_policy(cached_dev_desc[4], &cached_cfg_desc) {
-            warn!(reason = %reason, "USB redirection: blocked device by raw descriptor class policy");
-            return;
-        }
+        let pipes_res = select_client_config(&handle, &cached_cfgs[0]).await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<TransferReq>(MAX_QUEUED_TRANSFERS);
-        let ctx = Box::into_raw(Box::new(CallbackCtx { tx }));
+        let cb_controller =
+            std::sync::Arc::new(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
+        let ctx = Box::into_raw(Box::new(CallbackCtx {
+            tx,
+            controller: std::sync::Arc::clone(&cb_controller),
+        }));
         let mut err: c_int = 0;
         let raw = unsafe {
             macrdp_usb_controller_create(
@@ -626,7 +682,8 @@ mod imp {
             warn!(err, "USB redirection: UserHCI controller unavailable (needs the entitled build) — not presenting");
             return;
         }
-        let controller = std::sync::Arc::new(ControllerHandle(raw));
+        cb_controller.store(raw, std::sync::atomic::Ordering::Release);
+        let controller = std::sync::Arc::new(ControllerHandle { raw, cb_controller });
         info!("USB redirection: UserHCI controller created — presenting the client's device (watch `ioreg -p IOUSB`)");
 
         let mut pipe_map: HashMap<u8, u32> = HashMap::new();
@@ -656,7 +713,7 @@ mod imp {
         }
 
         let cached_dev_desc = std::sync::Arc::new(cached_dev_desc);
-        let cached_cfg_desc = std::sync::Arc::new(cached_cfg_desc);
+        let cached_cfgs = std::sync::Arc::new(cached_cfgs);
         let in_flight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRANSFERS));
 
         loop {
@@ -698,12 +755,14 @@ mod imp {
                     let handle = handle.clone();
                     let controller = std::sync::Arc::clone(&controller);
                     let cached_dev_desc = std::sync::Arc::clone(&cached_dev_desc);
-                    let cached_cfg_desc = std::sync::Arc::clone(&cached_cfg_desc);
+                    let cached_cfgs = std::sync::Arc::clone(&cached_cfgs);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        // Serve our pre-validated Device and Configuration[0]
-                        // descriptors from cache so a malicious client cannot
-                        // swap device/interface classes after policy inspection.
+                        // Serve our pre-validated Device and Configuration
+                        // descriptors strictly from cache, and stall any
+                        // out-of-range Configuration or OTHER_SPEED_CONFIGURATION
+                        // request so a hostile client cannot swap or smuggle
+                        // unvalidated interface classes after policy inspection.
                         if setup[0] == USB_BMREQ_STANDARD_DEVICE_IN
                             && setup[1] == USB_REQ_GET_DESCRIPTOR
                         {
@@ -713,8 +772,16 @@ mod imp {
                                 controller.complete_in(token, &cached_dev_desc, max_len, STATUS_OK);
                                 return;
                             }
-                            if desc_type == USB_DESCRIPTOR_TYPE_CONFIGURATION && desc_idx == 0 {
-                                controller.complete_in(token, &cached_cfg_desc, max_len, STATUS_OK);
+                            if desc_type == USB_DESCRIPTOR_TYPE_CONFIGURATION {
+                                if let Some(cfg) = cached_cfgs.get(usize::from(desc_idx)) {
+                                    controller.complete_in(token, cfg, max_len, STATUS_OK);
+                                } else {
+                                    controller.complete_in(token, &[], 0, STATUS_STALL);
+                                }
+                                return;
+                            }
+                            if desc_type == USB_DESCRIPTOR_TYPE_OTHER_SPEED_CONFIG {
+                                controller.complete_in(token, &[], 0, STATUS_STALL);
                                 return;
                             }
                         }
@@ -820,16 +887,19 @@ mod imp {
         drop(controller);
     }
 
-    /// Fetch the full configuration descriptor (both steps bounded by
-    /// `USB_DESCRIPTOR_TIMEOUT` and capped at `MAX_CONFIG_DESCRIPTOR_BYTES`)
-    /// and attempt `SelectConfiguration` on the client.
-    async fn fetch_and_select_client_config(
+    /// Fetch a single full configuration descriptor by index (both steps bounded
+    /// by `USB_DESCRIPTOR_TIMEOUT` and capped at `MAX_CONFIG_DESCRIPTOR_BYTES`).
+    async fn fetch_client_config_descriptor(
         handle: &UsbHandle,
-    ) -> anyhow::Result<(Vec<u8>, anyhow::Result<Vec<UsbPipe>>)> {
-        info!("USB redirection: fetching configuration-descriptor header");
+        cfg_idx: u8,
+    ) -> anyhow::Result<Vec<u8>> {
+        info!(
+            cfg_idx,
+            "USB redirection: fetching configuration-descriptor header"
+        );
         let hdr = tokio::time::timeout(
             super::USB_DESCRIPTOR_TIMEOUT,
-            handle.get_descriptor(USB_DESCRIPTOR_TYPE_CONFIGURATION, 0, 0, 9),
+            handle.get_descriptor(USB_DESCRIPTOR_TYPE_CONFIGURATION, cfg_idx, 0, 9),
         )
         .await
         .map_err(|_| anyhow::anyhow!("configuration-descriptor header fetch timed out"))??;
@@ -846,22 +916,34 @@ mod imp {
             );
         }
         info!(
-            total_len,
-            "USB redirection: fetching full configuration descriptor"
+            cfg_idx,
+            total_len, "USB redirection: fetching full configuration descriptor"
         );
         let full = tokio::time::timeout(
             super::USB_DESCRIPTOR_TIMEOUT,
-            handle.get_descriptor(USB_DESCRIPTOR_TYPE_CONFIGURATION, 0, 0, total_len as u32),
+            handle.get_descriptor(
+                USB_DESCRIPTOR_TYPE_CONFIGURATION,
+                cfg_idx,
+                0,
+                total_len as u32,
+            ),
         )
         .await
         .map_err(|_| anyhow::anyhow!("full configuration-descriptor fetch timed out"))??;
+        Ok(full)
+    }
+
+    async fn select_client_config(
+        handle: &UsbHandle,
+        cfg_desc: &[u8],
+    ) -> anyhow::Result<Vec<UsbPipe>> {
         info!(
-            bytes = full.len(),
+            bytes = cfg_desc.len(),
             "USB redirection: sending SelectConfiguration"
         );
-        let pipes_res = match tokio::time::timeout(
+        match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            handle.select_configuration(&full),
+            handle.select_configuration(cfg_desc),
         )
         .await
         {
@@ -869,8 +951,7 @@ mod imp {
             Err(_) => Err(anyhow::anyhow!(
                 "SelectConfiguration timed out — client did not complete it (interface claimable?)"
             )),
-        };
-        Ok((full, pipes_res))
+        }
     }
 }
 

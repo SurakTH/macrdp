@@ -71,7 +71,12 @@ final class MacrdpCameraProviderSource: NSObject, CMIOExtensionProviderSource {
             .default, log: logger, "connect: signingID=%{public}@ pid=%d",
             client.signingID ?? "nil", client.pid)
     }
-    func disconnect(from client: CMIOExtensionClient) {}
+    func disconnect(from client: CMIOExtensionClient) {
+        os_log(
+            .default, log: logger, "disconnect: signingID=%{public}@ pid=%d",
+            client.signingID ?? "nil", client.pid)
+        deviceSource.handleClientDisconnected(client)
+    }
 
     var availableProperties: Set<CMIOExtensionProperty> {
         [.providerManufacturer]
@@ -111,6 +116,10 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var _bufferPool: CVPixelBufferPool!
     private var _bufferAuxAttributes: NSDictionary!
     private var _stripeRow: UInt32 = 0
+
+    func handleClientDisconnected(_ client: CMIOExtensionClient) {
+        _streamSink.handleClientDisconnected(client)
+    }
 
     init(localizedName: String) {
         super.init()
@@ -598,6 +607,23 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
         _clientLock.unlock()
         guard let deviceSource = device.source as? MacrdpCameraDeviceSource else { return }
         deviceSource.stopStreamingFromSink()
+    }
+
+    func handleClientDisconnected(_ client: CMIOExtensionClient) {
+        _clientLock.lock()
+        let wasOwner = (_client == client)
+        if wasOwner {
+            _client = nil
+        }
+        _clientLock.unlock()
+        if wasOwner {
+            os_log(
+                .default, log: logger,
+                "sink cleared disconnected producer pid=%d", client.pid)
+            if let deviceSource = device.source as? MacrdpCameraDeviceSource {
+                deviceSource.stopStreamingFromSink()
+            }
+        }
     }
 }
 
