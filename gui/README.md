@@ -1,9 +1,10 @@
 # macrdp Controller (menu-bar app)
 
-A small AppKit menu-bar (tray) app that **controls** the macrdp LaunchAgent and
-its `config.env` — start/stop the server, flip feature toggles, jump to the
+A small AppKit menu-bar (tray) app that **controls** the S' MacRDP LaunchAgent
+and its `config.env` — start/stop the server, flip feature toggles, jump to the
 permission panes, and open the log. It's a separate controller process, not the
-server: quitting it leaves macrdp running under launchd.
+server: quitting prompts whether to stop the server (**Quit & Stop Server**) or
+leave it running under launchd (**Quit Controller Only**).
 
 ## Why a separate process (not UI inside the Rust binary)
 
@@ -21,9 +22,9 @@ need to run `install-launchagent.sh` — the controller **self-installs** the
 LaunchAgent and onboards the Keychain password on first **Start** (see below).
 
 ```bash
-./make-tray-app.sh                                  # -> /Applications/macrdp Controller.app
+./make-tray-app.sh                                  # -> /Applications/S MacRDP Controller.app
 APP_DIR="$HOME/Applications" ./make-tray-app.sh     # or install without sudo
-open "/Applications/macrdp Controller.app"          # Settings opens; menu icon stays after close
+open "/Applications/S MacRDP Controller.app"        # Settings opens; menu icon stays after close
 ```
 
 Built with plain SwiftPM (no `.xcodeproj`): `swift build -c release` produces
@@ -42,11 +43,11 @@ The intended end-user flow is just: drag both apps from the DMG into
 `/Applications`, open the controller, click **Start**. On first Start the
 controller:
 
-1. **Locates `macrdp.app`** (sibling in the same folder, else `/Applications`,
-   else `~/Applications`).
+1. **Locates `S MacRDP.app`** (sibling in the same folder, else `/Applications`,
+   else `~/Applications`; Developer ID builds verify Team ID + bundle ID match).
 2. **Prompts for your macOS account password** and stores it in the Keychain
-   (the headless server reads it from there; written via `security` so there's
-   no read-time Keychain prompt).
+   (`"s-macrdp"` service) directly via `Security.framework` (never passing the
+   password on command-line arguments).
 3. **Reconciles + loads the LaunchAgent** pointing at that server bundle. If an
    earlier install still points to a moved or deleted app, the controller safely
    unloads the stale job, atomically rewrites it, and loads the current path.
@@ -65,8 +66,8 @@ No Terminal, no `install-launchagent.sh`. For unattended/MDM deploys there's a
 headless equivalent:
 
 ```bash
-macrdp\ Controller.app/Contents/MacOS/macrdptray --install-agent   # locate + write + load agent
-macrdp\ Controller.app/Contents/MacOS/macrdptray --print-paths      # diagnose resolved paths (no side effects)
+"S MacRDP Controller.app/Contents/MacOS/macrdptray" --install-agent   # locate + write + load agent
+"S MacRDP Controller.app/Contents/MacOS/macrdptray" --print-paths     # diagnose resolved paths (no side effects)
 ```
 (`--install-agent` assumes the Keychain password is set separately.)
 
@@ -208,6 +209,7 @@ The Mac App Store is not viable for the server it controls (private
 `CGVirtualDisplay` API + system-wide input/capture) — ship a direct download.
 
 ## Notes
+- The controller runs permanently as a menu-bar agent (`.accessory`, `LSUIElement = true`) with an `NSPanel` Settings window (`fullScreenAuxiliary`) so the menu-bar icon and Settings window remain clickable and accessible across native macOS Full Screen Spaces without switching back to a Desktop Space.
 - To auto-launch the controller at login: System Settings → General →
-  Login Items → add `macrdp Controller.app` (the server itself already
+  Login Items → add `S MacRDP Controller.app` (the server itself already
   autostarts via its own LaunchAgent).
