@@ -145,9 +145,44 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
     private var passwordPromptInFlight = false
     private var quitStopsServer = true
     private var terminating = false
+    private struct FileFingerprint: Equatable {
+        let dev: dev_t
+        let inode: UInt64
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        static func capture(atPath path: String) -> FileFingerprint? {
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                return nil
+            }
+            return FileFingerprint(
+                dev: st.st_dev,
+                inode: UInt64(st.st_ino),
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                ctimeSec: st.st_ctimespec.tv_sec,
+                ctimeNsec: st.st_ctimespec.tv_nsec
+            )
+        }
+    }
+
+    private struct VerifiedBundleCacheEntry {
+        let bin: FileFingerprint
+        let plist: FileFingerprint
+        let codeResources: FileFingerprint
+        let valid: Bool
+    }
+
     private static let cachedOwnTeamID: String? = PasswordKeychain.teamIdentifier(atPath: Bundle.main.bundlePath)
     private let serverBundleCacheLock = NSLock()
-    private var cachedVerifiedServerBundle: (path: String, binMtime: timespec, binInode: UInt64, plistMtime: timespec, plistInode: UInt64, valid: Bool)?
+    private var cachedVerifiedServerBundles: [String: VerifiedBundleCacheEntry] = [:]
+    private var fallbackMenuIsOpen = false
+    private var fallbackNeedsMenuRebuild = false
     var cachedServerRunning: Bool { cachedAgentState.pid != nil }
     var cachedAgentStateSnapshot: (loaded: Bool, pid: Int?) { cachedAgentState }
 
@@ -542,7 +577,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
 
     // MARK: - Menu
 
-    func menuNeedsUpdate(_ menu: NSMenu) { rebuildMenu() }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if !fallbackMenuIsOpen {
+            fallbackNeedsMenuRebuild = false
+            rebuildMenu()
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        fallbackMenuIsOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        fallbackMenuIsOpen = false
+        if fallbackNeedsMenuRebuild {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.fallbackMenuIsOpen, self.fallbackNeedsMenuRebuild else { return }
+                self.fallbackNeedsMenuRebuild = false
+                self.rebuildMenu()
+            }
+        }
+    }
 
     private func handleMenuBarAction(_ action: MenuBarAction) {
         trayLogger.notice("handleMenuBarAction: \(action.rawValue, privacy: .public)")
@@ -618,6 +673,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
 
         statusItem.button?.alphaValue = snapshot.running ? 1.0 : 0.4
         statusItem.button?.toolTip = snapshot.tooltip
+        if fallbackMenuIsOpen {
+            fallbackNeedsMenuRebuild = true
+            return
+        }
 
         let menu = statusMenu
         menu.removeAllItems()
@@ -803,7 +862,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
 
         var serverApp: URL?
         if action != .stop {
-            guard let located = locateServerApp() else {
+            guard let located = locateServerApp(bypassSignatureCache: true) else {
                 completion(ServerActionResult(
                     success: false,
                     message: "Move both S MacRDP.app and S MacRDP Controller.app into Applications, "
@@ -876,7 +935,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
             }
             return 0
         }
-        guard let serverApp = locateServerApp() else {
+        guard let serverApp = locateServerApp(bypassSignatureCache: true) else {
             FileHandle.standardError.write(Data(
                 "error: S MacRDP.app not found next to the controller or in /Applications\n".utf8))
             return 1
@@ -983,7 +1042,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
             completion?()
             return
         }
-        guard let app = locateServerApp() else {
+        guard let app = locateServerApp(bypassSignatureCache: true) else {
             say("S MacRDP.app not found", "Install S MacRDP.app first, then run this again.")
             completion?()
             return
@@ -1017,7 +1076,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
         }
     }
 
-    func locateServerApp() -> URL? {
+    func locateServerApp(bypassSignatureCache: Bool = false) -> URL? {
         let candidates = [
             Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("S MacRDP.app"),
             URL(fileURLWithPath: "/Applications/S MacRDP.app"),
@@ -1031,31 +1090,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
             // When this Controller is Developer ID signed, require any trusted
             // server bundle (Keychain ACL, LaunchAgent, privileged installers)
             // to carry a cryptographically valid signature from the SAME Team ID
-            // and the matching bundle identifier. Cache the verification result
-            // keyed by (path, bin/plist mtime + inode) so 2–5 s polls don't
-            // re-hash the entire bundle on every tick.
+            // and the matching bundle identifier. Background status polls cache
+            // the result per candidate path keyed on regular-file fingerprints;
+            // security-critical actions pass `bypassSignatureCache: true` to
+            // force a full `SecStaticCodeCheckValidity` over all bundle resources.
             if let ownTeamID {
-                return verifyServerBundle(candidate: candidate, binPath: bin, expectedTeamID: ownTeamID)
+                return verifyServerBundle(
+                    candidate: candidate,
+                    binPath: bin,
+                    expectedTeamID: ownTeamID,
+                    bypassCache: bypassSignatureCache
+                )
             }
             return true
         }
     }
 
-    private func verifyServerBundle(candidate: URL, binPath: String, expectedTeamID: String) -> Bool {
+    private func verifyServerBundle(
+        candidate: URL,
+        binPath: String,
+        expectedTeamID: String,
+        bypassCache: Bool
+    ) -> Bool {
         let plistPath = candidate.appendingPathComponent("Contents/Info.plist").path
-        var binSt = stat()
-        var plistSt = stat()
-        let statOK = lstat(binPath, &binSt) == 0 && lstat(plistPath, &plistSt) == 0
-        if statOK {
+        let codeResPath = candidate.appendingPathComponent("Contents/_CodeSignature/CodeResources").path
+        let binFP = FileFingerprint.capture(atPath: binPath)
+        let plistFP = FileFingerprint.capture(atPath: plistPath)
+        let codeResFP = FileFingerprint.capture(atPath: codeResPath)
+
+        if !bypassCache, let binFP, let plistFP, let codeResFP {
             serverBundleCacheLock.lock()
-            if let cached = cachedVerifiedServerBundle,
-               cached.path == candidate.path,
-               cached.binInode == UInt64(binSt.st_ino),
-               cached.plistInode == UInt64(plistSt.st_ino),
-               cached.binMtime.tv_sec == binSt.st_mtimespec.tv_sec,
-               cached.binMtime.tv_nsec == binSt.st_mtimespec.tv_nsec,
-               cached.plistMtime.tv_sec == plistSt.st_mtimespec.tv_sec,
-               cached.plistMtime.tv_nsec == plistSt.st_mtimespec.tv_nsec {
+            if let cached = cachedVerifiedServerBundles[candidate.path],
+               cached.bin == binFP,
+               cached.plist == plistFP,
+               cached.codeResources == codeResFP {
                 serverBundleCacheLock.unlock()
                 return cached.valid
             }
@@ -1063,14 +1131,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
         }
         let valid = PasswordKeychain.teamIdentifier(atPath: candidate.path) == expectedTeamID
             && Bundle(url: candidate)?.bundleIdentifier == label
-        if statOK {
+        if let binFP, let plistFP, let codeResFP {
             serverBundleCacheLock.lock()
-            cachedVerifiedServerBundle = (
-                path: candidate.path,
-                binMtime: binSt.st_mtimespec,
-                binInode: UInt64(binSt.st_ino),
-                plistMtime: plistSt.st_mtimespec,
-                plistInode: UInt64(plistSt.st_ino),
+            cachedVerifiedServerBundles[candidate.path] = VerifiedBundleCacheEntry(
+                bin: binFP,
+                plist: plistFP,
+                codeResources: codeResFP,
                 valid: valid
             )
             serverBundleCacheLock.unlock()
@@ -1411,7 +1477,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
                 field.stringValue = ""
                 return false
             }
-            let serverBinPath = locateServerApp()?
+            let serverBinPath = locateServerApp(bypassSignatureCache: true)?
                 .appendingPathComponent("Contents/MacOS/macrdp").path
             let result = AccountPassword.verifyAndSave(
                 account: NSUserName(),
@@ -1569,7 +1635,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
             completion?()
             return
         }
-        guard let app = locateServerApp() else {
+        guard let app = locateServerApp(bypassSignatureCache: true) else {
             say("S MacRDP.app not found", "Install S MacRDP.app first, then run this again.")
             completion?()
             return

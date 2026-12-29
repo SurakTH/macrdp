@@ -244,6 +244,12 @@ impl RdpeudpState {
         self.state == ConnState::Established
     }
 
+    /// True once the connection has fail-closed (for example after an outbound
+    /// queue overflow that would otherwise corrupt upper-layer framing).
+    pub fn is_closed(&self) -> bool {
+        self.state == ConnState::Closed
+    }
+
     /// The RDP-UDP version negotiated from the client's SYNEX. [`UdpVersion::V3`]
     /// means the data path should use RDPEUDP2 framing after the handshake.
     pub fn negotiated_version(&self) -> UdpVersion {
@@ -259,6 +265,9 @@ impl RdpeudpState {
 
     /// Client: emit the initial SYN. Server: no-op (it waits for the SYN).
     pub fn start(&mut self, now_ms: u64) -> StepOutput {
+        if self.state == ConnState::Closed {
+            return StepOutput::default();
+        }
         let mut out = StepOutput::default();
         if self.role == Role::Client {
             self.state = ConnState::SynSent;
@@ -282,6 +291,8 @@ impl RdpeudpState {
         if self.out_queue.len().saturating_add(data.len()) > MAX_OUT_QUEUE_BYTES {
             self.out_queue.clear();
             self.unacked.clear();
+            self.reorder.clear();
+            self.need_ack = false;
             self.state = ConnState::Closed;
             return StepOutput::default();
         }
@@ -1751,9 +1762,12 @@ mod tests {
         let out = server.enqueue(now, &[0x99u8; 16]);
         assert!(out.to_send.is_empty());
         assert_eq!(server.state, ConnState::Closed);
+        assert!(server.is_closed());
         assert!(!server.is_established());
         assert!(server.out_queue.is_empty());
         assert!(server.unacked.is_empty());
+        assert!(server.reorder.is_empty());
+        assert!(server.start(now + 1).to_send.is_empty());
         // Subsequent enqueues and inbound frames stay closed.
         assert!(server.enqueue(now + 1, &[0xAA]).to_send.is_empty());
         let client_out = client.enqueue(now + 1, b"ping");

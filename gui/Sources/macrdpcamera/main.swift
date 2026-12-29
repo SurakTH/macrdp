@@ -309,6 +309,24 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         }
     }
 
+    /// Force-reset the single-producer sink counter when the active producer
+    /// stops or disconnects so a repeated `startStream()` before disconnect
+    /// can never leave `_sinkCounter > 0` and wedge future producers.
+    func resetStreamingFromSink() {
+        var wasActive = false
+        _stateLock.lock()
+        if _sinkCounter > 0 {
+            _sinkCounter = 0
+            _sinkGeneration &+= 1
+            wasActive = true
+        }
+        _stateLock.unlock()
+        if wasActive {
+            setSinkActive(false)
+            os_log(.info, log: logger, "sink producer disconnected — back to test pattern")
+        }
+    }
+
     // Pull one buffer the producer enqueued to the sink and re-send it on the
     // source stream apps consume; re-arm asynchronously for the next. Bounded
     // backoff on errors avoids tight CPU spins or unbounded recursion when a
@@ -579,7 +597,7 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
         defer { _clientLock.unlock() }
         // Only allow one active sink producer at a time so a second client
         // cannot overwrite `_client` and desynchronize the consume loop.
-        if let existing = _client, existing != client {
+        if let existing = _client, existing.clientID != client.clientID {
             os_log(.default, log: logger, "sink rejecting concurrent second producer pid=%d", client.pid)
             return false
         }
@@ -606,12 +624,12 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
         _client = nil
         _clientLock.unlock()
         guard let deviceSource = device.source as? MacrdpCameraDeviceSource else { return }
-        deviceSource.stopStreamingFromSink()
+        deviceSource.resetStreamingFromSink()
     }
 
     func handleClientDisconnected(_ client: CMIOExtensionClient) {
         _clientLock.lock()
-        let wasOwner = (_client == client)
+        let wasOwner = (_client?.clientID == client.clientID)
         if wasOwner {
             _client = nil
         }
@@ -621,7 +639,7 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
                 .default, log: logger,
                 "sink cleared disconnected producer pid=%d", client.pid)
             if let deviceSource = device.source as? MacrdpCameraDeviceSource {
-                deviceSource.stopStreamingFromSink()
+                deviceSource.resetStreamingFromSink()
             }
         }
     }

@@ -454,6 +454,15 @@ mod imp {
         controller: std::sync::Arc<std::sync::atomic::AtomicPtr<c_void>>,
     }
 
+    /// Immediately stall a transfer dropped due to channel backpressure so the
+    /// Obj-C `tokenMap`/`prefetchReads` tables do not leak the kernel token.
+    ///
+    /// SAFETY invariant (paired with `usb_spike.m`): every C callback runs
+    /// synchronously on `MacrdpUsbController.interfaceQueue` (serial), and
+    /// `macrdp_usb_controller_destroy` runs `dispatch_sync(interfaceQueue, ...)`
+    /// inside `[c stop]` before releasing the controller or allowing
+    /// `ControllerHandle::drop` to free `CallbackCtx`. Therefore a non-null
+    /// `raw` loaded here remains valid for the duration of this call.
     fn stall_dropped_transfer(ctx: &CallbackCtx, token: u64) {
         let raw = ctx.controller.load(std::sync::atomic::Ordering::Acquire);
         if !raw.is_null() {
@@ -548,6 +557,7 @@ mod imp {
     /// them; `destroy` needs `&mut`/drop, so it can't race the shared calls).
     struct ControllerHandle {
         raw: *mut c_void,
+        ctx: *mut CallbackCtx,
         cb_controller: std::sync::Arc<std::sync::atomic::AtomicPtr<c_void>>,
     }
     unsafe impl Send for ControllerHandle {}
@@ -575,19 +585,36 @@ mod imp {
             self.cb_controller
                 .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
             let raw = self.raw;
+            let ctx = self.ctx;
             self.raw = std::ptr::null_mut();
+            self.ctx = std::ptr::null_mut();
             if raw.is_null() {
+                if !ctx.is_null() {
+                    unsafe { drop(Box::from_raw(ctx)) };
+                }
                 return;
             }
             // Offload `macrdp_usb_controller_destroy` (`dispatch_sync` + `[iface destroy]`)
             // when dropped on a Tokio async worker so we never stall the reactor.
+            // `[c stop]` synchronously drains `interfaceQueue` and nulls `cbCtx`
+            // before `macrdp_usb_controller_destroy` returns, making it safe to
+            // reclaim `CallbackCtx` immediately afterward.
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let raw_addr = raw as usize;
+                let ctx_addr = ctx as usize;
                 rt.spawn_blocking(move || unsafe {
                     macrdp_usb_controller_destroy(raw_addr as *mut c_void);
+                    if ctx_addr != 0 {
+                        drop(Box::from_raw(ctx_addr as *mut CallbackCtx));
+                    }
                 });
             } else {
-                unsafe { macrdp_usb_controller_destroy(raw) };
+                unsafe {
+                    macrdp_usb_controller_destroy(raw);
+                    if !ctx.is_null() {
+                        drop(Box::from_raw(ctx));
+                    }
+                }
             }
         }
     }
@@ -659,6 +686,9 @@ mod imp {
             cached_cfgs.push(cfg_desc);
         }
 
+        // Active endpoint redirection currently binds Configuration 0 (matching
+        // `usb_spike.m`'s local `SET_CONFIGURATION` ACK), while all advertised
+        // configurations are validated and cached above for safe EP0 enumeration.
         let pipes_res = select_client_config(&handle, &cached_cfgs[0]).await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<TransferReq>(MAX_QUEUED_TRANSFERS);
@@ -679,11 +709,16 @@ mod imp {
             )
         };
         if raw.is_null() {
+            unsafe { drop(Box::from_raw(ctx)) };
             warn!(err, "USB redirection: UserHCI controller unavailable (needs the entitled build) — not presenting");
             return;
         }
         cb_controller.store(raw, std::sync::atomic::Ordering::Release);
-        let controller = std::sync::Arc::new(ControllerHandle { raw, cb_controller });
+        let controller = std::sync::Arc::new(ControllerHandle {
+            raw,
+            ctx,
+            cb_controller,
+        });
         info!("USB redirection: UserHCI controller created — presenting the client's device (watch `ioreg -p IOUSB`)");
 
         let mut pipe_map: HashMap<u8, u32> = HashMap::new();
@@ -768,8 +803,17 @@ mod imp {
                         {
                             let desc_type = setup[3];
                             let desc_idx = setup[2];
-                            if desc_type == USB_DESCRIPTOR_TYPE_DEVICE && desc_idx == 0 {
-                                controller.complete_in(token, &cached_dev_desc, max_len, STATUS_OK);
+                            if desc_type == USB_DESCRIPTOR_TYPE_DEVICE {
+                                if desc_idx == 0 {
+                                    controller.complete_in(
+                                        token,
+                                        &cached_dev_desc,
+                                        max_len,
+                                        STATUS_OK,
+                                    );
+                                } else {
+                                    controller.complete_in(token, &[], 0, STATUS_STALL);
+                                }
                                 return;
                             }
                             if desc_type == USB_DESCRIPTOR_TYPE_CONFIGURATION {
@@ -930,6 +974,18 @@ mod imp {
         )
         .await
         .map_err(|_| anyhow::anyhow!("full configuration-descriptor fetch timed out"))??;
+        if full.len() < total_len || full.len() > MAX_CONFIG_DESCRIPTOR_BYTES {
+            anyhow::bail!(
+                "configuration descriptor length {} mismatches header wTotalLength {total_len} (max {MAX_CONFIG_DESCRIPTOR_BYTES})",
+                full.len()
+            );
+        }
+        let full_total_len = usize::from(u16::from_le_bytes([full[2], full[3]]));
+        if full_total_len != total_len {
+            anyhow::bail!(
+                "configuration descriptor wTotalLength changed between header ({total_len}) and full fetch ({full_total_len})"
+            );
+        }
         Ok(full)
     }
 

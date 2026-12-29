@@ -21,6 +21,11 @@ import AppKit
 import Darwin
 import UniformTypeIdentifiers
 
+// Ignore SIGPIPE before any global initializers can write to stderr.
+let _ignoreSigpipe: Void = {
+    signal(SIGPIPE, SIG_IGN)
+}()
+
 func writeStderr(_ s: String) {
     let data = Data(s.utf8)
     data.withUnsafeBytes { raw in
@@ -333,7 +338,6 @@ final class IpcServer {
     }
 
     private func run() {
-        signal(SIGPIPE, SIG_IGN)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             writeStderr("hud: socket(AF_UNIX) failed — exiting\n")
@@ -555,7 +559,6 @@ func watchParent(_ pid: pid_t) {
 
 // MARK: - Entry
 
-signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory) // no Dock icon; safe runloop. (.prohibited is a post-spike option)
 let controller = HudController()

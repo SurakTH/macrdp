@@ -278,6 +278,10 @@ final class MenuBarHelperBridge: @unchecked Sendable {
     }
 
     private func triggerFallback() {
+        lock.lock()
+        let isStopped = stopped
+        lock.unlock()
+        guard !isStopped else { return }
         menuBridgeLogger.error("macrdpmenu helper unavailable; activating in-process statusItem fallback")
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             self?.onFallbackRequired()

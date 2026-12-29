@@ -59,6 +59,7 @@ final class MenuBarHelperDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         if !menuIsOpen {
+            needsMenuRebuild = false
             rebuildMenu()
         }
     }
@@ -70,8 +71,14 @@ final class MenuBarHelperDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     func menuDidClose(_ menu: NSMenu) {
         menuIsOpen = false
         if needsMenuRebuild {
-            needsMenuRebuild = false
-            rebuildMenu()
+            // Defer removeAllItems() to the next runloop turn so macOS 14+
+            // (`NSCocoaMenuImpl`) finishes dispatching the clicked item's
+            // target/action before items are detached.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.menuIsOpen, self.needsMenuRebuild else { return }
+                self.needsMenuRebuild = false
+                self.rebuildMenu()
+            }
         }
     }
 
