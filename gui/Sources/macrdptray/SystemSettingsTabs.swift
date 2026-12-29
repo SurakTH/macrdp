@@ -277,6 +277,9 @@ struct PermissionsTab: View {
         .formStyle(.grouped)
         .onAppear(perform: refresh)
         .onChange(of: model.serverRunning) { _ in refresh() }
+        .onChange(of: model.serverBusy) { busy in
+            if !busy { refresh() }
+        }
     }
 
     private func refresh() {
@@ -284,9 +287,10 @@ struct PermissionsTab: View {
         checking = true
         let controller = model.controller
         DispatchQueue.global(qos: .userInitiated).async {
-            let live = controller.probePermissions()
-            let logStatus = PermissionProbeParser.parseFromLog(controller.permissionLogLines())
-            let running = controller.agentState().pid != nil
+            let st = controller.agentState()
+            let live = controller.probePermissions(runningPID: st.pid)
+            let logStatus = PermissionProbeParser.parseFromLog(controller.permissionLogLines(), pid: st.pid)
+            let running = st.pid != nil
             let app = controller.locateServerApp()
             let restartNeeded = PermissionProbeParser.needsRestartToApply(
                 live: live,

@@ -4,11 +4,11 @@ import ControllerCore
 import SwiftUI
 import Network
 
-// The tabbed Settings window opened by "Show macrdp Controller…". A SwiftUI view hosted
-// in a plain NSWindow (the status-bar item stays AppKit). While the window is
-// open the app switches to a .regular activation policy so it behaves like a
-// real app (Dock icon + reliable focus + a working Edit menu for the text
-// fields); it drops back to .accessory (menu-bar-only) when the window closes.
+// The tabbed Settings window opened by "Show S' MacRDP Controller…". A SwiftUI
+// view hosted in an NSPanel so it can open over native Full Screen Spaces
+// while the controller stays permanently in .accessory mode (no Dock icon, no
+// activation-policy toggling that breaks NSStatusItem clicks in Full Screen).
+// Standard editing shortcuts (Cmd+C/V/X/A/Z/W/Q) still work via NSApp.mainMenu.
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let model: SettingsModel
@@ -17,25 +17,28 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     init(controller: AppController, onClose: @escaping () -> Void) {
         self.model = SettingsModel(controller: controller)
         self.onClose = onClose
-        let window = NSWindow(
+        let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 820, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
-        window.minSize = NSSize(width: 740, height: 650)
-        window.title = controller.controllerVersionInfo().windowTitle
-        window.contentViewController = NSHostingController(rootView: SettingsView(model: model))
-        window.isReleasedWhenClosed = false
-        window.center()
-        super.init(window: window)
-        window.delegate = self
+        panel.minSize = NSSize(width: 740, height: 650)
+        panel.title = controller.controllerVersionInfo().windowTitle
+        panel.contentViewController = NSHostingController(rootView: SettingsView(model: model))
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.isFloatingPanel = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.center()
+        super.init(window: panel)
+        panel.delegate = self
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not supported") }
 
     func show() {
-        NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        window?.orderFrontRegardless()
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -50,7 +53,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
         onClose()
     }
 }
@@ -648,7 +650,7 @@ extension AppController {
 
     /// Live H.264/HEVC telemetry read directly in-process over the server's
     /// owner-only (`0600`) `AF_UNIX` socket (`~/Library/Application Support/s-macrdp/stats.sock`,
-    /// or per-user `$TMPDIR/macrdp-stats-<uid>/stats.sock` when `$HOME` is long),
+    /// or per-user `$TMPDIR/s-macrdp-stats-<uid>/stats.sock` when `$HOME` is long),
     /// eliminating `/bin/bash` + `nc` subprocess spawns and loopback TCP exposure.
     func liveStats() -> LiveStats? {
         let sockPath = defaultStatsSocketPath()
@@ -668,9 +670,9 @@ extension AppController {
         }
         let uid = geteuid()
         let fallback = FileManager.default.temporaryDirectory
-            .appendingPathComponent("macrdp-stats-\(uid)")
+            .appendingPathComponent("s-macrdp-stats-\(uid)")
             .appendingPathComponent("stats.sock").path
-        return fallback.utf8.count < 100 ? fallback : "/tmp/macrdp-stats-\(uid)/stats.sock"
+        return fallback.utf8.count < 100 ? fallback : "/tmp/s-macrdp-stats-\(uid)/stats.sock"
     }
 
     private func readUnixSocketOnce(path: String, maxBytes: Int, timeoutSecs: Int) -> Data? {
@@ -714,39 +716,46 @@ extension AppController {
     }
 
     /// The standard macOS About panel, populated with the app version + a short
-    /// description + the live server status.
+    /// description + the live server status. Resolves version metadata off the
+    /// main thread and stays in `.accessory` mode so Full Screen Space clicks
+    /// are never disrupted.
     @objc func showAbout() {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        let comparison = versionComparison()
-        let st = cachedAgentStateSnapshot
-        let statusLine: String
-        if let pid = st.pid { statusLine = "Server: running (pid \(pid))" }
-        else if st.loaded { statusLine = "Server: installed, stopped" }
-        else { statusLine = "Server: not installed" }
-        var versionLines = [
-            "Controller: \(comparison.controller.formatted)",
-            "Server: \(comparison.server?.formatted ?? "not found")",
-        ]
-        if let commit = comparison.controller.gitCommit, !commit.isEmpty {
-            versionLines.append("Commit: \(commit)")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let comparison = self.versionComparison()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                let st = self.cachedAgentStateSnapshot
+                let statusLine: String
+                if let pid = st.pid { statusLine = "Server: running (pid \(pid))" }
+                else if st.loaded { statusLine = "Server: installed, stopped" }
+                else { statusLine = "Server: not installed" }
+                var versionLines = [
+                    "Controller: \(comparison.controller.formatted)",
+                    "Server: \(comparison.server?.formatted ?? "not found")",
+                ]
+                if let commit = comparison.controller.gitCommit, !commit.isEmpty {
+                    versionLines.append("Commit: \(commit)")
+                }
+                let body = "Native RDP server for macOS.\n\n"
+                    + "RDP clients connect over TLS to your Mac and get the desktop with keyboard, "
+                    + "mouse, clipboard and audio — plus optional H.264 video, headless virtual "
+                    + "displays, and drive / smart-card / camera / USB redirection.\n\n"
+                    + versionLines.joined(separator: "\n") + "\n"
+                    + statusLine + "\n\n"
+                    + "Maintained by SurakTH. Based on macrdp by Clint Canada and its contributors. "
+                    + "Fork-specific improvements were developed with assistance from OpenAI Codex "
+                    + "using GPT-5.6 Sol. Licensed under MIT OR Apache-2.0."
+                let opts: [NSApplication.AboutPanelOptionKey: Any] = [
+                    .applicationName: "S' MacRDP Controller",
+                    .applicationVersion: comparison.controller.displayVersion,
+                    .credits: NSAttributedString(
+                        string: body,
+                        attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor]),
+                ]
+                NSApp.orderFrontStandardAboutPanel(options: opts)
+            }
         }
-        let body = "Native RDP server for macOS.\n\n"
-            + "RDP clients connect over TLS to your Mac and get the desktop with keyboard, "
-            + "mouse, clipboard and audio — plus optional H.264 video, headless virtual "
-            + "displays, and drive / smart-card / camera / USB redirection.\n\n"
-            + versionLines.joined(separator: "\n") + "\n"
-            + statusLine + "\n\n"
-            + "Maintained by SurakTH. Based on macrdp by Clint Canada and its contributors. "
-            + "Fork-specific improvements were developed with assistance from OpenAI Codex "
-            + "using GPT-5.6 Sol. Licensed under MIT OR Apache-2.0."
-        let opts: [NSApplication.AboutPanelOptionKey: Any] = [
-            .applicationName: "S' MacRDP Controller",
-            .applicationVersion: comparison.controller.displayVersion,
-            .credits: NSAttributedString(
-                string: body,
-                attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor]),
-        ]
-        NSApp.orderFrontStandardAboutPanel(options: opts)
     }
 }

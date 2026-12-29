@@ -66,13 +66,29 @@ public enum PermissionProbeParser {
 
     /// Parse the latest TCC status lines logged by the server at startup.
     /// Later lines win so the most recent startup status is returned.
+    /// When `pid` is provided and the log contains `permission_process=<pid>`
+    /// tags (emitted by current server builds), only lines for that PID are
+    /// considered so a restarted server never inherits an older PID's denial.
+    /// Older untagged server logs fall back to scanning all lines.
     public static func parseFromLog(
         _ lines: [String],
+        pid: Int? = nil,
         checkedAt: Date = Date()
     ) -> PermissionCheckResult {
+        let hasTaggedLines = lines.contains { $0.contains("permission_process=") }
+        let relevantLines: [String]
+        if let pid, pid > 0, hasTaggedLines {
+            let token = "permission_process=\(pid)"
+            relevantLines = lines.filter { line in
+                line.split(whereSeparator: \.isWhitespace).contains { $0 == token }
+            }
+        } else {
+            relevantLines = lines
+        }
+
         var screen: Bool?
         var ax: Bool?
-        for line in lines {
+        for line in relevantLines {
             if line.contains("Screen Recording permission already granted") {
                 screen = true
             } else if line.contains("Screen Recording permission NOT granted") {

@@ -210,7 +210,7 @@ enum PerformanceAvailability: Equatable {
         case .checking: return "Checking server and telemetry…"
         case .stopped: return "The managed server is stopped. Start it in Status, then connect from Windows."
         case .disabled: return "Live statistics are off in the saved settings. Enable them in Advanced and Apply."
-        case .unavailable: return "The server is running, but telemetry could not be read. Check the statistics port and server logs."
+        case .unavailable: return "The server is running, but telemetry could not be read. Check the telemetry socket (stats.sock) and server logs."
         case .waitingForVideo: return "Telemetry is available. Connect with a compatible client to see encoded video metrics."
         case .streaming: return "Live · refreshes every 2 seconds"
         }

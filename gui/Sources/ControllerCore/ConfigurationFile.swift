@@ -181,9 +181,10 @@ public enum ConfigurationFile {
         for (key, value) in changes {
             guard !key.isEmpty, !key.contains("="),
                   key.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-                  value.rangeOfCharacter(from: .newlines) == nil else {
+                  key.rangeOfCharacter(from: .controlCharacters) == nil,
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else {
                 throw NSError(domain: "macrdp.Configuration", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "Invalid setting: \(key). Values must fit on one line."])
+                              userInfo: [NSLocalizedDescriptionKey: "Invalid setting: \(key). Values must contain printable single-line characters."])
             }
         }
         var remaining = changes

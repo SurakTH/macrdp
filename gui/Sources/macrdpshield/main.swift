@@ -37,13 +37,11 @@
 // macrdphud). Nothing here is persistent state: no gamma, no display capture,
 // so if this process dies the shields simply vanish and the panel is normal.
 //
-// TRUST BOUNDARY: this is an unauthenticated loopback listener, like macrdp's
-// other helper channels — but unlike the HUD it controls a PRIVACY mechanism,
-// so any local process running as this user can un-blank the panel with a
-// single byte. That is consistent with macrdp's documented local security model
-// (a hostile same-user process is out of scope: it could read a shared secret
-// out of our environment anyway), but it is a real difference in consequence
-// and is written up in docs/macos-gotchas.md.
+// TRUST BOUNDARY: listens on an owner-only (0600) AF_UNIX socket inside macrdp's
+// 0700 per-process IPC directory (`MACRDP_SHIELD_SOCKET`), enforcing kernel peer
+// UID checks (`getpeereid`). Other local users and sandboxed apps cannot reach or
+// spoof shield commands; same-user unsandboxed processes remain within the local
+// user trust boundary documented in docs/macos-gotchas.md.
 
 import Cocoa
 import Darwin
@@ -218,13 +216,26 @@ final class IpcServer {
                 raw[i] = pathBytes[i]
             }
         }
-        _ = unlink(SHIELD_SOCKET_PATH)
+        // Only unlink a pre-existing Unix socket (refuse to unlink regular files
+        // or symlinks if invoked standalone with a custom MACRDP_SHIELD_SOCKET).
+        var existingStat = stat()
+        if lstat(SHIELD_SOCKET_PATH, &existingStat) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFSOCK else {
+                logLine("refusing to unlink non-socket at \(SHIELD_SOCKET_PATH) — exiting")
+                close(fd)
+                exit(1)
+            }
+            _ = unlink(SHIELD_SOCKET_PATH)
+        }
 
+        // Set umask 0177 around bind() so the socket is created 0600 atomically.
+        let prevMask = umask(0o177)
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
+        _ = umask(prevMask)
         guard bound == 0 else {
             logLine("bind(\(SHIELD_SOCKET_PATH)) failed: \(String(cString: strerror(errno))) — exiting")
             close(fd)
@@ -282,6 +293,7 @@ final class IpcServer {
             let n = buf.withUnsafeMutableBytes { raw -> Int in
                 recv(fd, raw.baseAddress!.advanced(by: got), count - got, 0)
             }
+            if n < 0 && errno == EINTR { continue }
             if n <= 0 { return nil }
             got += n
         }
@@ -342,18 +354,52 @@ final class IpcServer {
 
 // MARK: - Parent watchdog
 
-/// Exit if macrdp dies, so a crashed parent cannot leave a black screen
-/// stranded over the user's desktop with no way to dismiss it. This is the
-/// single most safety-critical line in the helper.
+/// Exit immediately if macrdp dies (via kqueue EVFILT_PROC NOTE_EXIT), so a
+/// crashed parent cannot leave a black screen stranded over the user's desktop
+/// with no way to dismiss it. This is the single most safety-critical line in
+/// the helper.
 func watchParent(_ pid: Int32) {
+    let initialPPID = getppid()
+    if initialPPID == 1 && pid != 1 {
+        logLine("parent \(pid) is gone — exiting")
+        _ = unlink(SHIELD_SOCKET_PATH)
+        _exit(0)
+    }
+    let enforcePPID = (initialPPID == pid)
     Thread.detachNewThread {
+        let kq = kqueue()
+        if kq >= 0 {
+            var ev = kevent(
+                ident: UInt(pid),
+                filter: Int16(EVFILT_PROC),
+                flags: UInt16(EV_ADD | EV_ONESHOT),
+                fflags: UInt32(NOTE_EXIT),
+                data: 0,
+                udata: nil
+            )
+            var out = kevent()
+            let reg = kevent(kq, &ev, 1, nil, 0, nil)
+            let alive = reg == 0 && kill(pid, 0) == 0 && (!enforcePPID || getppid() == pid)
+            if alive {
+                while true {
+                    let n = kevent(kq, nil, 0, &out, 1, nil)
+                    if n > 0 || (n < 0 && errno != EINTR) {
+                        break
+                    }
+                }
+            }
+            close(kq)
+            logLine("parent \(pid) is gone — exiting")
+            _ = unlink(SHIELD_SOCKET_PATH)
+            _exit(0)
+        }
         while true {
-            if kill(pid, 0) != 0 {
+            if kill(pid, 0) != 0 || (enforcePPID && getppid() != pid) {
                 logLine("parent \(pid) is gone — exiting")
                 _ = unlink(SHIELD_SOCKET_PATH)
-                exit(0)
+                _exit(0)
             }
-            Thread.sleep(forTimeInterval: 1.0)
+            Thread.sleep(forTimeInterval: 0.5)
         }
     }
 }

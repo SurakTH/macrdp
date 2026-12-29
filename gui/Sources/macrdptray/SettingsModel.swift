@@ -373,11 +373,6 @@ final class SettingsModel: ObservableObject {
             || UInt16(portNumber).map({ $0 > 0 }) != true {
             return "Port must be a whole number from 1 to 65535."
         }
-        let statsPort = string("STATS_PORT").trimmingCharacters(in: .whitespaces)
-        if !statsPort.isEmpty,
-           (!statsPort.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) || UInt16(statsPort).map({ $0 > 0 }) != true) {
-            return "Statistics port must be a whole number from 1 to 65535, or empty for 40245."
-        }
         let invalid = allowedIPTokens.filter {
             IPv4Address($0) == nil && IPv6Address($0) == nil
         }
@@ -391,6 +386,18 @@ final class SettingsModel: ObservableObject {
         if !bitrateInput.isEmpty,
            UInt32(bitrateInput).map({ (1...2147).contains($0) }) != true {
             return "Bitrate must be whole-number Mbps from 1 to 2147 (VideoToolbox's numeric range), or empty for 6 Mbps."
+        }
+        if let kf = draft["KEYFRAME_INTERVAL"], !kf.isEmpty,
+           Double(kf).map({ $0.isFinite && $0 > 0 }) != true {
+            return "Keyframe interval must be a positive number of seconds."
+        }
+        for (key, label) in [("KEYFRAME_CHANGE_PCT", "Keyframe change %"), ("KEYFRAME_CLICK_PCT", "Keyframe click %")] {
+            if let v = draft[key], !v.isEmpty, UInt32(v).map({ $0 <= 100 }) != true {
+                return "\(label) must be a whole number from 0 to 100."
+            }
+        }
+        if let ff = draft["FLUSH_FRAMES"], !ff.isEmpty, UInt32(ff) == nil {
+            return "Flush frames must be a whole number."
         }
         if fastFlushEnabled && fastFlushInterval.isEmpty {
             return "Enter a fast-flush interval from 8 to 1000 ms, or turn Fast flush off."
@@ -409,8 +416,8 @@ final class SettingsModel: ObservableObject {
         if !bool("VIRTUAL_DISPLAY") && customCaptureSelected && string("CAPTURE_SIZE").isEmpty {
             return "Enter a custom resolution, e.g. 2560x1600."
         }
-        if draft.values.contains(where: { $0.rangeOfCharacter(from: .newlines) != nil }) {
-            return "Each setting must fit on one line."
+        if draft.values.contains(where: { $0.rangeOfCharacter(from: .controlCharacters) != nil }) {
+            return "Settings must contain single-line printable characters without control characters."
         }
         return nil
     }
@@ -883,6 +890,9 @@ final class SettingsModel: ObservableObject {
     private static let presetSwitches = [
         "CAPTURE_NV12", "REVERSE_SCROLL", "ALT_Q_QUIT", "ALT_BACKTICK_SWITCH",
         "ALT_SPACE_SPOTLIGHT", "ENABLE_LOSSY_AUDIO", "AUDIO_CORE_TAP",
+        "ENABLE_AAC", "MAP_CTRL_TO_CMD", "ALT_TAB_SWITCH", "UNMINIMIZE",
+        "BLANK_RECOVERY", "STATS_ENDPOINT", "ENABLE_UDP_MULTITRANSPORT",
+        "UDP_MIGRATE_EGFX", "KEYFRAME_INTERVAL", "FLUSH_FRAMES",
     ]
 
     func applyProfile(_ profile: PerformanceProfile) {

@@ -9,15 +9,13 @@
 // It must be a separate process because AppKit UI needs the main thread + a pumped
 // runloop, and macrdp's main thread is owned by tokio with no AppKit runloop.
 //
-// IPC: listens on 127.0.0.1:$MACRDP_HUD_PORT (default 40243). macrdp connects and
-// pushes framed commands (opcode u8, big-endian lengths):
+// IPC: listens on an owner-only (0600) AF_UNIX socket at $MACRDP_HUD_SOCKET
+// inside macrdp's 0700 per-process IPC directory, verifying peer UID via
+// getpeereid. macrdp connects and pushes framed commands (opcode u8, big-endian):
 //   SHOW(1):    [display_id:u32][cursor:u16][count:u16] then count×([pid:i32][name_len:u16][name_utf8])
 //   ADVANCE(2): [cursor:u16]
 //   HIDE(3):    (no payload)
 // Best-effort: macrdp fire-and-forgets; if we're down the switch still works.
-//
-// SPIKE NOTE: this first cut renders a name row (no app icons yet) to validate the
-// real-window-capture approach end-to-end. Icons land once the spike gate passes.
 
 import AppKit
 import Darwin
@@ -339,13 +337,26 @@ final class IpcServer {
                 raw[i] = pathBytes[i]
             }
         }
-        _ = unlink(HUD_SOCKET_PATH)
+        // Only unlink a pre-existing Unix socket (refuse to unlink regular files
+        // or symlinks if invoked standalone with a custom MACRDP_HUD_SOCKET).
+        var existingStat = stat()
+        if lstat(HUD_SOCKET_PATH, &existingStat) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFSOCK else {
+                FileHandle.standardError.write("hud: refusing to unlink non-socket at \(HUD_SOCKET_PATH) — exiting\n".data(using: .utf8)!)
+                close(fd)
+                exit(1)
+            }
+            _ = unlink(HUD_SOCKET_PATH)
+        }
 
+        // Set umask 0177 around bind() so the socket is created 0600 atomically.
+        let prevMask = umask(0o177)
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
+        _ = umask(prevMask)
         guard bound == 0 else {
             FileHandle.standardError.write("hud: bind(\(HUD_SOCKET_PATH)) failed: \(String(cString: strerror(errno))) — exiting\n".data(using: .utf8)!)
             close(fd)
@@ -478,16 +489,48 @@ final class IpcServer {
     }
 }
 
-// MARK: - Parent-death watch
+// MARK: - Parent-death watch (kqueue EVFILT_PROC NOTE_EXIT + ppid fallback)
 
 func watchParent(_ pid: pid_t) {
+    let initialPPID = getppid()
+    if initialPPID == 1 && pid != 1 {
+        _ = unlink(HUD_SOCKET_PATH)
+        _exit(0)
+    }
+    let enforcePPID = (initialPPID == pid)
     Thread.detachNewThread {
+        let kq = kqueue()
+        if kq >= 0 {
+            var ev = kevent(
+                ident: UInt(pid),
+                filter: Int16(EVFILT_PROC),
+                flags: UInt16(EV_ADD | EV_ONESHOT),
+                fflags: UInt32(NOTE_EXIT),
+                data: 0,
+                udata: nil
+            )
+            var out = kevent()
+            let reg = kevent(kq, &ev, 1, nil, 0, nil)
+            let alive = reg == 0 && kill(pid, 0) == 0 && (!enforcePPID || getppid() == pid)
+            if alive {
+                while true {
+                    let n = kevent(kq, nil, 0, &out, 1, nil)
+                    if n > 0 || (n < 0 && errno != EINTR) {
+                        break
+                    }
+                }
+            }
+            close(kq)
+            _ = unlink(HUD_SOCKET_PATH)
+            _exit(0)
+        }
+        // Fallback if kqueue creation failed.
         while true {
-            if kill(pid, 0) != 0 {
+            if kill(pid, 0) != 0 || (enforcePPID && getppid() != pid) {
                 _ = unlink(HUD_SOCKET_PATH)
-                exit(0)
-            } // parent gone
-            Thread.sleep(forTimeInterval: 2.0)
+                _exit(0)
+            }
+            Thread.sleep(forTimeInterval: 0.5)
         }
     }
 }

@@ -22,15 +22,22 @@ public enum PasswordKeychain {
         ]
     }
 
-    /// True when the Mach-O or app bundle at `path` carries a real Apple
-    /// Developer TeamIdentifier (survives rebuilds/upgrades without changing
-    /// designated requirement). Ad-hoc signed binaries return `false`.
-    public static func isDeveloperSigned(path: String) -> Bool {
+    /// Return the Apple Developer TeamIdentifier of `path` only after verifying
+    /// its cryptographic code signature is valid (`SecStaticCodeCheckValidity`).
+    /// Returns `nil` for ad-hoc, unsigned, or tampered binaries.
+    public static func teamIdentifier(atPath path: String) -> String? {
         let url = URL(fileURLWithPath: path) as CFURL
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url, [], &staticCode) == errSecSuccess,
               let staticCode else {
-            return false
+            return nil
+        }
+        guard SecStaticCodeCheckValidity(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSCheckAllArchitectures),
+            nil
+        ) == errSecSuccess else {
+            return nil
         }
         var infoRef: CFDictionary?
         guard SecCodeCopySigningInformation(
@@ -39,10 +46,18 @@ public enum PasswordKeychain {
             &infoRef
         ) == errSecSuccess,
               let info = infoRef as? [String: Any],
-              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String else {
-            return false
+              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              !teamID.isEmpty else {
+            return nil
         }
-        return !teamID.isEmpty
+        return teamID
+    }
+
+    /// True when the Mach-O or app bundle at `path` carries a cryptographically
+    /// valid Apple Developer TeamIdentifier (survives rebuilds/upgrades without
+    /// changing designated requirement). Ad-hoc or tampered binaries return `false`.
+    public static func isDeveloperSigned(path: String) -> Bool {
+        teamIdentifier(atPath: path) != nil
     }
 
     /// Check whether a Keychain password entry exists for `account` without
@@ -67,6 +82,7 @@ public enum PasswordKeychain {
         serverAppPath: String? = nil,
         replaceACL: Bool = false,
         allowSecurityFallback: Bool? = nil,
+        includeSelfInACL: Bool = true,
         add: (CFDictionary) -> OSStatus = { SecItemAdd($0, nil) },
         update: (CFDictionary, CFDictionary) -> OSStatus = { SecItemUpdate($0, $1) },
         delete: (CFDictionary) -> OSStatus = { SecItemDelete($0) }
@@ -75,7 +91,7 @@ public enum PasswordKeychain {
         var status = SecTrustedApplicationCreateFromPath(nil, &writer)
         guard status == errSecSuccess, let writer else { return status }
 
-        var trustedApps: [SecTrustedApplication] = [writer]
+        var trustedApps: [SecTrustedApplication] = includeSelfInACL ? [writer] : []
         let candidates = serverAppPath.map { [$0] } ?? defaultServerCandidatePaths
         var resolvedServerPath: String?
         for path in candidates where FileManager.default.fileExists(atPath: path) {
@@ -101,6 +117,9 @@ public enum PasswordKeychain {
                let securityTool {
                 trustedApps.append(securityTool)
             }
+        }
+        if trustedApps.isEmpty {
+            trustedApps.append(writer)
         }
 
         var access: SecAccess?
@@ -164,6 +183,12 @@ public enum PasswordKeychain {
                     let delStatus = delete(query as CFDictionary)
                     if delStatus == errSecSuccess || delStatus == errSecItemNotFound {
                         opStatus = add(attributes as CFDictionary)
+                        if opStatus != errSecSuccess {
+                            // Emergency rollback: restore the credential without kSecAttrAccess
+                            // so a transient ACL re-add failure never leaves the item deleted.
+                            let rollbackAttributes = query.merging(updateChanges) { _, value in value }
+                            _ = add(rollbackAttributes as CFDictionary)
+                        }
                     } else {
                         opStatus = delStatus
                     }

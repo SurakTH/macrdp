@@ -67,9 +67,14 @@ final class SettingsModelTests: XCTestCase {
         model.setBool("CAPTURE_NV12", true)
         model.setBool("ALT_SPACE_SPOTLIGHT", true)
         model.setBool("AUDIO_CORE_TAP", false)
+        // Legacy STATS_PORT is ignored (telemetry uses AF_UNIX stats.sock) so an
+        // old invalid value can never block Apply.
         model.setString("STATS_PORT", "65536")
+        XCTAssertNil(model.validationError)
+        // Control characters (including NUL) and invalid numeric preset keys are rejected.
+        model.setString("KEYFRAME_INTERVAL", "bad")
         XCTAssertNotNil(model.validationError)
-        model.setString("STATS_PORT", "41234")
+        model.setString("KEYFRAME_INTERVAL", "2.0")
         XCTAssertNil(model.validationError)
         XCTAssertTrue(writes.isEmpty)
         model.apply()
@@ -80,7 +85,7 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(writes[0]["CAPTURE_NV12"], "1")
         XCTAssertEqual(writes[0]["ALT_SPACE_SPOTLIGHT"], "1")
         XCTAssertEqual(writes[0]["AUDIO_CORE_TAP"], "0")
-        XCTAssertEqual(writes[0]["STATS_PORT"], "41234")
+        XCTAssertEqual(writes[0]["KEYFRAME_INTERVAL"], "2.0")
         XCTAssertEqual(writes[0]["EXTRA_FLAGS"], "--stretch")
         XCTAssertFalse(model.bool("NETWORK_AUTODETECT"))
         XCTAssertTrue(model.bool("RICH_CLIPBOARD"))
