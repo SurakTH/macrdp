@@ -70,11 +70,22 @@ distinct=$(printf '%s' "$revs" | sort -u)
 rev="$distinct"
 count=$(printf '%s' "$revs" | grep -c .)
 
-# 3. Cargo.lock agrees: every IronRDP git source is that commit from the fork.
-lock=$(grep -iE '^source = "git\+[^"]*ironrdp' Cargo.lock || true)
-[ -n "$lock" ] || fail "Cargo.lock has no IronRDP git source"
-bad=$(printf '%s\n' "$lock" | grep -vxF "source = \"git+$FORK?rev=$rev#$rev\"" || true)
-[ -z "$bad" ] || fail "Cargo.lock has an IronRDP source other than $FORK at $rev: $(printf '%s' "$bad" | head -1)"
+# 3. Every tracked Cargo.lock agrees: every IronRDP git source is that commit from the fork.
+lock=$(git ls-files -z -- 'Cargo.lock' '*/Cargo.lock' \
+    | xargs -0 grep -H -iE '^source = "git\+[^"]*ironrdp' || true)
+[ -n "$lock" ] || fail "no tracked Cargo.lock has an IronRDP git source"
+bad=""
+while IFS= read -r line; do
+    lockfile="${line%%:*}"
+    entry="${line#*:}"
+    if [ "$entry" != "source = \"git+$FORK?rev=$rev#$rev\"" ]; then
+        bad="$lockfile: $entry"
+        break
+    fi
+done <<EOF
+$lock
+EOF
+[ -z "$bad" ] || fail "Cargo.lock has an IronRDP source other than $FORK at $rev: $bad"
 
 # 4. The commit is on a protected macrdp* branch of the fork.
 dir="$checkout"

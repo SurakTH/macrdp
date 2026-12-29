@@ -44,6 +44,8 @@ Modes:
 
 The launcher automatically runs an optimized release build when source files
 are newer than the binary. Set MACRDP_SKIP_AUTO_BUILD=1 to disable that check.
+By default, preset launchers bind 127.0.0.1:3390 (loopback); pass
+--bind 0.0.0.0:3390 or set MACRDP_BIND=0.0.0.0:3390 to accept LAN connections.
 EOF
     ;;
   *)

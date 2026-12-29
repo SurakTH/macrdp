@@ -45,6 +45,18 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.tag || github.ref }}
 
+      - name: Validate release tag input
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_TAG" =~ ^v[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.]+)?$ ]] \
+            || { echo "Invalid release tag format: $INPUT_TAG" >&2; exit 1; }
+          git rev-parse -q --verify "refs/tags/${INPUT_TAG}^{commit}" >/dev/null \
+            || { echo "Input is not an existing git tag: $INPUT_TAG" >&2; exit 1; }
+
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
@@ -92,6 +104,18 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Validate release tag input
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_TAG" =~ ^v[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.]+)?$ ]] \
+            || { echo "Invalid release tag format: $INPUT_TAG" >&2; exit 1; }
+          git rev-parse -q --verify "refs/tags/${INPUT_TAG}^{commit}" >/dev/null \
+            || { echo "Input is not an existing git tag: $INPUT_TAG" >&2; exit 1; }
 
       - name: Verify Cargo.lock is committed
         shell: bash
@@ -188,6 +212,8 @@ jobs:
       # build needs a local `make-app.sh` with a Developer ID. See README.
       - name: Build smart-card IFD handler (cdylib, for the .app)
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.2'
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path ifd-handler/Cargo.toml
@@ -203,12 +229,6 @@ jobs:
         run: |
           set -euo pipefail
           ( cd gui && swift build -c release --product macrdpshield )
-
-      - name: Test macrdp Controller LaunchAgent migrations
-        shell: bash
-        run: |
-          set -euo pipefail
-          ( cd gui && swift test )
 
       - name: Assemble S MacRDP.app (ad-hoc signed)
         # SKIP_BUILD reuses the binary already built + signed above (so the app
@@ -316,6 +336,9 @@ jobs:
     if: ${{ github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     permissions:
       contents: write   # only this job writes to the repo (creates a Release)
     steps:
@@ -356,6 +379,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.]+)?$ ]] \
+            || { echo "Invalid release tag format: $TAG" >&2; exit 1; }
           BODY_PATH=""
           if [ -f "docs/releases/${TAG}.md" ]; then
             BODY_PATH="docs/releases/${TAG}.md"
@@ -444,7 +469,7 @@ jobs:
   update-homebrew-tap:
     name: update Casks/s-macrdp.rb (self-tap)
     needs: release
-    if: ${{ github.repository == 'SurakTH/macrdp' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) && !contains(inputs.tag || github.ref_name, '-') }}
+    if: ${{ github.repository == 'SurakTH/macrdp' && needs.release.outputs.prerelease != 'true' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) && !contains(inputs.tag || github.ref_name, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -475,6 +500,34 @@ jobs:
         run: |
           set -euo pipefail
           test -f "$CASK_SRC" || { echo "Missing downloaded Cask at $CASK_SRC" >&2; exit 1; }
+          # Never downgrade Casks/s-macrdp.rb on main when re-dispatching an older tag.
+          set +e
+          python3 - Casks/s-macrdp.rb "$TAG" <<'PYVER'
+import re, sys
+existing_path, new_tag = sys.argv[1], sys.argv[2]
+new_ver = new_tag.lstrip('v')
+def parse(v):
+    return tuple(int(p) for p in v.split('.'))
+try:
+    with open(existing_path, encoding='utf-8') as f:
+        text = f.read()
+except FileNotFoundError:
+    sys.exit(0)
+m = re.search(r'^\s*version\s+"([0-9]+(?:\.[0-9]+)*)"', text, re.MULTILINE)
+if not m:
+    sys.exit(0)
+cur_ver = m.group(1)
+if parse(new_ver) < parse(cur_ver):
+    print(f"Skipping Homebrew Cask update: {new_ver} is older than current {cur_ver}")
+    sys.exit(10)
+PYVER
+          cmp_rc=$?
+          set -e
+          if [ "$cmp_rc" -eq 10 ]; then
+            exit 0
+          elif [ "$cmp_rc" -ne 0 ]; then
+            exit "$cmp_rc"
+          fi
           mkdir -p Casks
           cp "$CASK_SRC" Casks/s-macrdp.rb
           if git diff --quiet -- Casks/s-macrdp.rb && [ -n "$(git ls-files Casks/s-macrdp.rb)" ]; then

@@ -10,6 +10,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/ensure-release.sh"
 ensure_macrdp_release "$DIR"
 
+resolve_macrdp_bind_args "$@"
+
 # Twelve frames per second is intentional: this preset prioritizes stable,
 # pin-sharp office/text rendering over motion. Override only when the link and
 # client are known to keep up, for example MACRDP_NATIVE_FPS=15.
@@ -20,7 +22,7 @@ NATIVE_FPS="${MACRDP_NATIVE_FPS:-12}"
 # accepting an arbitrary client size here would force expensive full-frame
 # updates whenever its dimensions differ from the Mac panel.
 exec "$DIR/target/release/macrdp" \
-  --bind 0.0.0.0:3390 \
+  ${MACRDP_BIND_ARGS[@]+"${MACRDP_BIND_ARGS[@]}"} \
   --hidpi \
   --fps "$NATIVE_FPS" \
   --map-ctrl-to-cmd \

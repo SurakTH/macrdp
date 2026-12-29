@@ -172,7 +172,7 @@ fi
 #      which copies the driver into /Library/Audio/Plug-Ins/HAL (one admin
 #      prompt) and restarts coreaudiod. The driver is signed with the app's
 #      identity by make-audio-plugin.sh.
-CODESIGN_IDENTITY="$IDENTITY" OUT_DIR="$STAGE/Contents/Resources" \
+CODESIGN_IDENTITY="$IDENTITY" BUNDLE_PREFIX="$BUNDLE_PREFIX" OUT_DIR="$STAGE/Contents/Resources" \
     "$PKG_DIR/make-audio-plugin.sh" >/dev/null
 cp "$PKG_DIR/install-audio-plugin.sh" "$STAGE/Contents/Resources/install-audio-plugin.sh"
 chmod +x "$STAGE/Contents/Resources/install-audio-plugin.sh"
@@ -244,7 +244,7 @@ if ! mkdir -p "$APP_DIR" 2>/dev/null || [ ! -w "$APP_DIR" ]; then
 fi
 rm -rf "$APP_DIR/S MacRDP.app"
 cp -R "$STAGE" "$APP_DIR/S MacRDP.app"
-codesign --verify --strict "$APP_DIR/S MacRDP.app"
+codesign --verify --deep --strict "$APP_DIR/S MacRDP.app"
 
 echo
 echo "Done. Installed: $APP_DIR/S MacRDP.app"

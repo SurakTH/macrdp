@@ -18,8 +18,9 @@ set -euo pipefail
 
 GUI_DIR="$(cd "$(dirname "$0")" && pwd)"
 IDENTITY="${CODESIGN_IDENTITY:--}"
-# Ad-hoc ("-") can't use a secure timestamp; a real Developer ID must (notarization).
-if [ "$IDENTITY" = "-" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
+# Ad-hoc ("-") and self-signed "macrdp-dev" don't use a secure timestamp;
+# a real Developer ID must (notarization).
+if [ "$IDENTITY" = "-" ] || [ "$IDENTITY" = "macrdp-dev" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
 
 echo "==> swift build -c release --product macrdpshield (identity: $IDENTITY)"
 ( cd "$GUI_DIR" && swift build -c release --product macrdpshield )

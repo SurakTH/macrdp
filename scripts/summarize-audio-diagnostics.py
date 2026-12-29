@@ -47,7 +47,10 @@ def summarize(lines, start, end):
         stamp = TIMESTAMP.match(line)
         if not stamp:
             continue
-        time = utc_timestamp(stamp[1])
+        try:
+            time = utc_timestamp(stamp[1])
+        except argparse.ArgumentTypeError:
+            continue
         if (start is not None and time < start) or (end is not None and time >= end):
             continue
         if match := CONFIRM.search(line):

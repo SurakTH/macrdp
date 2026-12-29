@@ -7,6 +7,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/ensure-release.sh"
 ensure_macrdp_release "$DIR"
 
+resolve_macrdp_bind_args "$@"
+
 # Disable blank recovery drop loop (prevents mstsc reconnect loop)
 export MACRDP_BLANK_RECOVERY=0
 
@@ -17,7 +19,7 @@ export MACRDP_BLANK_RECOVERY=0
 # - 2.0s Keyframe interval + UDP multitransport + AAC audio
 # - Unminimize on switch + Windows ergonomics
 exec "$DIR/target/release/macrdp" \
-  --bind 0.0.0.0:3390 \
+  ${MACRDP_BIND_ARGS[@]+"${MACRDP_BIND_ARGS[@]}"} \
   --enable-h264 \
   --fps 60 \
   --bitrate 25 \
