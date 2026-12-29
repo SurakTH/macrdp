@@ -503,24 +503,24 @@ jobs:
           # Never downgrade Casks/s-macrdp.rb on main when re-dispatching an older tag.
           set +e
           python3 - Casks/s-macrdp.rb "$TAG" <<'PYVER'
-import re, sys
-existing_path, new_tag = sys.argv[1], sys.argv[2]
-new_ver = new_tag.lstrip('v')
-def parse(v):
-    return tuple(int(p) for p in v.split('.'))
-try:
-    with open(existing_path, encoding='utf-8') as f:
-        text = f.read()
-except FileNotFoundError:
-    sys.exit(0)
-m = re.search(r'^\s*version\s+"([0-9]+(?:\.[0-9]+)*)"', text, re.MULTILINE)
-if not m:
-    sys.exit(0)
-cur_ver = m.group(1)
-if parse(new_ver) < parse(cur_ver):
-    print(f"Skipping Homebrew Cask update: {new_ver} is older than current {cur_ver}")
-    sys.exit(10)
-PYVER
+          import re, sys
+          existing_path, new_tag = sys.argv[1], sys.argv[2]
+          new_ver = new_tag.lstrip('v')
+          def parse(v):
+              return tuple(int(p) for p in v.split('.'))
+          try:
+              with open(existing_path, encoding='utf-8') as f:
+                  text = f.read()
+          except FileNotFoundError:
+              sys.exit(0)
+          m = re.search(r'^\s*version\s+"([0-9]+(?:\.[0-9]+)*)"', text, re.MULTILINE)
+          if not m:
+              sys.exit(0)
+          cur_ver = m.group(1)
+          if parse(new_ver) < parse(cur_ver):
+              print(f"Skipping Homebrew Cask update: {new_ver} is older than current {cur_ver}")
+              sys.exit(10)
+          PYVER
           cmp_rc=$?
           set -e
           if [ "$cmp_rc" -eq 10 ]; then
