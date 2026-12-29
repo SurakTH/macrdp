@@ -51,8 +51,23 @@ fn load_pem_cert_and_key(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let cert_file =
-        fs::File::open(cert_path).with_context(|| format!("open cert {}", cert_path.display()))?;
+    use std::io::Read as _;
+
+    // Open cert with O_NONBLOCK to prevent FIFO hangs and verify regular file.
+    let cert_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(cert_path)
+        .with_context(|| format!("open cert {}", cert_path.display()))?;
+    let cert_meta = cert_file
+        .metadata()
+        .with_context(|| format!("fstat cert {}", cert_path.display()))?;
+    if !cert_meta.is_file() {
+        return Err(anyhow!(
+            "certificate {} is not a regular file",
+            cert_path.display()
+        ));
+    }
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
         .collect::<std::io::Result<_>>()
         .with_context(|| format!("parse cert {}", cert_path.display()))?;
@@ -62,7 +77,7 @@ fn load_pem_cert_and_key(
 
     // Open the key first with O_NONBLOCK (preventing FIFO hangs) and validate
     // via `fstat` on the open descriptor to eliminate TOCTOU.
-    let key_file = fs::OpenOptions::new()
+    let mut key_file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(key_path)
@@ -104,7 +119,28 @@ fn load_pem_cert_and_key(
         ));
     }
 
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+    // Read private key bytes into a bounded Zeroizing buffer so PEM bytes are
+    // wiped on drop rather than lingering in an unzeroized BufReader buffer.
+    const MAX_KEY_PEM_BYTES: usize = 64 * 1024;
+    let mut key_buf = Zeroizing::new(vec![0u8; MAX_KEY_PEM_BYTES + 1]);
+    let mut key_len = 0usize;
+    loop {
+        let n = key_file
+            .read(&mut key_buf[key_len..])
+            .with_context(|| format!("read key {}", key_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        key_len += n;
+        if key_len > MAX_KEY_PEM_BYTES {
+            return Err(anyhow!(
+                "private key {} exceeds {MAX_KEY_PEM_BYTES} bytes",
+                key_path.display()
+            ));
+        }
+    }
+    let mut cursor = std::io::Cursor::new(&key_buf[..key_len]);
+    let key = rustls_pemfile::private_key(&mut cursor)
         .with_context(|| format!("parse key {}", key_path.display()))?
         .ok_or_else(|| anyhow!("no private key in {}", key_path.display()))?;
 
@@ -116,8 +152,34 @@ fn generate_and_persist(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    fs::create_dir_all(cert_dir)
-        .with_context(|| format!("create cert dir {}", cert_dir.display()))?;
+    use std::io::Write as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    if !cert_dir.exists() {
+        if let Some(parent) = cert_dir.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create cert parent {}", parent.display()))?;
+            }
+        }
+        match fs::DirBuilder::new().mode(0o700).create(cert_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("create cert dir {}", cert_dir.display()));
+            }
+        }
+    }
+    let dir_meta = fs::symlink_metadata(cert_dir)
+        .with_context(|| format!("stat cert dir {}", cert_dir.display()))?;
+    let my_uid = unsafe { libc::geteuid() };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != my_uid {
+        return Err(anyhow!(
+            "cert dir {} is not a real directory owned by uid {my_uid}",
+            cert_dir.display()
+        ));
+    }
+    let _ = fs::set_permissions(cert_dir, fs::Permissions::from_mode(0o700));
 
     let CertifiedKey { cert, key_pair } =
         generate_simple_self_signed(vec!["localhost".to_string()])
@@ -126,13 +188,23 @@ fn generate_and_persist(
     let cert_pem = cert.pem();
     let key_pem = Zeroizing::new(key_pair.serialize_pem());
 
-    fs::write(cert_path, &cert_pem)
-        .with_context(|| format!("write cert {}", cert_path.display()))?;
-
-    // Open with O_NOFOLLOW + 0600 and tighten fchmod BEFORE writing key bytes
-    // so a pre-existing looser file is never populated while group/world readable.
     {
-        use std::io::Write as _;
+        let mut cf = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(cert_path)
+            .with_context(|| format!("write cert {}", cert_path.display()))?;
+        cf.write_all(cert_pem.as_bytes())
+            .with_context(|| format!("write cert {}", cert_path.display()))?;
+    }
+
+    // Open with O_NOFOLLOW + 0600, verify ownership/ACL, and tighten fchmod
+    // BEFORE writing key bytes so a pre-existing looser or foreign file is
+    // never populated with secret material.
+    {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -141,6 +213,21 @@ fn generate_and_persist(
             .custom_flags(libc::O_NOFOLLOW)
             .open(key_path)
             .with_context(|| format!("create key {}", key_path.display()))?;
+        let meta = f
+            .metadata()
+            .with_context(|| format!("fstat key {}", key_path.display()))?;
+        if !meta.is_file() || meta.uid() != my_uid {
+            return Err(anyhow!(
+                "private key {} is not a regular file owned by uid {my_uid}",
+                key_path.display()
+            ));
+        }
+        if fd_has_extended_acl(&f)? {
+            return Err(anyhow!(
+                "private key {} has an extended ACL; refusing to write key",
+                key_path.display()
+            ));
+        }
         f.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("fchmod key {}", key_path.display()))?;
         f.write_all(key_pem.as_bytes())
@@ -277,16 +364,24 @@ pub(crate) fn make_tls_acceptor(
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("build rustls ServerConfig")?;
-    // Honor SSLKEYLOGFILE (Wireshark TLS decryption) for protocol debugging.
-    // KeyLogFile is a no-op unless the env var is set. Covers the TCP RDP
-    // connection AND the reliable-UDP multitransport flow (same config); the
-    // lossy flow's DTLS (boring) is not covered.
-    config.key_log = Arc::new(rustls::KeyLogFile::new());
+    // Gate SSLKEYLOGFILE behind explicit MACRDP_ALLOW_KEYLOG=1 so an inherited
+    // SSLKEYLOGFILE env var cannot silently dump TLS session keys in production.
     if std::env::var_os("SSLKEYLOGFILE").is_some() {
-        warn!(
-            "SSLKEYLOGFILE is set — TLS session keys are being written to that file for \
-             debugging; unset it outside of protocol-capture sessions"
-        );
+        let allow_keylog = std::env::var("MACRDP_ALLOW_KEYLOG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        if allow_keylog {
+            config.key_log = Arc::new(rustls::KeyLogFile::new());
+            warn!(
+                "SSLKEYLOGFILE + MACRDP_ALLOW_KEYLOG=1 are set — TLS session keys are being \
+                 written for debugging; unset both outside of protocol-capture sessions"
+            );
+        } else {
+            warn!(
+                "SSLKEYLOGFILE is set in the environment, ignoring it unless \
+                 MACRDP_ALLOW_KEYLOG=1 is also explicitly set"
+            );
+        }
     }
     let config = Arc::new(config);
     // The same cert/config also secures the auxiliary UDP multitransport (MS-RDPEMT

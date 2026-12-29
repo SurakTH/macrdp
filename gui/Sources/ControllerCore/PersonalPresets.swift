@@ -161,6 +161,53 @@ public struct PersonalPresetStore {
         return presets
     }
 
+    private static let booleanKeys: Set<String> = [
+        "ENABLE_H264", "HIDPI", "ADAPTIVE_BITRATE", "AVC444", "PREFER_HEVC",
+        "HEVC_HIGH_SPEED", "H264_MAIN_PROFILE", "KEYFRAME_ON_CHANGE",
+        "RESPONSIVE_CAPTURE", "TCP_VIDEO_BACKPRESSURE", "CAPTURE_NV12",
+        "ENABLE_AAC", "AUDIO_CORE_TAP", "MAP_CTRL_TO_CMD", "ALT_TAB_SWITCH",
+        "ENABLE_UDP_MULTITRANSPORT", "UDP_MIGRATE_EGFX", "UNMINIMIZE",
+        "BLANK_RECOVERY", "STATS_ENDPOINT", "ENABLE_LOSSY_AUDIO",
+        "REVERSE_SCROLL", "ALT_Q_QUIT", "ALT_BACKTICK_SWITCH",
+        "ALT_SPACE_SPOTLIGHT",
+    ]
+
+    private static func isValidSetting(key: String, value: String) -> Bool {
+        guard value.count <= 256,
+              value.rangeOfCharacter(from: .controlCharacters) == nil else {
+            return false
+        }
+        if value.isEmpty { return true }
+        if booleanKeys.contains(key) {
+            return value == "0" || value == "1"
+        }
+        switch key {
+        case "FPS", "H264_FRAMES_IN_FLIGHT":
+            return UInt32(value).map({ $0 > 0 }) == true
+        case "BITRATE":
+            return UInt32(value).map({ (1...2147).contains($0) }) == true
+        case "H264_MAX_UNACKED_FRAMES", "FLUSH_FRAMES":
+            return UInt32(value) != nil
+        case "FLUSH_INTERVAL_MS":
+            return UInt64(value).map({ (8...1000).contains($0) }) == true
+        case "KEYFRAME_INTERVAL":
+            return Double(value).map({ $0.isFinite && $0 > 0 }) == true
+        case "KEYFRAME_CHANGE_PCT", "KEYFRAME_CLICK_PCT":
+            return UInt32(value).map({ $0 <= 100 }) == true
+        case "CAPTURE_SIZE":
+            let parts = value.lowercased().split(separator: "x")
+            guard parts.count == 2,
+                  let w = UInt32(parts[0]), let h = UInt32(parts[1]),
+                  (200...8192).contains(w), (200...8192).contains(h),
+                  w.isMultiple(of: 2), h.isMultiple(of: 2) else {
+                return false
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func validate(_ presets: [PersonalPreset]) throws {
         guard presets.count <= 100, Set(presets.map(\.id)).count == presets.count else {
             throw failure("Keep at most 100 presets with unique identifiers.")
@@ -173,8 +220,8 @@ public struct PersonalPresetStore {
             }
             guard names.insert(name.lowercased()).inserted else { throw failure("A preset with that name already exists.") }
             guard preset.settings.keys.allSatisfy({ PersonalPreset.allowedKeys.contains($0) }),
-                  preset.settings.values.allSatisfy({ $0.count <= 256 && $0.rangeOfCharacter(from: .newlines) == nil }) else {
-                throw failure("Preset contains unsupported settings.")
+                  preset.settings.allSatisfy({ isValidSetting(key: $0.key, value: $0.value) }) else {
+                throw failure("Preset contains unsupported or invalid settings.")
             }
         }
     }

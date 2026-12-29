@@ -389,12 +389,12 @@ pub fn default_socket_path() -> PathBuf {
     // SAFETY: geteuid cannot fail.
     let uid = unsafe { libc::geteuid() };
     let candidate = std::env::temp_dir()
-        .join(format!("macrdp-stats-{uid}"))
+        .join(format!("s-macrdp-stats-{uid}"))
         .join("stats.sock");
     if candidate.as_os_str().len() < 100 {
         candidate
     } else {
-        PathBuf::from(format!("/tmp/macrdp-stats-{uid}/stats.sock"))
+        PathBuf::from(format!("/tmp/s-macrdp-stats-{uid}/stats.sock"))
     }
 }
 

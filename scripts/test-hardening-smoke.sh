@@ -215,14 +215,20 @@ pass "helpers exited and unlinked sockets on parent death"
 # ---------------------------------------------------------------------------
 # 3. Installer input validation (no admin prompt triggered)
 # ---------------------------------------------------------------------------
-echo "==> [3/4] Testing installer script input validation"
+echo "==> [3/4] Testing installer script validation and syntax"
+bash -n "$REPO/packaging/install-audio-plugin.sh" "$REPO/packaging/install-ifd-handler.sh" \
+    "$REPO/packaging/install-launchagent.sh" "$REPO/scripts/store-keychain-password.sh" \
+    || fail "installer/keychain script syntax error"
 if IFD_VID='0x1234;id' "$REPO/packaging/install-ifd-handler.sh" >/dev/null 2>&1; then
     fail "install-ifd-handler.sh accepted invalid IFD_VID"
 fi
 if IFD_PID='nothex' "$REPO/packaging/install-ifd-handler.sh" >/dev/null 2>&1; then
     fail "install-ifd-handler.sh accepted invalid IFD_PID"
 fi
-pass "install-ifd-handler.sh rejects malformed IFD_VID/IFD_PID before admin prompt"
+if "$REPO/scripts/store-keychain-password.sh" >/dev/null 2>&1; then
+    fail "store-keychain-password.sh accepted missing arguments"
+fi
+pass "installer scripts pass syntax check and reject malformed input before admin prompt"
 
 # ---------------------------------------------------------------------------
 # 4. Isolated app bundle staging (NEVER touches /Applications)
@@ -250,6 +256,11 @@ pass "all staged Info.plist files passed plutil -lint"
 codesign --verify --deep --strict "$SERVER_APP" || fail "S MacRDP.app signature verification failed"
 codesign --verify --deep --strict "$CTRL_APP" || fail "S MacRDP Controller.app signature verification failed"
 pass "both staged app bundles passed codesign --verify --deep --strict"
+
+MIC_PLIST="$SERVER_APP/Contents/Resources/macrdp-mic.driver/Contents/Info.plist"
+MIC_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$MIC_PLIST")"
+[[ "$MIC_BUNDLE_ID" == "io.github.surakth.macrdp.mic" ]] || fail "unexpected macrdp-mic.driver CFBundleIdentifier: $MIC_BUNDLE_ID"
+pass "macrdp-mic.driver CFBundleIdentifier is $MIC_BUNDLE_ID"
 
 MIC_BIN="$SERVER_APP/Contents/Resources/macrdp-mic.driver/Contents/MacOS/macrdp-mic"
 otool -L "$MIC_BIN" | grep -q "SystemConfiguration.framework" || fail "macrdp-mic.driver missing SystemConfiguration linkage"

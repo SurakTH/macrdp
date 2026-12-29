@@ -82,20 +82,30 @@ struct OutputContext {
 
 impl OutputContext {
     fn begin(&self, pts: i64) {
-        self.pending.lock().unwrap().insert(
-            pts,
-            crate::stats::global().map(|_| std::time::Instant::now()),
-        );
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                pts,
+                crate::stats::global().map(|_| std::time::Instant::now()),
+            );
     }
 
     fn cancel(&self, pts: i64) {
-        self.pending.lock().unwrap().remove(&pts);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pts);
     }
 
     fn complete(&self, output: EncodeOutput) {
         // VT can report a synchronous drop as well as call the callback.
         // Deliver exactly one outcome, whichever arrives first.
-        let started = self.pending.lock().unwrap().remove(&output.pts());
+        let started = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&output.pts());
         if let Some(started) = started {
             if let Some(stats) = crate::stats::global() {
                 use std::sync::atomic::Ordering::Relaxed;

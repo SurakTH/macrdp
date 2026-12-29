@@ -25,6 +25,8 @@ use tracing::{info, warn};
 pub struct WavDumpSink {
     file: Option<File>,
     data_bytes: u32,
+    total_session_bytes: u64,
+    files_created: u32,
     packets: u64,
     path: Option<PathBuf>,
 }
@@ -32,12 +34,19 @@ pub struct WavDumpSink {
 /// Re-patch the WAV size headers every this many Data PDUs (~0.5 s at the
 /// ~100 pkt/s the client streams), then seek back to the end to keep appending.
 const FINALIZE_EVERY_PACKETS: u64 = 100;
+/// Session-wide cap on dumped mic PCM bytes (~100 MiB) so renegotiation loops
+/// or long captures cannot fill the disk when `MACRDP_MIC_DUMP=1`.
+const MAX_SESSION_DUMP_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum WAV files created in one session across `on_format` renegotiations.
+const MAX_SESSION_DUMP_FILES: u32 = 16;
 
 impl WavDumpSink {
     pub fn new() -> Self {
         Self {
             file: None,
             data_bytes: 0,
+            total_session_bytes: 0,
+            files_created: 0,
             packets: 0,
             path: None,
         }
@@ -95,10 +104,16 @@ fn write_wav_header(f: &mut File, format: &AudioFormat) -> std::io::Result<()> {
 impl AudinSampleSink for WavDumpSink {
     fn on_format(&mut self, format: &AudioFormat) {
         // A renegotiation starts a new file: finish the current one first, and
-        // start the byte count over, so neither file ends up with wrong sizes.
+        // start the per-file byte count over, while keeping session caps intact.
         self.finalize();
         self.data_bytes = 0;
         self.packets = 0;
+        if self.files_created >= MAX_SESSION_DUMP_FILES
+            || self.total_session_bytes >= MAX_SESSION_DUMP_BYTES
+        {
+            warn!("MS-RDPEAI mic dump: session file/byte cap reached — skipping new WAV");
+            return;
+        }
         let dir = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -117,6 +132,7 @@ impl AudinSampleSink for WavDumpSink {
         match opts.open(&path) {
             Ok(mut f) => match write_wav_header(&mut f, format) {
                 Ok(()) => {
+                    self.files_created += 1;
                     info!(
                         path = %path.display(),
                         channels = format.n_channels,
@@ -138,14 +154,30 @@ impl AudinSampleSink for WavDumpSink {
     }
 
     fn on_data(&mut self, data: &[u8]) {
+        if self.file.is_none() || self.total_session_bytes >= MAX_SESSION_DUMP_BYTES {
+            return;
+        }
+        let remaining = (MAX_SESSION_DUMP_BYTES - self.total_session_bytes) as usize;
+        let to_write = &data[..data.len().min(remaining)];
+        if to_write.is_empty() {
+            return;
+        }
         let Some(f) = self.file.as_mut() else {
             return;
         };
-        if f.write_all(data).is_err() {
+        if f.write_all(to_write).is_err() {
             return;
         }
-        self.data_bytes = self.data_bytes.saturating_add(data.len() as u32);
+        self.data_bytes = self.data_bytes.saturating_add(to_write.len() as u32);
+        self.total_session_bytes = self
+            .total_session_bytes
+            .saturating_add(to_write.len() as u64);
         self.packets = self.packets.wrapping_add(1);
+        if self.total_session_bytes >= MAX_SESSION_DUMP_BYTES {
+            warn!("MS-RDPEAI mic dump: reached session byte cap — finalizing WAV");
+            self.finalize();
+            return;
+        }
         // Keep the size headers current so the dump plays back mid-stream.
         if self.packets.is_multiple_of(FINALIZE_EVERY_PACKETS) {
             if let Some(f) = self.file.as_mut() {

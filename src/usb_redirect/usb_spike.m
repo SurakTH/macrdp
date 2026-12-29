@@ -60,13 +60,19 @@ static inline BOOL msg_no_response(const IOUSBHostCIMessage *m) {
     return (m->control & IOUSBHostCIMessageControlNoResponse) != 0;
 }
 
-// Monotonic nanoseconds (for observing isoch service cadence). Cheap; the
-// timebase is cached after the first call.
-static inline uint64_t macrdp_now_ns(void) {
+// Thread-safe cached mach timebase (shared across concurrent USB controllers).
+static inline mach_timebase_info_data_t macrdp_timebase(void) {
     static mach_timebase_info_data_t tb;
-    if (tb.denom == 0) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         mach_timebase_info(&tb);
-    }
+    });
+    return tb;
+}
+
+// Monotonic nanoseconds (for observing isoch service cadence).
+static inline uint64_t macrdp_now_ns(void) {
+    mach_timebase_info_data_t tb = macrdp_timebase();
     return mach_absolute_time() * tb.numer / tb.denom;
 }
 
@@ -100,25 +106,37 @@ enum {
 };
 
 // Read an endpoint descriptor's transfer-type bits from the descriptor pointer a
-// UserHCI EndpointCreate command hands us (data1). It may point at a single
-// ENDPOINT descriptor or a synthetic container of descriptors, so scan bounded for
-// the first ENDPOINT (0x05) and return its bmAttributes&0x03; -1 if none/invalid.
-// Observe-only helper (isoch go/no-go) — bounded so a bad pointer can't run away.
+// UserHCI EndpointCreate command hands us (data1). Per Apple's UserHCI header,
+// data1 points either to a single ENDPOINT descriptor (0x05) or to a synthetic
+// CONFIGURATION container (0x02) whose wTotalLength bounds the allocation.
 static int macrdp_ep_transfer_type(uint64_t descAddr) {
     const uint8_t *p = (const uint8_t *)(uintptr_t)descAddr;
     if (p == NULL) {
         return -1;
     }
-    for (int i = 0; i < 32; i++) {
-        uint8_t bLength = p[0];
-        uint8_t bType = p[1];
-        if (bLength < 2) {
-            return -1; // malformed / terminator
+    uint8_t firstLen = p[0];
+    uint8_t firstType = p[1];
+    if (firstType == kUsbDescEndpoint) {
+        return firstLen >= 4 ? (p[3] & kUsbEpTypeMask) : -1;
+    }
+    if (firstType != kUsbDescConfiguration || firstLen < 9) {
+        return -1;
+    }
+    uint16_t totalLen = (uint16_t)p[2] | ((uint16_t)p[3] << 8);
+    if (totalLen < firstLen) {
+        return -1;
+    }
+    size_t offset = 0;
+    for (int i = 0; i < 32 && offset + 2 <= totalLen; i++) {
+        uint8_t bLength = p[offset];
+        uint8_t bType = p[offset + 1];
+        if (bLength < 2 || offset + bLength > totalLen) {
+            return -1; // malformed / truncated
         }
         if (bType == kUsbDescEndpoint) {
-            return bLength >= 4 ? (p[3] & kUsbEpTypeMask) : -1;
+            return bLength >= 4 ? (p[offset + 3] & kUsbEpTypeMask) : -1;
         }
-        p += bLength; // next descriptor in the container
+        offset += bLength;
     }
     return -1;
 }
@@ -287,10 +305,7 @@ static const NSUInteger kSyntheticDeviceAddress = 1;
     }
     if (type == IOUSBHostCIMessageTypeControllerFrameNumber) {
         // Provide a synthetic 1ms frame counter derived from mach time.
-        static mach_timebase_info_data_t tb;
-        if (tb.denom == 0) {
-            mach_timebase_info(&tb);
-        }
+        mach_timebase_info_data_t tb = macrdp_timebase();
         uint64_t now = mach_absolute_time();
         uint64_t ns = now * tb.numer / tb.denom;
         uint64_t frame = ns / 1000000ull; // 1ms frames
@@ -1256,11 +1271,17 @@ static const uint32_t kStreamMinReadLen = 512;
     NSMutableData *caps = [[NSMutableData alloc] initWithBytes:&controllerCaps length:sizeof(IOUSBHostCIMessage)];
     [caps appendBytes:&portCaps length:sizeof(IOUSBHostCIMessage)];
 
+    // Create an initially-inactive serial queue so `self.interface` and
+    // `self.interfaceQueue` are guaranteed to be set BEFORE any kernel
+    // commandHandler/doorbellHandler callback executes on it.
+    dispatch_queue_attr_t qAttr = dispatch_queue_attr_make_initially_inactive(DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t q = dispatch_queue_create("io.github.surakth.macrdp.usb.hci", qAttr);
+
     __weak MacrdpUsbController *weakSelf = self;
     IOUSBHostControllerInterface *iface =
         [[IOUSBHostControllerInterface alloc]
             initWithCapabilities:caps
-                           queue:nil
+                           queue:q
                  interruptRateHz:1000
                            error:error
                   commandHandler:^(IOUSBHostControllerInterface *c, IOUSBHostCIMessage command) {
@@ -1275,11 +1296,13 @@ static const uint32_t kStreamMinReadLen = 512;
                   }
                  interestHandler:NULL];
     if (iface == nil) {
+        dispatch_activate(q); // must activate before releasing an initially-inactive queue
         return NO;
     }
-    self.interfaceQueue = iface.queue;
+    self.interfaceQueue = q;
     self.interface = iface;
     [self startStreamWatchdog];   // recovers a bulk-IN stream whose completions go silent
+    dispatch_activate(q);
     return YES;
 }
 
@@ -1396,7 +1419,9 @@ void *macrdp_usb_controller_create(MacrdpUsbControlInFn controlCb, MacrdpUsbCont
         c.bulkCb = bulkCb;
         c.cbCtx = ctx;
         NSError *e = nil;
-        if (![c startWithError:&e] || (e != nil && e.code != KERN_SUCCESS)) {
+        // Per Cocoa's NSError** contract, inspect `e` ONLY when startWithError:
+        // returns NO (otherwise we would leak a started kernel controller).
+        if (![c startWithError:&e]) {
             NSLog(@"[usb2] NO-GO: IOUSBHostControllerInterface init failed: %@", e);
             if (err) {
                 *err = e ? (int)e.code : -1;
@@ -1440,25 +1465,30 @@ void macrdp_usb_controller_destroy(void *handle) {
 // Proves the async completion boundary end-to-end with no RDP client: the kernel
 // raises each EP0 control-IN through the same callback the real driver uses, and
 // this built-in handler answers from the hardcoded descriptors above.
-static void *g_spike_handle = NULL;
+#include <stdatomic.h>
+static _Atomic(void *) g_spike_handle = NULL;
 
 static void spike_control_in_cb(void *ctx, uint64_t token, const uint8_t *setup8, uint32_t max_len) {
     (void)ctx;
     (void)max_len;
+    void *handle = atomic_load_explicit(&g_spike_handle, memory_order_acquire);
+    if (handle == NULL) {
+        return;
+    }
     uint8_t bRequest = setup8[1];
     uint16_t wValue = (uint16_t)setup8[2] | ((uint16_t)setup8[3] << 8);
     if (bRequest != kUsbReqGetDescriptor) {
-        macrdp_usb_complete_transfer(g_spike_handle, token, NULL, 0, 1); // stall
+        macrdp_usb_complete_transfer(handle, token, NULL, 0, 1); // stall
         return;
     }
     const uint8_t *desc = NULL;
     size_t descLen = 0;
     if (!spike_descriptor_for_value(wValue, &desc, &descLen)) {
         NSLog(@"[usb2] spike: unsupported GET_DESCRIPTOR wValue=0x%04x -> STALL", wValue);
-        macrdp_usb_complete_transfer(g_spike_handle, token, NULL, 0, 1);
+        macrdp_usb_complete_transfer(handle, token, NULL, 0, 1);
         return;
     }
-    macrdp_usb_complete_transfer(g_spike_handle, token, desc, (uint32_t)descLen, 0);
+    macrdp_usb_complete_transfer(handle, token, desc, (uint32_t)descLen, 0);
 }
 
 int macrdp_usb_spike_run(void) {
@@ -1468,12 +1498,12 @@ int macrdp_usb_spike_run(void) {
         if (handle == NULL) {
             return err != 0 ? err : -1;
         }
-        g_spike_handle = handle;
+        atomic_store_explicit(&g_spike_handle, handle, memory_order_release);
         NSLog(@"[usb2] controller created (async path) — driving enumeration. Watch for the "
               @"synthetic device (VID 0x1209/PID 0x0001) in `ioreg -p IOUSB` / "
               @"`system_profiler SPUSBDataType`. Holding 20s...");
         [NSThread sleepForTimeInterval:20.0];
-        g_spike_handle = NULL;
+        atomic_store_explicit(&g_spike_handle, NULL, memory_order_release);
         macrdp_usb_controller_destroy(handle);
         NSLog(@"[usb2] controller destroyed; exiting");
         // Teardown testbed: MACRDP_USB_SPIKE_LINGER_SECS keeps the process alive

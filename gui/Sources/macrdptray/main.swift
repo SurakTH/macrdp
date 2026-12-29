@@ -78,7 +78,7 @@ private struct StartupLogMarker {
 // files in the user's own Library); the Screen Recording / Accessibility
 // grants belong to the macrdp binary.
 
-final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unchecked Sendable {
     // Lazy so the controller can be instantiated for the headless --install-agent
     // path without touching the status bar (which needs a GUI app context).
     lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -100,13 +100,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var home: URL { FileManager.default.homeDirectoryForCurrentUser }
     var configURL: URL { home.appendingPathComponent("Library/Application Support/s-macrdp/config.env") }
-    var logURL: URL { home.appendingPathComponent("Library/Logs/s-macrdp.log") }
+    /// Operational server log file, honoring a valid `LOG_DIR` override in
+    /// `config.env` (matching `macrdp --config`) with fallback to `~/Library/Logs`.
+    var logURL: URL { resolvedLogDirectory().appendingPathComponent("s-macrdp.log") }
     // The server owns + rotates s-macrdp.log itself; stderr (panics, pre-logging
     // startup errors) goes to a small separate file.
     var errLogURL: URL { home.appendingPathComponent("Library/Logs/s-macrdp.err.log") }
     var plistURL: URL { home.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
 
+    private let statusMenu = NSMenu()
     var timer: Timer?
+
+    private func resolvedLogDirectory() -> URL {
+        let defaultDir = home.appendingPathComponent("Library/Logs")
+        guard let raw = readConfig()["LOG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.rangeOfCharacter(from: .controlCharacters) == nil else {
+            return defaultDir
+        }
+        let expanded = (raw as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { return defaultDir }
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
     private let lifecycleQueue = DispatchQueue(label: "io.github.surakth.macrdp.controller.lifecycle",
                                                qos: .userInitiated)
     private(set) var activeServerAction: ServerAction?
@@ -117,6 +132,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var cachedLastServerError: String?
     private let targetCacheLock = NSLock()
     private var cachedConnectionTarget: (key: String, value: String, expiresAt: TimeInterval)?
+    private let permCacheLock = NSLock()
+    private var cachedLogPermissions: (pid: Int, size: UInt64, inode: UInt64, screen: Bool?, accessibility: Bool?)?
     private var installerInFlight = false
     private var glyphRefreshInFlight = false
     private var updateCheckInFlight = false
@@ -129,15 +146,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var settingsWindowController: SettingsWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory) // menu-bar only, no Dock icon
-        installMainMenu() // so the Settings window's text fields get edit shortcuts
+        // Stay permanently in .accessory mode (matching LSUIElement=true) — never
+        // toggle to .regular, which breaks NSStatusItem clicks in Full Screen
+        // Spaces on macOS 14–27. installMainMenu() still enables Cmd+C/V/X/A/Z/W/Q.
+        NSApp.setActivationPolicy(.accessory)
+        installMainMenu()
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "S' MacRDP Controller")
             button.image?.isTemplate = true
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            button.window?.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
         }
-        let menu = NSMenu()
-        menu.delegate = self          // menuNeedsUpdate rebuilds on every open
-        statusItem.menu = menu
+        statusItem.menu = nil
+        statusMenu.delegate = self
         cachedVersionComparison = VersionComparison(controller: controllerVersionInfo(), server: nil)
         rebuildMenu()
         refreshGlyph()
@@ -199,6 +222,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
                 self.cachedAgentState = st
+                // Re-read dirty state on the main thread after async inspection so
+                // edits made while `lifecycleQueue` was busy are never missed.
+                let latestUnsaved = self.settingsWindowController?.model.isDirty == true
                 if serverActive {
                     let a = NSAlert()
                     a.alertStyle = .warning
@@ -210,7 +236,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     } else {
                         info = "Quitting will also stop the macrdp server, disconnecting any active RDP session and preventing new RDP connections until you open S' MacRDP Controller again."
                     }
-                    if hasUnsavedChanges {
+                    if latestUnsaved {
                         info += "\n\nUnsaved settings changes will also be discarded."
                     }
                     a.informativeText = info
@@ -232,7 +258,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         NSApp.reply(toApplicationShouldTerminate: false)
                         return
                     }
-                } else if hasUnsavedChanges {
+                } else if latestUnsaved {
                     let a = NSAlert()
                     a.messageText = "Discard unsaved changes?"
                     a.informativeText = "Some settings haven't been applied yet. Quit and discard them?"
@@ -249,9 +275,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 if serverActive {
                     self.lifecycleQueue.async { [weak self] in
-                        _ = self?.stopServerNow()
+                        guard let self else {
+                            DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+                            return
+                        }
+                        let stopResult = self.stopServerNow()
                         DispatchQueue.main.async {
-                            NSApp.reply(toApplicationShouldTerminate: true)
+                            if stopResult.running || !stopResult.success {
+                                let errAlert = NSAlert()
+                                errAlert.alertStyle = .critical
+                                errAlert.messageText = "Could not stop S' MacRDP server"
+                                errAlert.informativeText = stopResult.message.isEmpty
+                                    ? "The server appears to still be running. Quit the controller anyway?"
+                                    : stopResult.message
+                                errAlert.addButton(withTitle: "Cancel")
+                                errAlert.addButton(withTitle: "Quit Controller Anyway")
+                                NSApp.activate(ignoringOtherApps: true)
+                                let quitAnyway = errAlert.runModal() == .alertSecondButtonReturn
+                                self.terminating = false
+                                NSApp.reply(toApplicationShouldTerminate: quitAnyway)
+                            } else {
+                                NSApp.reply(toApplicationShouldTerminate: true)
+                            }
                         }
                     }
                 } else {
@@ -343,21 +388,46 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Latest TCC grant state the server logged (nil = not seen in log).
-    func permissionStatus(logLines: [String]? = nil) -> (screen: Bool?, accessibility: Bool?) {
-        let parsed = PermissionProbeParser.parseFromLog(logLines ?? permissionLogLines())
+    func permissionStatus(pid: Int? = nil, logLines: [String]? = nil) -> (screen: Bool?, accessibility: Bool?) {
+        let parsed = PermissionProbeParser.parseFromLog(logLines ?? permissionLogLines(), pid: pid)
         return (parsed.screenRecording, parsed.accessibility)
+    }
+
+    /// Cached variant of `permissionStatus()` keyed by `(pid, logSize, logInode)`
+    /// so the 2-second Status tab poll avoids re-reading up to 2 MB of log text
+    /// on every tick when the log file has not grown or rotated.
+    func cachedPermissionStatus(forPID pid: Int) -> (screen: Bool?, accessibility: Bool?) {
+        let currentLogPath = logURL.path
+        var st = stat()
+        let statOK = lstat(currentLogPath, &st) == 0
+        let size = statOK && st.st_size >= 0 ? UInt64(st.st_size) : 0
+        let inode = statOK ? UInt64(st.st_ino) : 0
+
+        permCacheLock.lock()
+        if let cached = cachedLogPermissions,
+           cached.pid == pid && cached.size == size && cached.inode == inode {
+            permCacheLock.unlock()
+            return (cached.screen, cached.accessibility)
+        }
+        permCacheLock.unlock()
+
+        let fresh = permissionStatus(pid: pid)
+        permCacheLock.lock()
+        cachedLogPermissions = (pid: pid, size: size, inode: inode, screen: fresh.screen, accessibility: fresh.accessibility)
+        permCacheLock.unlock()
+        return fresh
     }
 
     /// Probe S MacRDP.app's live macOS Screen Recording and Accessibility TCC
     /// grants via LaunchServices (`open -g -n -W`) so macOS attributes the
     /// check to S MacRDP.app itself without showing a Dock icon or permission
     /// prompt. Falls back to scanning the server log on older server builds.
-    func probePermissions() -> PermissionCheckResult {
+    func probePermissions(runningPID: Int? = nil) -> PermissionCheckResult {
         if let serverApp = locateServerApp(),
            let live = runLivePermissionProbe(serverApp: serverApp) {
             return live
         }
-        return PermissionProbeParser.parseFromLog(permissionLogLines())
+        return PermissionProbeParser.parseFromLog(permissionLogLines(), pid: runningPID)
     }
 
     private func runLivePermissionProbe(serverApp: URL) -> PermissionCheckResult? {
@@ -415,6 +485,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) { rebuildMenu() }
 
+    /// Explicitly activate this .accessory app and pop up `statusMenu` anchored
+    /// to the status bar button so clicks work reliably over native Full Screen
+    /// Spaces without switching back to a Desktop Space.
+    @objc func statusItemClicked(_ sender: NSStatusBarButton) {
+        rebuildMenu()
+        NSApp.activate(ignoringOtherApps: true)
+        sender.highlight(true)
+        let y = sender.isFlipped ? sender.bounds.maxY + 4 : -4
+        statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: sender)
+        sender.highlight(false)
+    }
+
     func controllerVersionInfo() -> AppVersionInfo {
         AppVersionInfo.fromInfoDictionary(Bundle.main.infoDictionary) ?? .unknown
     }
@@ -428,7 +510,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func rebuildMenu() {
-        guard let menu = statusItem.menu else { return }
+        let menu = statusMenu
         menu.removeAllItems()
 
         // Use only background-refreshed snapshots so opening the status-bar menu
@@ -516,77 +598,74 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func checkForUpdatesMenuAction() {
         guard !updateCheckInFlight else { return }
         updateCheckInFlight = true
-        let comparison = versionComparison()
-        UpdateChecker.checkLatestRelease(comparison: comparison) { [weak self] result in
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            self.updateCheckInFlight = false
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            defer {
-                if self.settingsWindowController == nil {
-                    NSApp.setActivationPolicy(.accessory)
-                }
-            }
+            let comparison = self.versionComparison()
+            UpdateChecker.checkLatestRelease(comparison: comparison) { [weak self] result in
+                guard let self else { return }
+                self.updateCheckInFlight = false
+                NSApp.activate(ignoringOtherApps: true)
 
-            let alert = NSAlert()
-            switch result {
-            case .success(.updateAvailable(let current, let latest)):
-                alert.alertStyle = .informational
-                alert.messageText = "Update Available: \(latest.version)"
-                alert.informativeText = "Installed: \(current). Install both S MacRDP.app and S MacRDP Controller.app from \(latest.version), or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
-                alert.addButton(withTitle: "Open Release Page")
-                alert.addButton(withTitle: "Copy brew upgrade")
-                alert.addButton(withTitle: "Later")
-                let response = alert.runModal()
-                if response == .alertFirstButtonReturn {
-                    NSWorkspace.shared.open(latest.releaseURL)
-                } else if response == .alertSecondButtonReturn {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
-                }
-            case .success(.serverMissing(let current, let latest)):
-                alert.alertStyle = .warning
-                alert.messageText = "S MacRDP.app Not Found"
-                alert.informativeText = "S' MacRDP Controller is \(current) (latest release: \(latest.version)), but S MacRDP.app could not be found. Install both apps from the same release or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
-                alert.addButton(withTitle: "Open Release Page")
-                alert.addButton(withTitle: "Copy brew upgrade")
-                alert.addButton(withTitle: "Later")
-                let response = alert.runModal()
-                if response == .alertFirstButtonReturn {
-                    NSWorkspace.shared.open(latest.releaseURL)
-                } else if response == .alertSecondButtonReturn {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
-                }
-            case .success(.upToDate(let current, _)):
-                alert.alertStyle = .informational
-                alert.messageText = "You're Up to Date"
-                alert.informativeText = "S' MacRDP Controller and S MacRDP.app (\(current)) are both on the latest release."
-                alert.addButton(withTitle: "OK")
-                alert.runModal()
-            case .success(.aheadOfLatest(let current, let latest)):
-                alert.alertStyle = .informational
-                alert.messageText = "Ahead of Latest Release"
-                alert.informativeText = "You are running \(current), which is newer than the latest published release (\(latest.version))."
-                alert.addButton(withTitle: "OK")
-                alert.runModal()
-            case .success(.unknownCurrent(let latest)):
-                alert.alertStyle = .informational
-                alert.messageText = "Latest Release: \(latest.version)"
-                alert.informativeText = "Couldn't determine the current version of S' MacRDP Controller."
-                alert.addButton(withTitle: "Open Release Page")
-                alert.addButton(withTitle: "OK")
-                if alert.runModal() == .alertFirstButtonReturn {
-                    NSWorkspace.shared.open(latest.releaseURL)
-                }
-            case .failure(let error):
-                alert.alertStyle = .warning
-                alert.messageText = "Couldn't Check for Updates"
-                alert.informativeText = error.localizedDescription
-                alert.addButton(withTitle: "Open Releases Page")
-                alert.addButton(withTitle: "OK")
-                if alert.runModal() == .alertFirstButtonReturn {
-                    NSWorkspace.shared.open(LatestReleaseInfo.defaultReleasePageURL)
+                let alert = NSAlert()
+                switch result {
+                case .success(.updateAvailable(let current, let latest)):
+                    alert.alertStyle = .informational
+                    alert.messageText = "Update Available: \(latest.version)"
+                    alert.informativeText = "Installed: \(current). Install both S MacRDP.app and S MacRDP Controller.app from \(latest.version), or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
+                    alert.addButton(withTitle: "Open Release Page")
+                    alert.addButton(withTitle: "Copy brew upgrade")
+                    alert.addButton(withTitle: "Later")
+                    let response = alert.runModal()
+                    if response == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(latest.releaseURL)
+                    } else if response == .alertSecondButtonReturn {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
+                    }
+                case .success(.serverMissing(let current, let latest)):
+                    alert.alertStyle = .warning
+                    alert.messageText = "S MacRDP.app Not Found"
+                    alert.informativeText = "S' MacRDP Controller is \(current) (latest release: \(latest.version)), but S MacRDP.app could not be found. Install both apps from the same release or run `\(LatestReleaseInfo.homebrewUpgradeCommand)`."
+                    alert.addButton(withTitle: "Open Release Page")
+                    alert.addButton(withTitle: "Copy brew upgrade")
+                    alert.addButton(withTitle: "Later")
+                    let response = alert.runModal()
+                    if response == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(latest.releaseURL)
+                    } else if response == .alertSecondButtonReturn {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(LatestReleaseInfo.homebrewUpgradeCommand, forType: .string)
+                    }
+                case .success(.upToDate(let current, _)):
+                    alert.alertStyle = .informational
+                    alert.messageText = "You're Up to Date"
+                    alert.informativeText = "S' MacRDP Controller and S MacRDP.app (\(current)) are both on the latest release."
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                case .success(.aheadOfLatest(let current, let latest)):
+                    alert.alertStyle = .informational
+                    alert.messageText = "Ahead of Latest Release"
+                    alert.informativeText = "You are running \(current), which is newer than the latest published release (\(latest.version))."
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                case .success(.unknownCurrent(let latest)):
+                    alert.alertStyle = .informational
+                    alert.messageText = "Latest Release: \(latest.version)"
+                    alert.informativeText = "Couldn't determine the current version of S' MacRDP Controller."
+                    alert.addButton(withTitle: "Open Release Page")
+                    alert.addButton(withTitle: "OK")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(latest.releaseURL)
+                    }
+                case .failure(let error):
+                    alert.alertStyle = .warning
+                    alert.messageText = "Couldn't Check for Updates"
+                    alert.informativeText = error.localizedDescription
+                    alert.addButton(withTitle: "Open Releases Page")
+                    alert.addButton(withTitle: "OK")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(LatestReleaseInfo.defaultReleasePageURL)
+                    }
                 }
             }
         }
@@ -844,8 +923,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             home.appendingPathComponent("Applications/S MacRDP.app"),
         ]
         let fm = FileManager.default
-        return candidates.first {
-            fm.fileExists(atPath: $0.appendingPathComponent("Contents/MacOS/macrdp").path)
+        let ownTeamID = PasswordKeychain.teamIdentifier(atPath: Bundle.main.bundlePath)
+        return candidates.first { candidate in
+            let bin = candidate.appendingPathComponent("Contents/MacOS/macrdp").path
+            guard fm.fileExists(atPath: bin) else { return false }
+            // When this Controller is Developer ID signed, require any trusted
+            // server bundle (Keychain ACL, LaunchAgent, privileged installers)
+            // to carry a cryptographically valid signature from the SAME Team ID
+            // and the matching bundle identifier.
+            if let ownTeamID {
+                guard PasswordKeychain.teamIdentifier(atPath: candidate.path) == ownTeamID,
+                      let bundleID = Bundle(url: candidate)?.bundleIdentifier,
+                      bundleID == label else {
+                    return false
+                }
+            }
+            return true
         }
     }
 
@@ -1435,8 +1528,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func editConfig() { ensureConfigExists(); NSWorkspace.shared.open(configURL) }
     @objc func openLogs() {
-        if !FileManager.default.fileExists(atPath: logURL.path) {
-            FileManager.default.createFile(atPath: logURL.path, contents: Data())
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: logURL.path) {
+            let parent = logURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            fm.createFile(atPath: logURL.path, contents: Data(), attributes: [.posixPermissions: 0o600])
         }
         NSWorkspace.shared.open(logURL)
     }
@@ -1461,7 +1557,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - config.env IO
 
     func readConfig() -> [String: String] {
-        guard let text = try? String(contentsOf: configURL, encoding: .utf8) else { return [:] }
+        guard let data = try? ConfigurationFile.readBoundedData(
+            from: configURL,
+            maxBytes: 1_048_576,
+            domain: "macrdp.Configuration",
+            tooLargeMessage: "config.env is larger than 1 MB."
+        ),
+              let text = String(data: data, encoding: .utf8) else { return [:] }
         return ConfigurationFile.parse(text)
     }
 
@@ -1471,8 +1573,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func ensureConfigExists() {
         let fm = FileManager.default
-        try? fm.createDirectory(at: configURL.deletingLastPathComponent(),
-                                withIntermediateDirectories: true)
         if !fm.fileExists(atPath: configURL.path) {
             let defaults = """
             BIND="127.0.0.1:3390"
@@ -1494,7 +1594,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             EXTRA_FLAGS=""
 
             """
-            try? defaults.write(to: configURL, atomically: true, encoding: .utf8)
+            try? ConfigurationFile.writePrivateAtomically(Data(defaults.utf8), to: configURL)
         }
     }
 

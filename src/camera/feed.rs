@@ -35,7 +35,7 @@ use std::ptr;
 
 use anyhow::{anyhow, Result};
 
-use super::MACRDP_CAMERA_DEVICE_UID;
+use super::MACRDP_CAMERA_DEVICE_UIDS;
 
 type OsStatus = i32;
 type CfTypeRef = *const c_void;
@@ -203,12 +203,14 @@ impl CameraFeed {
                 K_CMIO_OBJECT_SYSTEM_OBJECT,
                 K_CMIO_HARDWARE_PROPERTY_DEVICES,
             )?;
-            let device_id = devices
-                .into_iter()
-                .find(|&d| {
-                    cf_string_property(d, K_CMIO_DEVICE_PROPERTY_DEVICE_UID)
-                        .map(|u| u.eq_ignore_ascii_case(MACRDP_CAMERA_DEVICE_UID))
-                        .unwrap_or(false)
+            let device_id = MACRDP_CAMERA_DEVICE_UIDS
+                .iter()
+                .find_map(|target_uid| {
+                    devices.iter().copied().find(|&d| {
+                        cf_string_property(d, K_CMIO_DEVICE_PROPERTY_DEVICE_UID)
+                            .map(|u| u.eq_ignore_ascii_case(target_uid))
+                            .unwrap_or(false)
+                    })
                 })
                 .ok_or_else(|| anyhow!("macrdp Camera device not found (extension not active?)"))?;
 

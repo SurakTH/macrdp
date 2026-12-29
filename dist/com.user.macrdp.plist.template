@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.user.macrdp</string>
+    <string>io.github.surakth.macrdp</string>
 
     <!-- Replace BINARY_PATH with the absolute path to the signed release
          binary you installed (e.g. /usr/local/bin/macrdp). Stay on a
-         stable path so TCC grants don't churn. -->
+         stable path and certificate identity so TCC grants don't churn. -->
     <key>ProgramArguments</key>
     <array>
         <string>BINARY_PATH</string>
@@ -29,9 +29,9 @@
          the password from Keychain service "s-macrdp". -->
 
     <key>StandardOutPath</key>
-    <string>HOME_PATH/Library/Logs/macrdp.out.log</string>
+    <string>HOME_PATH/Library/Logs/s-macrdp.out.log</string>
     <key>StandardErrorPath</key>
-    <string>HOME_PATH/Library/Logs/macrdp.err.log</string>
+    <string>HOME_PATH/Library/Logs/s-macrdp.err.log</string>
 
     <!-- ProcessType=Interactive so it stays high-priority and isn't
          throttled like a background daemon. -->

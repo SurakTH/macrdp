@@ -21,6 +21,8 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'ifd-handler/Cargo.toml'
+      - 'ifd-handler/Cargo.lock'
       - 'vendor/**/Cargo.toml'
       - 'vendor/**/Cargo.lock'
       - 'deny.toml'
@@ -30,6 +32,8 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'ifd-handler/Cargo.toml'
+      - 'ifd-handler/Cargo.lock'
       - 'vendor/**/Cargo.toml'
       - 'vendor/**/Cargo.lock'
       - 'deny.toml'
@@ -130,4 +134,11 @@ jobs:
         run: >
           cargo deny
           --manifest-path vendor/macrdp-rdpeudp/Cargo.toml
+          check --config deny.toml advisories bans sources
+
+      # ifd-handler is also a standalone crate with its own Cargo.lock.
+      - name: cargo-deny — standalone ifd-handler
+        run: >
+          cargo deny
+          --manifest-path ifd-handler/Cargo.toml
           check --config deny.toml advisories bans sources

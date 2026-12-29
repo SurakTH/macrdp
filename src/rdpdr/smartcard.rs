@@ -29,7 +29,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::time::{Duration, Instant};
 
-use ironrdp_server::{RdpdrHandle, SCARD_LEAVE_CARD, SCARD_SHARE_SHARED};
+use ironrdp_server::{RdpdrHandle, SCARD_LEAVE_CARD, SCARD_RESET_CARD, SCARD_SHARE_SHARED};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::{JoinHandle, JoinSet};
@@ -44,13 +46,31 @@ const CMD_POWER_ON: u8 = 1;
 const CMD_POWER_OFF: u8 = 2;
 const CMD_TRANSMIT: u8 = 3;
 const CMD_PRESENCE: u8 = 4;
+const CMD_RESET: u8 = 5;
 
-/// Upper bound on a `CMD_TRANSMIT` command-APDU length. The bridge listens on
-/// a kernel-authenticated Unix socket; still cap any supplied
-/// arbitrary 32-bit `send_len`; cap it before allocating so a bogus length can't
-/// force a multi-gigabyte allocation. No real APDU exceeds the ISO 7816
-/// extended-APDU maximum (4-byte header + 3-byte Lc + 65535 data + 2-byte Le).
-const MAX_APDU_LEN: usize = 65_544;
+/// Upper bound on a `CMD_TRANSMIT` command-APDU length. Aligned with
+/// `ifd-handler`'s `MAX_APDU_RESP` (ISO 7816 extended max + SW1/SW2).
+const MAX_APDU_LEN: usize = 65_546;
+
+static LIVE_SOCKET: OnceLock<Mutex<Option<(PathBuf, u64)>>> = OnceLock::new();
+
+fn live_socket_slot() -> &'static Mutex<Option<(PathBuf, u64)>> {
+    LIVE_SOCKET.get_or_init(|| Mutex::new(None))
+}
+
+/// Remove any live smart-card bridge socket on signal shutdown (which bypasses
+/// `SocketGuard::Drop`). Removes only if the inode still matches ours.
+pub fn shutdown_cleanup() {
+    if let Some((path, inode)) = live_socket_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.ino() == inode) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
 
 fn port() -> u16 {
     std::env::var("MACRDP_SCARD_PORT")
@@ -165,11 +185,17 @@ struct SocketGuard {
 impl SocketGuard {
     fn new(path: std::path::PathBuf) -> std::io::Result<Self> {
         let inode = std::fs::symlink_metadata(&path)?.ino();
+        *live_socket_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), inode));
         Ok(Self { path, inode })
     }
 }
 impl Drop for SocketGuard {
     fn drop(&mut self) {
+        let mut slot = live_socket_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(_, ino)| *ino == self.inode) {
+            *slot = None;
+        }
+        drop(slot);
         if std::fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.ino() == self.inode) {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -273,6 +299,18 @@ impl Session {
                     let _ = self.power_off().await;
                     stream.write_u8(0).await?;
                 }
+                CMD_RESET => match self.reset().await {
+                    Ok(atr) => {
+                        let len = u8::try_from(atr.len()).unwrap_or(0);
+                        stream.write_u8(0).await?;
+                        stream.write_u8(len).await?;
+                        stream.write_all(&atr[..len as usize]).await?;
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "smart card: reset failed (reporting no card)");
+                        stream.write_u8(1).await?;
+                    }
+                },
                 other => {
                     warn!(opcode = other, "smart card: unknown bridge opcode; closing");
                     return Err(anyhow!("unknown smart-card opcode"));
@@ -398,6 +436,20 @@ impl Session {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Warm-reset the card (`IFD_RESET`): disconnect with `SCARD_RESET_CARD`
+    /// so any verified PIN / selected applet state is cleared, then reconnect
+    /// and fetch a fresh ATR.
+    async fn reset(&mut self) -> Result<Vec<u8>> {
+        if let Some((card, _)) = self.card.take() {
+            let _ = self
+                .handle
+                .scard_disconnect(self.device_id, card, SCARD_RESET_CARD)
+                .await;
+        }
+        self.presence_cache = None;
+        self.power_on().await
     }
 
     /// Best-effort release of the card + context when the handler disconnects

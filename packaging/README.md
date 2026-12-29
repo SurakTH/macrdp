@@ -17,19 +17,19 @@ This layout is also GUI-ready: the menu-bar controller drives the same
 LaunchAgent and edits the same `config.env` — no re-permissioning.
 
 > **vs. `dist/install.sh`:** the repo's other auto-start path installs a *bare
-> binary* to `~/.local/bin/macrdp` under the launchd label `com.user.macrdp`.
-> This `packaging/` path instead produces a real `.app` bundle under the label
-> `io.github.surakth.macrdp` in this fork. They share the `macrdp` Keychain entry and both bind
-> `:3390`, so they're **mutually exclusive** — pick one. Use `dist/install.sh`
-> for the lightweight binary; use `packaging/` when you want a stable bundle
-> identity and a path a future GUI can build on. The build is staged in
+> binary* to `~/.local/bin/macrdp` under the same `io.github.surakth.macrdp`
+> launchd label and `s-macrdp` Keychain entry. This `packaging/` path instead
+> produces a real `.app` bundle (`S MacRDP.app`). Both bind `:3390` and drive
+> the same LaunchAgent label, so they're **mutually exclusive** — pick one. Use
+> `dist/install.sh` for the lightweight binary; use `packaging/` when you want a
+> stable bundle identity and full Controller GUI support. The build is staged in
 > `target/S MacRDP.app` (gitignored) before install.
 
 ## Files
 
 | File | Role |
 |------|------|
-| `Info.plist` | Bundle metadata template (`__VERSION__` filled from `Cargo.toml`); `LSUIElement` agent, `NSAppleEventsUsageDescription`. |
+| `Info.plist` | Bundle metadata template (`__VERSION__` filled via `scripts/app-version.sh` from `VERSION`); `LSUIElement` agent, `NSAppleEventsUsageDescription`. |
 | `config.env.example` | Seed for `~/Library/Application Support/s-macrdp/config.env`. The signed binary reads this directly via `macrdp --config`. |
 | `launchagent.plist.template` | LaunchAgent template (`__LABEL__`/`__APP_DIR__`/`__HOME__` filled at install). |
 | `make-app.sh` | Build → assemble bundle → co-sign helper + bundle (incl. the embedded smart-card IFD handler and "macrdp Microphone" driver) → install. |
@@ -64,7 +64,9 @@ Optional **`packaging/dmg-background.png`** sets a window background.
 packaging/make-app.sh
 
 # 2. Store the macOS account password so launchd can start headless.
-security add-generic-password -s s-macrdp -a "$(id -un)" -w 'YOUR_PASSWORD'
+#    Recommended: use S' MacRDP Controller -> Set Password, or read via stdin
+#    so the password never appears in shell history or process argv:
+read -rs PW && printf '%s' "$PW" | scripts/store-keychain-password.sh "$(id -un)" "/Applications/S MacRDP.app" && unset PW
 
 # 3. Install + load the LaunchAgent.
 packaging/install-launchagent.sh
@@ -199,7 +201,7 @@ Mac can listen to a live stream — see the trust note in `docs/macos-gotchas.md
   # build + notarize both apps first (NOTARIZE=1 as above), then:
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
     NOTARIZE=1 NOTARY_PROFILE=macrdp-notary packaging/make-dmg.sh
-  # -> target/macrdp-<version>.dmg  (pass explicit App.app paths to override)
+  # -> target/s-macrdp-<version>.dmg  (pass explicit App.app paths to override)
   ```
 
   Verifying a notarized DMG: `xcrun stapler validate <dmg>` is definitive;

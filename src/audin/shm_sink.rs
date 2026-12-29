@@ -100,7 +100,8 @@ fn session_id_of(name: &CStr) -> Option<u64> {
             return None;
         }
         let mut st: libc::stat = std::mem::zeroed();
-        let big_enough = libc::fstat(fd, &mut st) == 0 && st.st_size as usize >= len;
+        let big_enough =
+            libc::fstat(fd, &mut st) == 0 && st.st_size >= 0 && st.st_size as usize >= len;
         let p = if big_enough {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -234,14 +235,15 @@ impl Drop for Segment {
     fn drop(&mut self) {
         // SAFETY: `ring` is our live mapping until the munmap below.
         unsafe {
-            // Wipe first: the reader may keep this mapping briefly, and the audio
-            // must not outlive the session.
+            // Signal feed-over first, then zero sample words via atomic stores
+            // so a reader that hasn't unmapped yet observes clean zeroes without
+            // a non-atomic write race.
             (*self.ring).magic.store(0, Ordering::Release);
-            std::ptr::write_bytes(
-                addr_of_mut!((*self.ring).samples) as *mut f32,
-                0,
-                RING_SAMPLES,
-            );
+            fence(Ordering::SeqCst);
+            let sample_words = addr_of_mut!((*self.ring).samples) as *mut AtomicU32;
+            for i in 0..RING_SAMPLES {
+                (*sample_words.add(i)).store(0, Ordering::Relaxed);
+            }
             if self.name_is_ours() {
                 libc::shm_unlink(self.name.as_ptr());
             }

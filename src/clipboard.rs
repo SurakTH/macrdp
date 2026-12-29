@@ -2188,6 +2188,9 @@ mod pb {
             // URLs into `/Users/...` WITHOUT resolving symlinks, so the caller's
             // `symlink_metadata` check still detects and skips top-level symlinks.
             let resolved = url.filePathURL().unwrap_or(url);
+            if !resolved.isFileURL() {
+                return None;
+            }
             let path = resolved.path()?;
             Some(std::path::PathBuf::from(path.to_string()))
         }

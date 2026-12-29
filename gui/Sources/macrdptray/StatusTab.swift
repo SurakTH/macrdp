@@ -248,7 +248,7 @@ struct StatusView: View {
                 let l = (c.connected || !s.running) ? controller.liveStats() : nil
                 let target = controller.connectionTarget(config: config)
                 let credential = st.pid.flatMap { CredentialStatus.latest(for: $0, in: logs) }
-                let permissions = st.pid != nil ? controller.permissionStatus() : (screen: nil, accessibility: nil)
+                let permissions = st.pid.map { controller.cachedPermissionStatus(forPID: $0) } ?? (screen: nil, accessibility: nil)
                 let hasPassword = controller.hasKeychainPassword()
                 let ver = controller.versionComparison()
                 continuation.resume(returning: (s, c, l, target, credential, permissions, hasPassword, ver))

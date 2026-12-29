@@ -1928,14 +1928,34 @@ mod macos {
             // runs off-thread so input never stalls.
             if ctrl && opt && !cmd && vk == VK_G {
                 if let Some(id) = self.target_display_id {
-                    std::thread::spawn(move || {
-                        let moved = gather_windows_onto_display(id);
-                        tracing::info!(
-                            moved,
-                            display_id = id,
-                            "on-demand gather-windows hotkey (Ctrl+Option+G)"
-                        );
-                    });
+                    static GATHER_IN_FLIGHT: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if GATHER_IN_FLIGHT
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        std::thread::spawn(move || {
+                            struct Guard;
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    GATHER_IN_FLIGHT
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                            let _guard = Guard;
+                            let moved = gather_windows_onto_display(id);
+                            tracing::info!(
+                                moved,
+                                display_id = id,
+                                "on-demand gather-windows hotkey (Ctrl+Option+G)"
+                            );
+                        });
+                    }
                     return true;
                 }
                 // No virtual display — nothing to gather onto; let the key through.
@@ -4046,50 +4066,56 @@ mod macos {
                 ) == AX_ERROR_SUCCESS
                     && !arr.is_null()
                 {
-                    let n = CFArrayGetCount(arr.cast());
-                    for i in 0..n {
-                        // Array elements are borrowed (not retained).
-                        let win = CFArrayGetValueAtIndex(arr.cast(), i);
-                        if win.is_null() {
-                            continue;
-                        }
-                        let Some((px, py)) = read_pair(win, &pos_attr, K_AX_VALUE_CGPOINT_TYPE)
-                        else {
-                            continue;
-                        };
-                        // Default a missing size to a point, so a window still
-                        // counts as stranded by its origin alone.
-                        let (sw, sh) = read_pair(win, &size_attr, K_AX_VALUE_CGSIZE_TYPE)
-                            .unwrap_or((1.0, 1.0));
-                        // How much of the window lies on the target display?
-                        // Skip a window only if at least HALF its area is already
-                        // there — so a window straddling the vd/physical boundary
-                        // (mostly on the blanked panel, poking a sliver onto the vd)
-                        // is still swept, instead of being left half-cut. A window
-                        // fully off the target overlaps by 0 and is always moved; a
-                        // window fully on it overlaps 100% and is always left.
-                        let ix = (px + sw).min(tx + tw) - px.max(tx);
-                        let iy = (py + sh).min(ty + th) - py.max(ty);
-                        let on_target = ix.max(0.0) * iy.max(0.0);
-                        let win_area = (sw * sh).max(1.0);
-                        if on_target >= win_area * 0.5 {
-                            // Mostly (or fully) visible on the target — leave it be.
-                            continue;
-                        }
-                        // Stranded (or mostly off) — move its top-left onto the target.
-                        let np = CGPoint::new(nx, ny);
-                        let val =
-                            AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&np as *const CGPoint).cast());
-                        if !val.is_null() {
-                            if AXUIElementSetAttributeValue(
-                                win as *mut c_void,
-                                pos_attr.as_concrete_TypeRef().cast(),
-                                val,
-                            ) == AX_ERROR_SUCCESS
-                            {
-                                moved += 1;
+                    if core_foundation::base::CFGetTypeID(arr)
+                        == core_foundation::array::CFArrayGetTypeID()
+                    {
+                        let n = CFArrayGetCount(arr.cast());
+                        for i in 0..n {
+                            // Array elements are borrowed (not retained).
+                            let win = CFArrayGetValueAtIndex(arr.cast(), i);
+                            if win.is_null() {
+                                continue;
                             }
-                            CFRelease(val.cast());
+                            let Some((px, py)) = read_pair(win, &pos_attr, K_AX_VALUE_CGPOINT_TYPE)
+                            else {
+                                continue;
+                            };
+                            // Default a missing size to a point, so a window still
+                            // counts as stranded by its origin alone.
+                            let (sw, sh) = read_pair(win, &size_attr, K_AX_VALUE_CGSIZE_TYPE)
+                                .unwrap_or((1.0, 1.0));
+                            // How much of the window lies on the target display?
+                            // Skip a window only if at least HALF its area is already
+                            // there — so a window straddling the vd/physical boundary
+                            // (mostly on the blanked panel, poking a sliver onto the vd)
+                            // is still swept, instead of being left half-cut. A window
+                            // fully off the target overlaps by 0 and is always moved; a
+                            // window fully on it overlaps 100% and is always left.
+                            let ix = (px + sw).min(tx + tw) - px.max(tx);
+                            let iy = (py + sh).min(ty + th) - py.max(ty);
+                            let on_target = ix.max(0.0) * iy.max(0.0);
+                            let win_area = (sw * sh).max(1.0);
+                            if on_target >= win_area * 0.5 {
+                                // Mostly (or fully) visible on the target — leave it be.
+                                continue;
+                            }
+                            // Stranded (or mostly off) — move its top-left onto the target.
+                            let np = CGPoint::new(nx, ny);
+                            let val = AXValueCreate(
+                                K_AX_VALUE_CGPOINT_TYPE,
+                                (&np as *const CGPoint).cast(),
+                            );
+                            if !val.is_null() {
+                                if AXUIElementSetAttributeValue(
+                                    win as *mut c_void,
+                                    pos_attr.as_concrete_TypeRef().cast(),
+                                    val,
+                                ) == AX_ERROR_SUCCESS
+                                {
+                                    moved += 1;
+                                }
+                                CFRelease(val.cast());
+                            }
                         }
                     }
                     CFRelease(arr.cast());
@@ -4199,12 +4225,15 @@ mod macos {
         let did_unminimize = std::cell::Cell::new(false);
         let min_attr = CFString::from_static_string("AXMinimized");
         let raise_and_main = |win: *mut c_void| unsafe {
-            // Is this window minimized?
+            // Is this window minimized? Verify CFBoolean type before reading
+            // because third-party AX bridges may return non-boolean CF types.
             let mut mv: CFTypeRef = ptr::null();
             let is_min =
                 AXUIElementCopyAttributeValue(win, min_attr.as_concrete_TypeRef().cast(), &mut mv)
                     == AX_ERROR_SUCCESS
                     && !mv.is_null()
+                    && core_foundation::base::CFGetTypeID(mv)
+                        == core_foundation::boolean::CFBooleanGetTypeID()
                     && CFBooleanGetValue(mv) != 0;
             if !mv.is_null() {
                 CFRelease(mv.cast());
@@ -4261,7 +4290,11 @@ mod macos {
                 AXUIElementCopyAttributeValue(app_ref, a.as_concrete_TypeRef().cast(), &mut arr)
             };
             if err == AX_ERROR_SUCCESS && !arr.is_null() {
-                if unsafe { CFArrayGetCount(arr.cast()) } > 0 {
+                if unsafe {
+                    core_foundation::base::CFGetTypeID(arr)
+                        == core_foundation::array::CFArrayGetTypeID()
+                        && CFArrayGetCount(arr.cast()) > 0
+                } {
                     let w = unsafe { CFArrayGetValueAtIndex(arr.cast(), 0) };
                     if !w.is_null() {
                         raise_and_main(w as *mut c_void);
@@ -4412,13 +4445,22 @@ mod macos {
                 &mut windows,
             )
         };
-        if copy_err != AX_ERROR_SUCCESS || windows.is_null() {
+        if copy_err != AX_ERROR_SUCCESS
+            || windows.is_null()
+            || unsafe {
+                core_foundation::base::CFGetTypeID(windows)
+                    != core_foundation::array::CFArrayGetTypeID()
+            }
+        {
             debug!(
                 pid,
                 copy_err,
                 windows_null = windows.is_null(),
                 "ax_cycle_windows_of_front: AXWindows copy failed"
             );
+            if !windows.is_null() {
+                unsafe { CFRelease(windows.cast()) };
+            }
             unsafe { CFRelease(app_ref as *const c_void) };
             return false;
         }
@@ -4624,11 +4666,18 @@ mod macos {
                 children_attr.as_concrete_TypeRef().cast(),
                 &mut children,
             );
-            if children_err != AX_ERROR_SUCCESS || children.is_null() {
+            if children_err != AX_ERROR_SUCCESS
+                || children.is_null()
+                || core_foundation::base::CFGetTypeID(children)
+                    != core_foundation::array::CFArrayGetTypeID()
+            {
                 debug!(
                     pid,
                     children_err, "ax_press_spotlight: AXChildren copy failed"
                 );
+                if !children.is_null() {
+                    CFRelease(children);
+                }
                 CFRelease(extras);
                 CFRelease(app_ref as *const c_void);
                 return false;
@@ -4830,9 +4879,24 @@ mod macos {
     }
 
     fn screencapture(interactive: bool, clipboard: bool, display: Option<ShortcutDisplay>) {
+        static SCREENCAPTURE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if SCREENCAPTURE_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            debug!("screencapture already in flight — ignoring duplicate hotkey");
+            return;
+        }
         let mut command = Command::new("/usr/sbin/screencapture");
         if interactive {
             if !display.is_none_or(ShortcutDisplay::route) {
+                SCREENCAPTURE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
             command.arg("-i");
@@ -4845,6 +4909,7 @@ mod macos {
                     .and_then(|active| screenshot_display_number(&active, target.id));
                 let Some(number) = number else {
                     warn!(display_id = target.id, "Screenshot target display inactive");
+                    SCREENCAPTURE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                     return;
                 };
                 command.arg(format!("-D{number}"));
@@ -4854,7 +4919,24 @@ mod macos {
         // Let Screenshot manage the Save to destination and file naming.
         // Adding Control requests the clipboard for just this capture.
         command.arg(if clipboard { "-c" } else { "-p" });
-        spawn_and_reap(command, "screencapture");
+        match command.spawn() {
+            Ok(mut child) => {
+                if std::thread::Builder::new()
+                    .name("macrdp-screencapture-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                        SCREENCAPTURE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+                    })
+                    .is_err()
+                {
+                    SCREENCAPTURE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Err(error) => {
+                warn!(%error, "screencapture could not start");
+                SCREENCAPTURE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 
     fn screenshot_display_number(active: &[u32], target_id: u32) -> Option<usize> {

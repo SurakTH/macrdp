@@ -87,7 +87,10 @@ pub(super) fn screen_is_locked() -> Option<bool> {
         // (+1 owned reference) — release it once we're done reading it.
         let key = CFString::new("CGSSessionScreenIsLocked");
         let value = CFDictionaryGetValue(dict, key.as_concrete_TypeRef() as CFTypeRef);
-        let locked = !value.is_null() && CFBooleanGetValue(value) != 0;
+        let locked = !value.is_null()
+            && core_foundation::base::CFGetTypeID(value)
+                == core_foundation::boolean::CFBooleanGetTypeID()
+            && CFBooleanGetValue(value) != 0;
         CFRelease(dict);
         Some(locked)
     }
@@ -159,7 +162,7 @@ fn apply_single_mode(
     let mode_class = class_required("CGVirtualDisplayMode")?;
     let nsarray_class = class_required("NSArray")?;
 
-    unsafe {
+    objc2::rc::autoreleasepool(|_| unsafe {
         let mode: *mut AnyObject = msg_send![mode_class, alloc];
         let mode: *mut AnyObject = msg_send![
             mode,
@@ -175,20 +178,23 @@ fn apply_single_mode(
         let settings: *mut AnyObject = msg_send![settings_class, alloc];
         let settings: *mut AnyObject = msg_send![settings, init];
         if settings.is_null() {
+            let _: () = msg_send![mode, release];
             return Err(anyhow!("[CGVirtualDisplaySettings init] returned nil"));
         }
         let _: () = msg_send![settings, setHiDPI: u32::from(hidpi)];
         let _: () = msg_send![settings, setModes: modes];
 
         let ok: bool = msg_send![display, applySettings: settings];
+        let _: () = msg_send![settings, release];
+        let _: () = msg_send![mode, release];
         if !ok {
             return Err(anyhow!(
                 "[CGVirtualDisplay applySettings:] returned false — mode {width}x{height}@{refresh_hz} \
                  is likely unsupported"
             ));
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 impl Drop for Handle {

@@ -28,11 +28,15 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PKG_DIR="$REPO_ROOT/packaging"
 SRC="$REPO_ROOT/audioplugin/macrdp_mic.c"
 IDENTITY="${CODESIGN_IDENTITY:--}"
+BUNDLE_PREFIX="${BUNDLE_PREFIX:-io.github.surakth}"
+BUNDLE_ID="$BUNDLE_PREFIX.macrdp.mic"
+VERSION="$("$REPO_ROOT/scripts/app-version.sh" --short)"
+[ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
 ARCHS="${ARCHS:-arm64 x86_64}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/target}"
 DRIVER="$OUT_DIR/macrdp-mic.driver"
 
-echo "==> macrdp Microphone AudioServerPlugIn"
+echo "==> macrdp Microphone AudioServerPlugIn v$VERSION ($BUNDLE_ID)"
 echo "    src=$SRC  archs=$ARCHS  identity=$IDENTITY"
 
 # Assemble a fresh bundle skeleton.
@@ -56,7 +60,18 @@ clang -bundle "${ARCH_FLAGS[@]}" \
 # strictly greater — coreaudiod, like sysextd, will not reload a plug-in whose
 # CFBundleVersion hasn't increased.
 BUILD="$(date +%s)"
-sed "s/__BUILD__/$BUILD/" "$PKG_DIR/audio-plugin-Info.plist" > "$DRIVER/Contents/Info.plist"
+python3 - "$PKG_DIR/audio-plugin-Info.plist" "$DRIVER/Contents/Info.plist" \
+    "$BUNDLE_ID" "$VERSION" "$BUILD" <<'PYPLIST'
+import plistlib, sys
+src, dst, bundle_id, version, build = sys.argv[1:6]
+with open(src, 'rb') as f:
+    pl = plistlib.load(f)
+pl['CFBundleIdentifier'] = bundle_id
+pl['CFBundleShortVersionString'] = version
+pl['CFBundleVersion'] = build
+with open(dst, 'wb') as f:
+    plistlib.dump(pl, f)
+PYPLIST
 echo "    CFBundleVersion (build) = $BUILD"
 
 # Sign (hardened runtime; NO entitlements — a HAL plug-in needs none).
@@ -65,9 +80,9 @@ if [ "$IDENTITY" = "-" ] || [ "$IDENTITY" = "macrdp-dev" ]; then TS="--timestamp
 echo "==> codesign (hardened runtime, no entitlements)"
 codesign --force --options runtime $TS -s "$IDENTITY" "$DRIVER/Contents/MacOS/macrdp-mic"
 codesign --force --options runtime $TS -s "$IDENTITY" "$DRIVER"
-codesign --verify --strict "$DRIVER"
+codesign --verify --deep --strict "$DRIVER"
 
 echo "==> built $DRIVER"
 codesign -dv "$DRIVER" 2>&1 | sed 's/^/    /' | head -8
 echo ""
-echo "Install it with:  sudo packaging/install-audio-plugin.sh"
+echo "Install it with:  packaging/install-audio-plugin.sh"

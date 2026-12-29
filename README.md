@@ -27,6 +27,12 @@ v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-laten
 
 ## Fork releases
 
+### v0.10.9.10
+
+Fixes **S' MacRDP Controller**'s menu bar icon so clicking Start, Stop, Restart, Quit, or **Show S' MacRDP Controller…** works reliably across native macOS Full Screen Spaces without switching back to a Desktop Space, and delivers a comprehensive full-codebase security, memory-safety, and reliability hardening pass across protocol, media/FFI, GUI, installers, launchers, and CI. Keeps the Controller permanently in `.accessory` mode with explicit `NSStatusBarButton` activation + `popUp` and an `NSPanel` Settings window (`fullScreenAuxiliary`), adds PID-scoped permission logging and custom `LOG_DIR` support, closes `/tmp` TOCTOU windows in the privileged audio/IFD installers via SHA-256 + `codesign --verify --deep --strict`, defaults CLI launchers (`start*.sh`) to loopback `127.0.0.1:3390`, hardens RDPEUDP/EGFX/RDPDR-NFSv3/Quarantine/USB/CoreAudio HAL/Keychain/AuthGuard (including IPv6 `/64` rate-limit bucketing), and tightens CI/security/release workflows.
+
+[Download v0.10.9.10](https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.10) or read the [full release notes](docs/releases/v0.10.9.10.md).
+
 ### v0.10.9.9
 
 Streamlines **S' MacRDP Controller** without removing any fine-grained tuning controls, upgrades built-in video profiles for both Wi-Fi and LAN, adds `.json` file Import/Export for Personal Presets, and fixes **Permissions → Refresh status** with a real live macOS TCC probe (`macrdp --check-permissions`). Groups the sidebar into **Monitor** (`Status`, `Performance`), **Configure** (`Connection`, `Video`, `Display`, `Audio`, `Input`, `Redirection`), and **System** (`Permissions`, `Advanced`), removes duplicate Codec/Profile and telemetry sections from `Connection` and `Status`, moves Personal Presets into a global **Presets…** footer popover (with **Import from File…**, **Export Selected…**, **Export All…**, and automatic conflict renaming), moves Headless Remote Desktop quick setup to `Display`, tucks TCP video pacing into **Video → Advanced Video**, and places **Quit S' MacRDP (Stop Server)** at the very bottom of the menu bar menu. Replaces legacy mixed profiles with a unified video-only resolution ladder (`H.264`: `25/45/60/90 Mbps`; `H.265`: `18/32/55 Mbps`; `Bitmap`: `Sharp Text`) enabling NV12 capture, H.264 Main Profile, responsive capture, adaptive bitrate, and TCP video pacing (`3` frames for 1080p/1440p, `2` for 4K) while preserving Audio, Input, and Diagnostics settings independently.

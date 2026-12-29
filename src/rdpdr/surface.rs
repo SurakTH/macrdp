@@ -29,7 +29,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use ironrdp_server::{DirEntry as RdpEntry, RdpdrHandle, RdpdrStatus};
 use nfsserve::nfs::{
-    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfsstring, nfstime3, sattr3, set_size3,
+    fattr3, fileid3, filename3, ftype3, nfs_fh3, nfspath3, nfsstat3, nfsstring, nfstime3, sattr3,
+    set_size3,
 };
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{DirEntry as NfsDirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
@@ -62,6 +63,96 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound on cached NFS nodes per redirected drive so a malicious or huge
 /// remote filesystem cannot grow `FsCache` without bound.
 const MAX_CACHE_ENTRIES: usize = 65_536;
+
+/// Upper bound on directory entries returned by a single remote `list_dir`
+/// response so a hostile RDP client cannot exhaust memory or evict the current
+/// listing mid-loop.
+const MAX_DIR_ENTRIES: usize = MAX_CACHE_ENTRIES / 2;
+
+/// Pure-Rust SipHash-2-4 (64-bit) used to authenticate NFSv3 filehandles with a
+/// per-surface CSPRNG 128-bit key so local processes cannot guess sequential
+/// fileids without holding a handle minted by this surface.
+#[inline]
+fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+fn siphash24_u64(k0: u64, k1: u64, m0: u64, domain: u64) -> u64 {
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    for m in [m0, domain, 16u64 << 56] {
+        v3 ^= m;
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+
+    v2 ^= 0xff;
+    for _ in 0..4 {
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// Compute a 128-bit domain-separated SipHash-2-4 tag over `id`.
+fn fh_mac(key: &[u8; 16], id: fileid3) -> [u8; 16] {
+    let k0 = u64::from_le_bytes(key[0..8].try_into().unwrap());
+    let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap());
+    let t0 = siphash24_u64(k0, k1, id, 0x4d52_4450_4648_0001);
+    let t1 = siphash24_u64(k0, k1, id, 0x4d52_4450_4648_0002);
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&t0.to_le_bytes());
+    out[8..16].copy_from_slice(&t1.to_le_bytes());
+    out
+}
+
+fn ct_eq_16(a: &[u8], b: &[u8; 16]) -> bool {
+    if a.len() != 16 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn random_bytes_16() -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    if let Err(e) = getrandom::getrandom(&mut buf) {
+        // Should never happen on macOS (`getentropy`), fall back to arc4random_buf.
+        warn!(error = %e, "rdpdr nfs: getrandom failed; falling back to arc4random_buf");
+        unsafe { libc::arc4random_buf(buf.as_mut_ptr().cast(), buf.len()) };
+    }
+    buf
+}
+
+fn random_export_name() -> String {
+    let bytes = random_bytes_16();
+    let mut out = String::with_capacity("s-macrdp-".len() + 32);
+    out.push_str("s-macrdp-");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 
 /// One known node in the redirected tree.
 #[derive(Clone)]
@@ -188,11 +279,24 @@ impl FsCache {
         }
     }
 
-    /// Drop a node from the cache (used after a successful delete/rename of the
-    /// old path).
+    /// Drop a node (and, if it is a directory, any cached descendants) from the
+    /// cache after a delete or rename overwrite.
     fn forget(&mut self, id: fileid3) {
         if let Some(n) = self.id_to_node.remove(&id) {
             self.path_to_id.remove(&n.remote_path);
+            if n.is_dir && n.remote_path != "\\" {
+                let prefix = format!("{}\\", n.remote_path);
+                let descendants: Vec<(fileid3, String)> = self
+                    .id_to_node
+                    .iter()
+                    .filter(|(_, child)| child.remote_path.starts_with(&prefix))
+                    .map(|(&cid, child)| (cid, child.remote_path.clone()))
+                    .collect();
+                for (cid, path) in descendants {
+                    self.id_to_node.remove(&cid);
+                    self.path_to_id.remove(&path);
+                }
+            }
         }
     }
 
@@ -299,6 +403,8 @@ pub struct RdpdrFs {
     /// A fixed timestamp (server start) reported for every node; the surface
     /// doesn't model per-file times, so it only feeds the client's attr cache.
     created_secs: u32,
+    /// Per-surface 128-bit CSPRNG key authenticating NFSv3 filehandles.
+    fh_key: [u8; 16],
     cache: Mutex<FsCache>,
 }
 
@@ -312,8 +418,33 @@ impl RdpdrFs {
             handle,
             device_id,
             created_secs,
+            fh_key: random_bytes_16(),
             cache: Mutex::new(FsCache::new()),
         }
+    }
+
+    fn encode_fh(&self, id: fileid3) -> nfs_fh3 {
+        let mac = fh_mac(&self.fh_key, id);
+        let mut data = Vec::with_capacity(24);
+        data.extend_from_slice(&id.to_le_bytes());
+        data.extend_from_slice(&mac);
+        nfs_fh3 { data }
+    }
+
+    fn decode_fh(&self, fh: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+        if fh.data.len() != 24 {
+            return Err(nfsstat3::NFS3ERR_BADHANDLE);
+        }
+        let id = u64::from_le_bytes(fh.data[0..8].try_into().unwrap());
+        let expected = fh_mac(&self.fh_key, id);
+        if !ct_eq_16(&fh.data[8..24], &expected) {
+            return Err(nfsstat3::NFS3ERR_BADHANDLE);
+        }
+        Ok(id)
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, FsCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Attributes for a node. Files and folders are reported as owned by the
@@ -333,7 +464,7 @@ impl RdpdrFs {
         if is_dir {
             fattr3 {
                 ftype: ftype3::NF3DIR,
-                mode: 0o755,
+                mode: 0o700,
                 nlink: 2,
                 uid,
                 gid,
@@ -348,7 +479,7 @@ impl RdpdrFs {
         } else {
             fattr3 {
                 ftype: ftype3::NF3REG,
-                mode: 0o644,
+                mode: 0o600,
                 nlink: 1,
                 uid,
                 gid,
@@ -367,7 +498,7 @@ impl RdpdrFs {
     /// `(fileid, entry)` pairs. The cache lock is never held across the await.
     async fn list_and_cache(&self, dirid: fileid3) -> Result<Vec<(fileid3, RdpEntry)>, nfsstat3> {
         let dir_path = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             let n = c.id_to_node.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             if !n.is_dir {
                 return Err(nfsstat3::NFS3ERR_NOTDIR);
@@ -379,10 +510,27 @@ impl RdpdrFs {
             .list_dir(self.device_id, &dir_path)
             .await
             .map_err(|e| nfs_err("list_dir failed", &e))?;
-        let mut out = Vec::with_capacity(entries.len());
-        let mut c = self.cache.lock().unwrap();
-        for e in entries {
-            let child = join_remote(&dir_path, &e.name);
+        let capped = entries.len().min(MAX_DIR_ENTRIES);
+        if entries.len() > MAX_DIR_ENTRIES {
+            warn!(
+                dir = %dir_path,
+                total = entries.len(),
+                cap = MAX_DIR_ENTRIES,
+                "rdpdr nfs: remote directory listing exceeded cap; truncating"
+            );
+        }
+        let mut out = Vec::with_capacity(capped);
+        let mut c = self.lock_cache();
+        for e in entries.into_iter().take(capped) {
+            let Ok(clean_name) = validate_nfs_component(e.name.as_bytes()) else {
+                warn!(
+                    dir = %dir_path,
+                    name = %e.name,
+                    "rdpdr nfs: skipping remote directory entry with unsafe filename"
+                );
+                continue;
+            };
+            let child = join_remote(&dir_path, &clean_name);
             let id = c.intern(dirid, &child, e.is_dir, e.size);
             out.push((id, e));
         }
@@ -392,7 +540,7 @@ impl RdpdrFs {
     /// Resolve a directory fileid to its remote path (errors if unknown or not a
     /// directory).
     fn dir_path_of(&self, dirid: fileid3) -> Result<String, nfsstat3> {
-        let c = self.cache.lock().unwrap();
+        let c = self.lock_cache();
         let n = c.id_to_node.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         if !n.is_dir {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
@@ -411,12 +559,20 @@ impl NFSFileSystem for RdpdrFs {
         ROOT_ID
     }
 
+    fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
+        self.encode_fh(id)
+    }
+
+    fn fh_to_id(&self, id: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+        self.decode_fh(id)
+    }
+
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
         if filename.0.as_slice() == b"." {
             return Ok(dirid);
         }
         if filename.0.as_slice() == b".." {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             return c
                 .id_to_node
                 .get(&dirid)
@@ -427,7 +583,7 @@ impl NFSFileSystem for RdpdrFs {
 
         // Fast path: already interned (e.g. from a prior readdir).
         let (dir_path, cached) = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             let n = c.id_to_node.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             if !n.is_dir {
                 return Err(nfsstat3::NFS3ERR_NOTDIR);
@@ -441,9 +597,7 @@ impl NFSFileSystem for RdpdrFs {
 
         // Slow path: enumerate the parent to discover the child.
         self.list_and_cache(dirid).await?;
-        self.cache
-            .lock()
-            .unwrap()
+        self.lock_cache()
             .path_to_id
             .get(&dir_path)
             .copied()
@@ -452,7 +606,7 @@ impl NFSFileSystem for RdpdrFs {
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
         let (is_dir, size) = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             let n = c.id_to_node.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             (n.is_dir, n.size)
         };
@@ -466,7 +620,7 @@ impl NFSFileSystem for RdpdrFs {
         count: u32,
     ) -> Result<(Vec<u8>, bool), nfsstat3> {
         let (remote_path, is_dir, size) = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             let n = c.id_to_node.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             (n.remote_path.clone(), n.is_dir, n.size)
         };
@@ -500,10 +654,17 @@ impl NFSFileSystem for RdpdrFs {
         let start_idx = if start_after == 0 {
             0
         } else {
-            kids.iter()
-                .position(|(id, _)| *id == start_after)
-                .map(|p| p + 1)
-                .unwrap_or(0)
+            match kids.iter().position(|(id, _)| *id == start_after) {
+                Some(p) => p + 1,
+                None => {
+                    // Cursor entry disappeared mid-pagination; finish cleanly
+                    // rather than restarting from 0 (which could loop forever).
+                    return Ok(ReadDirResult {
+                        entries: Vec::new(),
+                        end: true,
+                    });
+                }
+            }
         };
 
         let slice = &kids[start_idx.min(kids.len())..];
@@ -521,7 +682,7 @@ impl NFSFileSystem for RdpdrFs {
 
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
         let (remote_path, is_dir) = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             let n = c.id_to_node.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             (n.remote_path.clone(), n.is_dir)
         };
@@ -533,11 +694,11 @@ impl NFSFileSystem for RdpdrFs {
                     .set_len(self.device_id, &remote_path, new_size)
                     .await
                     .map_err(|e| nfs_err("set_len failed", &e))?;
-                self.cache.lock().unwrap().set_size(id, new_size);
+                self.lock_cache().set_size(id, new_size);
             }
         }
         let size = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             c.id_to_node.get(&id).map(|n| n.size).unwrap_or(0)
         };
         Ok(self.attr(id, is_dir, size))
@@ -545,7 +706,7 @@ impl NFSFileSystem for RdpdrFs {
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         let (remote_path, is_dir) = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             let n = c.id_to_node.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             (n.remote_path.clone(), n.is_dir)
         };
@@ -560,7 +721,7 @@ impl NFSFileSystem for RdpdrFs {
             .await
             .map_err(|e| nfs_err("write_file failed", &e))?;
         let new_size = {
-            let mut c = self.cache.lock().unwrap();
+            let mut c = self.lock_cache();
             let cur = c.id_to_node.get(&id).map(|n| n.size).unwrap_or(0);
             let ns = cur.max(write_end);
             c.set_size(id, ns);
@@ -582,7 +743,7 @@ impl NFSFileSystem for RdpdrFs {
             .create_file(self.device_id, &child, false)
             .await
             .map_err(|e| nfs_err("create_file failed", &e))?;
-        let id = self.cache.lock().unwrap().intern(dirid, &child, false, 0);
+        let id = self.lock_cache().intern(dirid, &child, false, 0);
         Ok((id, self.attr(id, false, 0)))
     }
 
@@ -598,7 +759,7 @@ impl NFSFileSystem for RdpdrFs {
             .create_file(self.device_id, &child, true)
             .await
             .map_err(|e| nfs_err("create_exclusive failed", &e))?;
-        Ok(self.cache.lock().unwrap().intern(dirid, &child, false, 0))
+        Ok(self.lock_cache().intern(dirid, &child, false, 0))
     }
 
     async fn mkdir(
@@ -613,7 +774,7 @@ impl NFSFileSystem for RdpdrFs {
             .create_dir(self.device_id, &child)
             .await
             .map_err(|e| nfs_err("create_dir failed", &e))?;
-        let id = self.cache.lock().unwrap().intern(dirid, &child, true, 0);
+        let id = self.lock_cache().intern(dirid, &child, true, 0);
         Ok((id, self.attr(id, true, 0)))
     }
 
@@ -623,7 +784,7 @@ impl NFSFileSystem for RdpdrFs {
         let child = join_remote(&dir_path, &name);
         // Resolve the target's id + kind; enumerate the parent if not yet cached.
         let mut resolved = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             c.path_to_id
                 .get(&child)
                 .copied()
@@ -632,7 +793,7 @@ impl NFSFileSystem for RdpdrFs {
         if resolved.is_none() {
             self.list_and_cache(dirid).await?;
             resolved = {
-                let c = self.cache.lock().unwrap();
+                let c = self.lock_cache();
                 c.path_to_id
                     .get(&child)
                     .copied()
@@ -644,7 +805,7 @@ impl NFSFileSystem for RdpdrFs {
             .remove(self.device_id, &child, is_dir)
             .await
             .map_err(|e| nfs_err("remove failed", &e))?;
-        self.cache.lock().unwrap().forget(id);
+        self.lock_cache().forget(id);
         Ok(())
     }
 
@@ -663,7 +824,7 @@ impl NFSFileSystem for RdpdrFs {
         let to_path = join_remote(&to_dir, &to_name);
 
         let mut src = {
-            let c = self.cache.lock().unwrap();
+            let c = self.lock_cache();
             c.path_to_id
                 .get(&from_path)
                 .copied()
@@ -672,7 +833,7 @@ impl NFSFileSystem for RdpdrFs {
         if src.is_none() {
             self.list_and_cache(from_dirid).await?;
             src = {
-                let c = self.cache.lock().unwrap();
+                let c = self.lock_cache();
                 c.path_to_id
                     .get(&from_path)
                     .copied()
@@ -684,10 +845,7 @@ impl NFSFileSystem for RdpdrFs {
             .rename(self.device_id, &from_path, &to_path, true)
             .await
             .map_err(|e| nfs_err("rename failed", &e))?;
-        self.cache
-            .lock()
-            .unwrap()
-            .rename(src_id, to_dirid, &to_path);
+        self.lock_cache().rename(src_id, to_dirid, &to_path);
         Ok(())
     }
 
@@ -754,13 +912,15 @@ impl Surface {
         let mp = mountpoint.clone();
         let serve = tokio::spawn(async move {
             let fs = RdpdrFs::new(handle, device_id);
-            let listener = match NFSTcpListener::bind("127.0.0.1:0", fs).await {
+            let export_name = random_export_name();
+            let mut listener = match NFSTcpListener::bind("127.0.0.1:0", fs).await {
                 Ok(l) => l,
                 Err(e) => {
                     warn!(error = %e, "rdpdr nfs: failed to bind NFS server");
                     return;
                 }
             };
+            listener.with_export_name(&export_name);
             let port = listener.get_listen_port();
             info!(port, mountpoint = ?mp, "rdpdr nfs: server listening");
 
@@ -774,6 +934,7 @@ impl Surface {
             tokio::time::sleep(MOUNT_DEFER).await;
             let mount_mp = mp.clone();
             let mount_lc = Arc::clone(&task_lifecycle);
+            let mount_export = export_name.clone();
             tokio::task::spawn_blocking(move || {
                 {
                     let mut st = mount_lc.lock().unwrap_or_else(|e| e.into_inner());
@@ -782,7 +943,7 @@ impl Surface {
                     }
                     *st = MountLifecycle::Mounting;
                 }
-                let mounted = run_mount(port, &mount_mp);
+                let mounted = run_mount(port, &mount_export, &mount_mp);
                 let cancelled = {
                     let mut st = mount_lc.lock().unwrap_or_else(|e| e.into_inner());
                     if *st == MountLifecycle::Cancelled {
@@ -874,11 +1035,17 @@ fn live_mounts() -> &'static Mutex<Vec<PathBuf>> {
 }
 
 fn register_mount(mp: &Path) {
-    live_mounts().lock().unwrap().push(mp.to_path_buf());
+    live_mounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(mp.to_path_buf());
 }
 
 fn unregister_mount(mp: &Path) {
-    live_mounts().lock().unwrap().retain(|p| p != mp);
+    live_mounts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| p != mp);
 }
 
 /// How long one `umount` may run before we stop waiting. A forced unmount of
@@ -1037,7 +1204,8 @@ fn remove_mountpoint_dirs(mp: &Path) {
 /// unmount should succeed; anything that slips through is cleared by the
 /// `deadtimeout` mount option or the next start's [`reap_stale`].
 pub fn shutdown_cleanup() {
-    let mounts: Vec<PathBuf> = std::mem::take(&mut *live_mounts().lock().unwrap());
+    let mounts: Vec<PathBuf> =
+        std::mem::take(&mut *live_mounts().lock().unwrap_or_else(|e| e.into_inner()));
     if mounts.is_empty() {
         return;
     }
@@ -1120,12 +1288,13 @@ pub fn reap_stale() {
 /// All" in macOS's "Server connections interrupted" dialog, and any `stat()` on
 /// it hung. A live session only trips it if the client stops answering drive
 /// requests for over a minute, by which point the session is gone too.
-fn run_mount(port: u16, mountpoint: &Path) -> bool {
+fn run_mount(port: u16, export_name: &str, mountpoint: &Path) -> bool {
     let opts = format!(
         "nolocks,vers=3,tcp,rsize=262144,wsize=262144,readahead=4,port={port},mountport={port},actimeo=5,deadtimeout={DEAD_TIMEOUT_SECS}"
     );
+    let source = format!("localhost:/{export_name}");
     let mut cmd = std::process::Command::new("/sbin/mount_nfs");
-    cmd.arg("-o").arg(&opts).arg("localhost:/").arg(mountpoint);
+    cmd.arg("-o").arg(&opts).arg(&source).arg(mountpoint);
     match run_with_timeout(cmd, MOUNT_TIMEOUT) {
         Ok(out) if out.status.success() => true,
         Ok(out) => {
@@ -1429,5 +1598,38 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(ensure_private_mount_root(&link).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn authenticated_filehandle_roundtrips_and_rejects_forgery() {
+        let key_a = [0x11u8; 16];
+        let key_b = [0x22u8; 16];
+        let id = 42u64;
+        let mac_a = fh_mac(&key_a, id);
+        let mac_b = fh_mac(&key_b, id);
+        assert_ne!(mac_a, mac_b);
+        assert!(ct_eq_16(&mac_a, &mac_a));
+        let mut forged = mac_a;
+        forged[0] ^= 1;
+        assert!(!ct_eq_16(&forged, &mac_a));
+        let export = random_export_name();
+        assert!(export.starts_with("s-macrdp-"));
+        assert_eq!(export.len(), "s-macrdp-".len() + 32);
+    }
+
+    #[test]
+    fn forgetting_a_directory_clears_cached_descendants() {
+        let mut c = FsCache::new();
+        let dir = c.intern(ROOT_ID, "\\folder", true, 0);
+        let sub = c.intern(dir, "\\folder\\sub", true, 0);
+        let leaf = c.intern(sub, "\\folder\\sub\\doc.txt", false, 12);
+        let sibling = c.intern(ROOT_ID, "\\folder2", true, 0);
+
+        c.forget(dir);
+        assert!(!c.id_to_node.contains_key(&dir));
+        assert!(!c.id_to_node.contains_key(&sub));
+        assert!(!c.id_to_node.contains_key(&leaf));
+        assert!(!c.path_to_id.contains_key("\\folder\\sub\\doc.txt"));
+        assert!(c.id_to_node.contains_key(&sibling));
     }
 }

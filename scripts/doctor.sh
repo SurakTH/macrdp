@@ -88,6 +88,7 @@ else
   for manifest in \
     "$PROJECT_DIR/Cargo.toml" \
     "$PROJECT_DIR/Cargo.lock" \
+    "$PROJECT_DIR/VERSION" \
     "$PROJECT_DIR/build.rs" \
     "$PROJECT_DIR/rust-toolchain.toml"; do
     if [[ -e "$manifest" && "$manifest" -nt "$BINARY" ]]; then

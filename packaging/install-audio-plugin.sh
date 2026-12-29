@@ -62,23 +62,48 @@ if [ -z "$SRC" ]; then
 fi
 echo "==> installing $SRC"
 
+# Verify the source bundle signature before staging.
+codesign --verify --deep --strict "$SRC" || {
+    echo "error: source bundle failed codesign verification: $SRC" >&2
+    exit 1
+}
+
 # Stage a clean copy in /tmp (readable by root without TCC gates; strip
-# quarantine + any xattrs the copy might carry), then install root-owned in one
-# privileged step with AppleScript argv quoting (no string interpolation).
+# quarantine + any xattrs the copy might carry), pack it into a tar archive, and
+# verify its SHA-256 + code signature inside a root-owned 0700 directory before
+# installing (closes /tmp TOCTOU between staging and root installation).
 STAGE_DIR="$(mktemp -d /tmp/macrdp-audio-stage.XXXXXX)"
 STAGED="$STAGE_DIR/macrdp-mic.driver"
 cp -R "$SRC" "$STAGED"
 xattr -cr "$STAGED" 2>/dev/null || true
+codesign --verify --deep --strict "$STAGED" || {
+    echo "error: staged bundle failed codesign verification" >&2
+    exit 1
+}
+TAR_PATH="$STAGE_DIR/driver.tar"
+COPYFILE_DISABLE=1 tar -cf "$TAR_PATH" -C "$STAGE_DIR" macrdp-mic.driver
+EXPECTED_SHA="$(shasum -a 256 "$TAR_PATH" | awk '{print $1}')"
+[[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "error: failed to compute SHA-256 of staged archive" >&2
+    exit 1
+}
 
-/usr/bin/osascript - "$HAL_DIR" "$STAGED" "$DEST" <<'OSA' >/dev/null
+/usr/bin/osascript - "$HAL_DIR" "$TAR_PATH" "$DEST" "$EXPECTED_SHA" <<'OSA' >/dev/null
 on run argv
     set halDir to item 1 of argv
-    set stagedPath to item 2 of argv
+    set tarPath to item 2 of argv
     set destPath to item 3 of argv
-    set cmd to "mkdir -p " & quoted form of halDir & " && rm -rf " & quoted form of destPath & " && cp -R " & quoted form of stagedPath & " " & quoted form of destPath & " && chown -R root:wheel " & quoted form of destPath & " && (launchctl kill SIGTERM system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod 2>/dev/null || true)"
+    set expectedSha to item 4 of argv
+    set newDest to destPath & ".new"
+    set cmd to "set -eu; RTMP=\"$(mktemp -d /var/root/macrdp-audio-install.XXXXXX)\"; trap 'rm -rf \"$RTMP\"' EXIT; chmod 700 \"$RTMP\"; cp " & quoted form of tarPath & " \"$RTMP/driver.tar\"; ACTUAL=\"$(shasum -a 256 \"$RTMP/driver.tar\" | awk '{print $1}')\"; [ \"$ACTUAL\" = " & quoted form of expectedSha & " ] || { echo 'SHA-256 mismatch on staged driver' >&2; exit 1; }; tar -xf \"$RTMP/driver.tar\" -C \"$RTMP\"; codesign --verify --deep --strict \"$RTMP/macrdp-mic.driver\"; chown -R root:wheel \"$RTMP/macrdp-mic.driver\"; mkdir -p " & quoted form of halDir & "; rm -rf " & quoted form of newDest & "; mv \"$RTMP/macrdp-mic.driver\" " & quoted form of newDest & "; rm -rf " & quoted form of destPath & "; mv " & quoted form of newDest & " " & quoted form of destPath & "; (launchctl kill SIGTERM system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod 2>/dev/null || true)"
     do shell script cmd with administrator privileges
 end run
 OSA
+
+[ -f "$DEST/Contents/MacOS/macrdp-mic" ] || {
+    echo "ERROR: install did not land $DEST/Contents/MacOS/macrdp-mic" >&2
+    exit 1
+}
 
 echo ""
 echo "==> installed $DEST"

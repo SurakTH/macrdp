@@ -47,7 +47,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
                 "$DEFAULT_SDK/System/Library/Frameworks/SwiftUI.framework" 2>/dev/null; then
             SDK_DIR="$(dirname "$DEFAULT_SDK")"
             FALLBACK_SDK=""
-            for cand in $(ls -1d "$SDK_DIR"/MacOSX*.sdk 2>/dev/null | sort -rV); do
+            while IFS= read -r cand; do
+                [ -z "$cand" ] && continue
                 [ -L "$cand" ] && continue
                 if ! grep -rql "StateMacro" \
                     "$cand/System/Library/Frameworks/SwiftUICore.framework" \
@@ -55,7 +56,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
                     FALLBACK_SDK="$cand"
                     break
                 fi
-            done
+            done < <(find "$SDK_DIR" -maxdepth 1 -name 'MacOSX*.sdk' -print 2>/dev/null | sort -rV)
             if [ -n "$FALLBACK_SDK" ]; then
                 export SDKROOT="$FALLBACK_SDK"
                 echo "==> CLT lacks libSwiftUIMacros.dylib; using fallback SDKROOT=$SDKROOT"
@@ -116,9 +117,9 @@ if [ -n "$ICON_SRC" ]; then
     echo "==> app icon: $(basename "$ICON_SRC")"
 fi
 
-# Ad-hoc ("-") can't use a secure timestamp; a real Developer ID must
-# (notarization requires it).
-if [ "$IDENTITY" = "-" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
+# Ad-hoc ("-") and self-signed "macrdp-dev" don't use a secure timestamp;
+# a real Developer ID must (notarization requires it).
+if [ "$IDENTITY" = "-" ] || [ "$IDENTITY" = "macrdp-dev" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
 
 # Optional: embed + activate the macrdp Camera CoreMediaIO system extension
 # (camera redirection Phase 3). CAMERA_EXTENSION=1 builds the extension via
@@ -163,7 +164,7 @@ codesign --force --options runtime "$TS" ${CTRL_ENT_ARGS[@]+"${CTRL_ENT_ARGS[@]}
 # with its OWN entitlements; a --deep re-sign would strip them. Signing the outer
 # bundle seals the pre-signed extension by reference.
 codesign --force --options runtime "$TS" ${CTRL_ENT_ARGS[@]+"${CTRL_ENT_ARGS[@]}"} -s "$IDENTITY" "$STAGE"
-codesign --verify --strict "$STAGE"
+codesign --verify --deep --strict "$STAGE"
 
 # Optional notarization (NOTARIZE=1, real Developer ID + NOTARY_PROFILE).
 if [ "${NOTARIZE:-0}" = "1" ]; then
@@ -178,7 +179,7 @@ if ! mkdir -p "$APP_DIR" 2>/dev/null || [ ! -w "$APP_DIR" ]; then
 fi
 rm -rf "$APP_DIR/$APP_NAME"
 cp -R "$STAGE" "$APP_DIR/$APP_NAME"
-codesign --verify --strict "$APP_DIR/$APP_NAME"
+codesign --verify --deep --strict "$APP_DIR/$APP_NAME"
 
 echo
 echo "Done. Installed: $APP_DIR/$APP_NAME"

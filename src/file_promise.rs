@@ -109,17 +109,104 @@ pub const MAX_REMOTE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Hard cap on the aggregate size of all files in one remote paste batch (8 GiB).
 pub const MAX_REMOTE_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Stamp macOS `com.apple.quarantine` on an open file descriptor received from
-/// the remote RDP client so Gatekeeper evaluates downloaded executables/apps.
-pub fn apply_quarantine_fd(fd: std::os::fd::RawFd) {
+/// Stamp macOS `com.apple.quarantine` on an open file or directory descriptor
+/// received from the remote RDP client so Gatekeeper evaluates downloaded
+/// executables, scripts, and macOS bundles. Fails closed if `fsetxattr` errors.
+pub fn apply_quarantine_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     // 0083 = kLSQuarantineTypeOtherDownload + user-visible quarantine flags.
-    let val = format!("0083;{ts:08x};S' MacRDP;");
+    let val = format!("0083;{ts:08x};MacRDP;");
     let name = c"com.apple.quarantine";
-    let _ = unsafe { libc::fsetxattr(fd, name.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) };
+    let rc = unsafe { libc::fsetxattr(fd, name.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Stamp `com.apple.quarantine` onto an existing directory (without following
+/// symlinks) so pasted macOS bundles (`.app`, `.workflow`, `.scptd`, etc.)
+/// carry quarantine on their bundle root as well as their leaf files.
+pub fn apply_quarantine_dir(path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let res = apply_quarantine_fd(fd);
+    unsafe { libc::close(fd) };
+    res
+}
+
+/// Create `dir` and any missing ancestors below `root` (refusing symlinks),
+/// applying `com.apple.quarantine` to every directory created under `root`.
+pub fn create_quarantined_dirs(root: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory outside paste root",
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::DirBuilder::new().mode(0o700).create(&cur) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "paste path component is not a real directory",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        apply_quarantine_dir(&cur)?;
+    }
+    Ok(())
+}
+
+/// Create a private `0700` temp directory under `$TMPDIR` with a 128-bit CSPRNG
+/// suffix using non-recursive `DirBuilder::create` (exclusive, refuses symlinks).
+pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let mut rnd = [0u8; 16];
+        if getrandom::getrandom(&mut rnd).is_err() {
+            unsafe { libc::arc4random_buf(rnd.as_mut_ptr().cast(), rnd.len()) };
+        }
+        let mut hex = String::with_capacity(32);
+        for b in rnd {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        let dir = base.join(format!("{prefix}{pid}-{hex}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create unique private temp directory",
+    ))
 }
 
 /// Validate batch-level entry count and declared size limits before touching
@@ -285,11 +372,43 @@ pub fn spawn_remote_paste(
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&old)).await;
         }
 
+        // Remove `dir` if any error or cap-breach aborts the paste before
+        // publishing to NSPasteboard so partial files never linger on disk.
+        struct PasteAbortGuard {
+            armed: bool,
+            dir: PathBuf,
+            slot: Arc<Mutex<Option<PathBuf>>>,
+        }
+        impl Drop for PasteAbortGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                {
+                    let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref() == Some(&self.dir) {
+                        *guard = None;
+                    }
+                }
+                let dir = self.dir.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
+            }
+        }
+        let mut abort_guard = PasteAbortGuard {
+            armed: true,
+            dir: dir.clone(),
+            slot: current_temp_dir.clone(),
+        };
+
         // Compute every entry's full destination path up front. Path-
         // safety check rejects anything that escapes the temp root via
-        // `..` or absolute components — a malicious remote could otherwise
-        // craft a relative_path that writes outside the temp dir.
+        // `..` or absolute components, and rejects case-insensitive path
+        // collisions (macOS APFS is case-insensitive by default).
         let mut top_level: Vec<PathBuf> = Vec::new();
+        let mut seen_folded: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(entries.len());
         let mut planned: Vec<(RemoteEntry, PathBuf)> = Vec::with_capacity(entries.len());
         for e in entries {
             let dst = match resolve_dest(&dir, &e) {
@@ -299,6 +418,11 @@ pub fn spawn_remote_paste(
                     return;
                 }
             };
+            let folded = dst.to_string_lossy().to_lowercase();
+            if !seen_folded.insert(folded) {
+                warn!(name = %e.name, "rejecting remote paste with duplicate/case-colliding path");
+                return;
+            }
             if e.relative_path.is_none() {
                 top_level.push(dst.clone());
             }
@@ -306,7 +430,8 @@ pub fn spawn_remote_paste(
         }
 
         // Create directories first (including parent dirs for files whose
-        // clients omit intermediate dir descriptors) on the blocking pool.
+        // clients omit intermediate dir descriptors) on the blocking pool,
+        // stamping `com.apple.quarantine` on every directory created under `dir`.
         let mut dirs: Vec<PathBuf> = planned
             .iter()
             .filter_map(|(e, p)| {
@@ -319,9 +444,13 @@ pub fn spawn_remote_paste(
             .collect();
         dirs.sort_by_key(|p| p.components().count());
         dirs.dedup();
+        let root_for_dirs = dir.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             for d in dirs {
-                std::fs::create_dir_all(&d)?;
+                if d == root_for_dirs {
+                    continue;
+                }
+                create_quarantined_dirs(&root_for_dirs, &d)?;
             }
             Ok(())
         })
@@ -329,19 +458,20 @@ pub fn spawn_remote_paste(
         .map_err(|e| std::io::Error::other(e.to_string()))
         .and_then(|r| r)
         {
-            warn!("create_dir_all failed: {err}");
+            warn!("create_quarantined_dirs failed: {err}");
             return;
         }
 
         // Now fetch files. Sequential per-file (each file uses parallel
         // chunks internally), one failure aborts. Enforce cumulative batch cap
-        // even when descriptors omitted `file_size` hints.
+        // BEFORE writing each file even when descriptors omitted `file_size`.
         let mut cumulative_bytes: u64 = 0;
         for (e, dst) in &planned {
             if e.is_dir {
                 continue;
             }
-            match fetch_one_file(
+            let remaining = MAX_REMOTE_TOTAL_BYTES.saturating_sub(cumulative_bytes);
+            match fetch_one_file_with_cap(
                 e.index,
                 e.size,
                 dst,
@@ -349,19 +479,12 @@ pub fn spawn_remote_paste(
                 &sender,
                 EAGER_PARALLEL_CHUNKS,
                 EAGER_CHUNK_SIZE,
+                remaining,
             )
             .await
             {
                 Ok(written_bytes) => {
                     cumulative_bytes = cumulative_bytes.saturating_add(written_bytes);
-                    if cumulative_bytes > MAX_REMOTE_TOTAL_BYTES {
-                        warn!(
-                            cumulative_bytes,
-                            cap = MAX_REMOTE_TOTAL_BYTES,
-                            "remote paste exceeded aggregate byte cap; aborting"
-                        );
-                        return;
-                    }
                     debug!(name = %e.name, dest = ?dst, "downloaded remote file");
                 }
                 Err(err) => {
@@ -374,6 +497,7 @@ pub fn spawn_remote_paste(
         if EAGER_PASTE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
             return;
         }
+        abort_guard.armed = false;
         publish_to_pasteboard(&top_level, &self_change_count);
         info!(
             files = planned.iter().filter(|(e, _)| !e.is_dir).count(),
@@ -441,15 +565,7 @@ fn play_glass() {
 }
 
 fn make_temp_dir() -> std::io::Result<PathBuf> {
-    // Pid + nanos is unique enough for a single-process tool; we don't
-    // need /dev/urandom for collision avoidance.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("macrdp-paste-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    create_private_temp_dir("macrdp-paste-")
 }
 
 /// Reap eager-paste temp dirs (`$TMPDIR/macrdp-paste-<pid>-<nanos>`) left by a
@@ -539,22 +655,47 @@ pub async fn fetch_one_file(
     max_parallel_chunks: usize,
     chunk_size: u32,
 ) -> Result<u64, String> {
+    fetch_one_file_with_cap(
+        index,
+        size_hint,
+        dst,
+        router,
+        sender,
+        max_parallel_chunks,
+        chunk_size,
+        MAX_REMOTE_FILE_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_one_file_with_cap(
+    index: i32,
+    size_hint: Option<u64>,
+    dst: &Path,
+    router: &DownloadRouter,
+    sender: &EventSender,
+    max_parallel_chunks: usize,
+    chunk_size: u32,
+    max_allowed_bytes: u64,
+) -> Result<u64, String> {
     use std::os::fd::AsRawFd;
 
     let total = match size_hint {
         Some(s) => s,
         None => fetch_size(index, router, sender).await?,
     };
-    if total > MAX_REMOTE_FILE_BYTES {
+    let effective_cap = max_allowed_bytes.min(MAX_REMOTE_FILE_BYTES);
+    if total > effective_cap {
         return Err(format!(
-            "remote file size {total} exceeds cap of {MAX_REMOTE_FILE_BYTES}"
+            "remote file size {total} exceeds remaining cap of {effective_cap}"
         ));
     }
 
     // Open + pre-allocate the file to its final size once on the blocking pool
     // and stamp `com.apple.quarantine` on the open descriptor before any bytes
-    // land. `set_len` writes a sparse hole on APFS; blocks materialize as
-    // chunks land.
+    // land (failing closed if quarantine cannot be applied). `set_len` writes a
+    // sparse hole on APFS; blocks materialize as chunks land.
     let dst_owned = dst.to_path_buf();
     let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
         let mut opts = std::fs::OpenOptions::new();
@@ -567,7 +708,11 @@ pub async fn fetch_one_file(
         let file = opts
             .open(&dst_owned)
             .map_err(|e| format!("create {dst_owned:?}: {e}"))?;
-        apply_quarantine_fd(file.as_raw_fd());
+        if let Err(e) = apply_quarantine_fd(file.as_raw_fd()) {
+            drop(file);
+            let _ = std::fs::remove_file(&dst_owned);
+            return Err(format!("quarantine {dst_owned:?}: {e}"));
+        }
         file.set_len(total)
             .map_err(|e| format!("set_len {dst_owned:?}: {e}"))?;
         Ok(file)

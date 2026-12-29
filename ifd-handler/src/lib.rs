@@ -80,6 +80,7 @@ const CMD_POWER_ON: u8 = 1;
 const CMD_POWER_OFF: u8 = 2;
 const CMD_TRANSMIT: u8 = 3;
 const CMD_PRESENCE: u8 = 4;
+const CMD_RESET: u8 = 5;
 
 /// The socket namespace macrdp listens on. Overridable via `MACRDP_SCARD_PORT`
 /// (read once at load) so a non-default macrdp build still connects.
@@ -331,8 +332,13 @@ pub unsafe extern "C" fn IFDHPowerICC(
         let mut s = lock_state();
         match Action {
             IFD_POWER_UP | IFD_RESET => {
+                let opcode = if Action == IFD_RESET {
+                    CMD_RESET
+                } else {
+                    CMD_POWER_ON
+                };
                 let result = with_conn(&mut s, |c| {
-                    c.write_all(&[CMD_POWER_ON])?;
+                    c.write_all(&[opcode])?;
                     let status = read_u8(c)?;
                     if status != 0 {
                         return Ok(None); // no card
@@ -401,14 +407,19 @@ pub unsafe extern "C" fn IFDHTransmitToICC(
     RecvPci: *mut ScardIoHeader,
 ) -> ResponseCode {
     ffi_guard(|| {
-        if RxLength.is_null() {
+        if RxLength.is_null() || RxBuffer.is_null() {
+            return IFD_COMMUNICATION_ERROR;
+        }
+        // Reject contradictory caller pointers BEFORE transmitting to the
+        // physical card (avoiding irreversible side effects like PIN/sign ops).
+        if TxLength > 0 && TxBuffer.is_null() {
             return IFD_COMMUNICATION_ERROR;
         }
         // Caller's recv-buffer capacity; forwarded so the server requests exactly
         // this much from the card (extended responses need more than a fixed cap).
         let recv_cap: u32 = unsafe { *RxLength };
         let cap = recv_cap as usize;
-        let apdu: Vec<u8> = if TxLength == 0 || TxBuffer.is_null() {
+        let apdu: Vec<u8> = if TxLength == 0 {
             Vec::new()
         } else {
             let tx_len = TxLength as usize;
@@ -519,5 +530,41 @@ mod tests {
     fn ffi_guard_converts_panic_to_communication_error() {
         let rc = ffi_guard(|| panic!("simulated FFI panic"));
         assert_eq!(rc, IFD_COMMUNICATION_ERROR);
+    }
+
+    #[test]
+    fn transmit_rejects_null_rx_or_tx_before_io() {
+        let pci = ScardIoHeader {
+            protocol: 1,
+            length: 8,
+        };
+        let mut rx_len: Dword = 256;
+        let mut rx_buf = [0u8; 256];
+        // Null RxBuffer must fail immediately.
+        let rc1 = unsafe {
+            IFDHTransmitToICC(
+                0,
+                ScardIoHeader { ..pci },
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut rx_len,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc1, IFD_COMMUNICATION_ERROR);
+        // Non-zero TxLength with null TxBuffer must fail immediately.
+        let rc2 = unsafe {
+            IFDHTransmitToICC(
+                0,
+                pci,
+                std::ptr::null_mut(),
+                4,
+                rx_buf.as_mut_ptr(),
+                &mut rx_len,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc2, IFD_COMMUNICATION_ERROR);
     }
 }

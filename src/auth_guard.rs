@@ -90,6 +90,21 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Bucket non-loopback IPv6 addresses to `/64` for rate-limit and lockout
+/// tracking so an attacker on a `/64` allocation cannot rotate interface IDs
+/// to bypass per-IP thresholds. Exact `/128` addresses are preserved for
+/// `ALLOW_IP` allowlist checks and `audit_*` logs.
+fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V6(v6),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
 /// Resolved thresholds (read once at startup from the environment).
 #[derive(Debug, Clone, Copy)]
 pub struct GuardConfig {
@@ -273,7 +288,7 @@ impl AuthGuardCore {
 
     /// Decide whether to accept a fresh attempt from `ip` at `now`.
     pub fn decide(&mut self, now: Instant, ip: IpAddr) -> Decision {
-        let ip = canonical_ip(ip);
+        let ip = rate_limit_key(ip);
         if ip.is_loopback() {
             return Decision::Accept;
         }
@@ -330,7 +345,7 @@ impl AuthGuardCore {
 
     /// Record the classified outcome of a finished connection from `ip`.
     pub fn record_outcome(&mut self, now: Instant, ip: IpAddr, outcome: Outcome) {
-        let ip = canonical_ip(ip);
+        let ip = rate_limit_key(ip);
         if ip.is_loopback() {
             return;
         }
@@ -359,7 +374,9 @@ impl AuthGuardCore {
                         cfg.base_cooldown,
                         cfg.max_cooldown,
                     );
-                    entry.cooldown_until = Some(now + cooldown);
+                    entry.cooldown_until = now
+                        .checked_add(cooldown)
+                        .or_else(|| now.checked_add(Duration::from_secs(86_400 * 365)));
                 }
             }
         }
@@ -661,6 +678,40 @@ pub fn audit_fingerprint(
 
 /// `ironrdp_server::ConnectionHandler` adapter wrapping an [`AuthGuardCore`], for
 /// the single-process server path. Constructed via [`AuthGuardHandler::from_env`].
+/// Bounded FIFO set so stale peers are evicted one-by-one rather than
+/// bulk-clearing active sessions when the cap is reached.
+#[derive(Default)]
+struct BoundedPeerSet {
+    set: std::collections::HashSet<std::net::SocketAddr>,
+    order: VecDeque<std::net::SocketAddr>,
+}
+
+impl BoundedPeerSet {
+    fn insert(&mut self, peer: std::net::SocketAddr, cap: usize) {
+        if self.set.insert(peer) {
+            self.order.push_back(peer);
+            while self.set.len() > cap {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, peer: &std::net::SocketAddr) -> bool {
+        if self.set.remove(peer) {
+            if let Some(pos) = self.order.iter().position(|p| p == peer) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct AuthGuardHandler {
     core: Option<AuthGuardCore>,
     allow_ips: std::collections::HashSet<IpAddr>,
@@ -669,10 +720,10 @@ pub struct AuthGuardHandler {
     /// (whose vendored hook takes no peer) can correlate the auth event.
     last_peer: Option<std::net::SocketAddr>,
     /// Peers whose CredSSP exchange succeeded, until they disconnect.
-    authenticated: std::collections::HashSet<std::net::SocketAddr>,
+    authenticated: BoundedPeerSet,
     /// Peers that explicitly failed `on_authenticated(false, ...)`, so even a
     /// clean disconnect afterwards still counts as `Outcome::Failure`.
-    auth_failed: std::collections::HashSet<std::net::SocketAddr>,
+    auth_failed: BoundedPeerSet,
 }
 
 /// Bounds `authenticated` against peers that never reach `on_disconnected`.
@@ -717,7 +768,7 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
                 true
             }
             reject => {
-                audit_reject(peer.ip(), reject);
+                audit_reject(ip, reject);
                 false
             }
         }
@@ -728,10 +779,7 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
         // precedes the connection); guard defensively rather than assume it.
         if let Some(peer) = self.last_peer {
             if success {
-                if self.authenticated.len() >= MAX_AUTHENTICATED_PEERS {
-                    self.authenticated.clear();
-                }
-                self.authenticated.insert(peer);
+                self.authenticated.insert(peer, MAX_AUTHENTICATED_PEERS);
                 self.auth_failed.remove(&peer);
             } else {
                 // Record explicit CredSSP failures immediately so slow auth
@@ -741,10 +789,7 @@ impl ironrdp_server::ConnectionHandler for AuthGuardHandler {
                 if let Some(core) = self.core.as_mut() {
                     core.record_outcome(Instant::now(), peer.ip(), Outcome::Failure);
                 }
-                if self.auth_failed.len() >= MAX_AUTHENTICATED_PEERS {
-                    self.auth_failed.clear();
-                }
-                self.auth_failed.insert(peer);
+                self.auth_failed.insert(peer, MAX_AUTHENTICATED_PEERS);
             }
             audit_auth(peer.ip(), peer.port(), success, reason);
         }
@@ -1419,5 +1464,44 @@ mod tests {
         // No preceding on_accept → last_peer is None; must be a graceful no-op.
         handler.on_authenticated(true, None);
         handler.on_authenticated(false, Some("x"));
+    }
+
+    #[test]
+    fn ipv6_rate_limit_and_lockout_share_slash64_bucket() {
+        let mut core = AuthGuardCore::with_config(GuardConfig {
+            max_attempts: 3,
+            failure_threshold: 2,
+            ..test_cfg()
+        });
+        let t0 = Instant::now();
+        let ip_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let ip_b: IpAddr = "2001:db8:1:2::dead:beef".parse().unwrap();
+        let ip_other_prefix: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+
+        // Exhaust the 3-attempt rate limit across two distinct host suffixes
+        // in the same /64.
+        assert_eq!(core.decide(t0, ip_a), Decision::Accept);
+        assert_eq!(core.decide(t0, ip_b), Decision::Accept);
+        assert_eq!(core.decide(t0, ip_a), Decision::Accept);
+        assert!(matches!(
+            core.decide(t0, ip_b),
+            Decision::RejectRateLimit { window_attempts: 3 }
+        ));
+        // A different /64 prefix stays isolated.
+        assert_eq!(core.decide(t0, ip_other_prefix), Decision::Accept);
+
+        // Lockout after 2 consecutive failures also applies across the /64.
+        let t1 = t0 + Duration::from_secs(61);
+        core.record_outcome(t1, ip_a, Outcome::Failure);
+        core.record_outcome(t1, ip_b, Outcome::Failure);
+        assert!(matches!(
+            core.decide(t1, ip_a),
+            Decision::RejectCooldown { .. }
+        ));
+        assert!(matches!(
+            core.decide(t1, ip_b),
+            Decision::RejectCooldown { .. }
+        ));
+        assert_eq!(core.decide(t1, ip_other_prefix), Decision::Accept);
     }
 }

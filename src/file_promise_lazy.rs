@@ -53,7 +53,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::Block;
 use objc2::rc::{Allocated, Retained};
@@ -137,7 +136,9 @@ declare_class!(
     unsafe impl LazyPresenter {
         #[method_id(init)]
         fn init(this: Allocated<Self>) -> Option<Retained<Self>> {
-            let this = this.set_ivars(LazyPresenterIvars { id: 0 });
+            let this = this.set_ivars(LazyPresenterIvars {
+                id: AtomicU64::new(0),
+            });
             unsafe { msg_send_id![super(this), init] }
         }
     }
@@ -146,28 +147,34 @@ declare_class!(
         #[method_id(presentedItemURL)]
         #[allow(non_snake_case)]
         fn presentedItemURL(&self) -> Option<Retained<NSURL>> {
-            let id = self.ivars().id;
-            registry()
-                .lock()
-                .unwrap()
-                .get(&id)
-                .map(|s| s.url.clone())
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let id = self.ivars().id.load(Ordering::Acquire);
+                registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .map(|s| s.url.clone())
+            }))
+            .unwrap_or(None)
         }
 
         #[method_id(presentedItemOperationQueue)]
         #[allow(non_snake_case)]
         fn presentedItemOperationQueue(&self) -> Retained<NSOperationQueue> {
-            let id = self.ivars().id;
-            // If the entry has been removed (paste superseded), fall back
-            // to the main queue so the framework doesn't crash; the
-            // reader block we get will be invoked with the queue already
-            // gone, but returning Some path is correct.
-            registry()
-                .lock()
-                .unwrap()
-                .get(&id)
-                .map(|s| s.queue.clone())
-                .unwrap_or_else(|| unsafe { NSOperationQueue::mainQueue() })
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let id = self.ivars().id.load(Ordering::Acquire);
+                // If the entry has been removed (paste superseded), fall back
+                // to the main queue so the framework doesn't crash; the
+                // reader block we get will be invoked with the queue already
+                // gone, but returning Some path is correct.
+                registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .map(|s| s.queue.clone())
+                    .unwrap_or_else(|| unsafe { NSOperationQueue::mainQueue() })
+            }))
+            .unwrap_or_else(|_| unsafe { NSOperationQueue::mainQueue() })
         }
 
         #[method(relinquishPresentedItemToReader:)]
@@ -175,63 +182,69 @@ declare_class!(
             &self,
             reader: *mut Block<dyn Fn(*mut Block<dyn Fn()>)>,
         ) {
-            let id = self.ivars().id;
-            let state = match registry().lock().unwrap().get(&id).cloned() {
-                Some(s) => s,
-                None => {
-                    // Entry gone; still call back so Finder isn't stuck.
-                    if let Some(reader) = reader.as_ref() {
-                        reader.call((std::ptr::null_mut(),));
-                    }
-                    return;
-                }
-            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let id = self.ivars().id.load(Ordering::Acquire);
+                let state = match registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .cloned()
+                {
+                    Some(s) => s,
+                    None => return,
+                };
 
-            // Synchronously download (block this presenter's operation
-            // queue thread — Apple's coordination model expects us to be
-            // able to block arbitrarily long here, while showing native
-            // "Preparing to paste" progress UI).
-            let mut done = state.downloaded.lock().unwrap();
-            if !*done {
-                debug!(id, path = ?state.dst, "lazy presenter: downloading on read");
-                let res = state.rt.block_on(crate::file_promise::fetch_one_file(
-                    state.index,
-                    Some(state.size),
-                    &state.dst,
-                    &state.router,
-                    &state.sender,
-                    crate::file_promise::LAZY_PARALLEL_CHUNKS,
-                    crate::file_promise::LAZY_CHUNK_SIZE,
-                ));
-                match res {
-                    Ok(_) => {
-                        *done = true;
-                        info!(id, path = ?state.dst, "lazy paste: bytes written");
-                    }
-                    Err(e) => {
-                        warn!(id, error = %e, "lazy paste: download failed; removing temp file");
-                        // Delete the pre-sized empty file so Finder's
-                        // in-progress copy fails loudly (with a "file
-                        // doesn't exist" error) rather than silently
-                        // producing a zero-padded ghost with the right
-                        // name and size. The reader callback will still
-                        // fire below so Finder can finish its
-                        // coordination cycle.
-                        if let Err(rm_err) = std::fs::remove_file(&state.dst) {
-                            debug!(
-                                id, path = ?state.dst, error = %rm_err,
-                                "lazy paste: cleanup remove_file failed (already gone?)"
-                            );
+                // Synchronously download (block this presenter's operation
+                // queue thread — Apple's coordination model expects us to be
+                // able to block arbitrarily long here, while showing native
+                // "Preparing to paste" progress UI).
+                let mut done = state.downloaded.lock().unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    debug!(id, path = ?state.dst, "lazy presenter: downloading on read");
+                    let res = state.rt.block_on(crate::file_promise::fetch_one_file(
+                        state.index,
+                        Some(state.size),
+                        &state.dst,
+                        &state.router,
+                        &state.sender,
+                        crate::file_promise::LAZY_PARALLEL_CHUNKS,
+                        crate::file_promise::LAZY_CHUNK_SIZE,
+                    ));
+                    match res {
+                        Ok(_) => {
+                            *done = true;
+                            info!(id, path = ?state.dst, "lazy paste: bytes written");
                         }
-                        // Drop from registry so a re-coordinated read
-                        // doesn't try to re-fetch into the now-missing
-                        // file (it'd hit the "Entry gone" path and
-                        // immediately return reader(nil)).
-                        registry().lock().unwrap().remove(&id);
+                        Err(e) => {
+                            warn!(id, error = %e, "lazy paste: download failed; removing temp file");
+                            // Delete the pre-sized empty file so Finder's
+                            // in-progress copy fails loudly (with a "file
+                            // doesn't exist" error) rather than silently
+                            // producing a zero-padded ghost with the right
+                            // name and size. The reader callback will still
+                            // fire below so Finder can finish its
+                            // coordination cycle.
+                            if let Err(rm_err) = std::fs::remove_file(&state.dst) {
+                                debug!(
+                                    id, path = ?state.dst, error = %rm_err,
+                                    "lazy paste: cleanup remove_file failed (already gone?)"
+                                );
+                            }
+                            // Drop from registry so a re-coordinated read
+                            // doesn't try to re-fetch into the now-missing
+                            // file (it'd hit the "Entry gone" path and
+                            // immediately return reader(nil)).
+                            registry()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&id);
+                        }
                     }
                 }
-            }
+            }));
 
+            // Always invoke the NSFileCoordinator completion block — even if
+            // the download errored or panicked — so Finder never deadlocks.
             if let Some(reader) = reader.as_ref() {
                 reader.call((std::ptr::null_mut(),));
             }
@@ -242,7 +255,7 @@ declare_class!(
 unsafe impl NSObjectProtocol for LazyPresenter {}
 
 struct LazyPresenterIvars {
-    id: u64,
+    id: AtomicU64,
 }
 
 /// Entry point analogous to `crate::file_promise::spawn_remote_paste`.
@@ -339,17 +352,27 @@ pub fn spawn_lazy_paste(
         };
 
         let mut planned: Vec<(RemoteEntry, PathBuf)> = Vec::with_capacity(entries.len());
+        let mut seen_folded: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(entries.len());
         for e in entries {
             let Some(dst) = crate::file_promise::resolve_dest(&dir, &e) else {
                 warn!(name = %e.name, "lazy paste: rejecting entry with unsafe relative_path");
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             };
+            // Reject duplicate / case-colliding paths (macOS APFS defaults to
+            // case-insensitive, so `a.txt` and `A.TXT` would share one file).
+            let folded = dst.to_string_lossy().to_lowercase();
+            if !seen_folded.insert(folded) {
+                warn!(name = %e.name, "lazy paste: rejecting duplicate/case-colliding path");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
             planned.push((e, dst));
         }
 
-        // Create directories first, parent-before-child, so subsequent file
-        // pre-allocations don't race against mkdir.
+        // Create directories first, parent-before-child, stamping
+        // `com.apple.quarantine` on every directory/bundle root under `dir`.
         {
             let mut dirs: Vec<&PathBuf> = planned
                 .iter()
@@ -358,8 +381,8 @@ pub fn spawn_lazy_paste(
                 .collect();
             dirs.sort_by_key(|p| p.components().count());
             for d in dirs {
-                if let Err(err) = std::fs::create_dir_all(d) {
-                    warn!(?d, "lazy paste: create_dir_all failed: {err}");
+                if let Err(err) = crate::file_promise::create_quarantined_dirs(&dir, d) {
+                    warn!(?d, "lazy paste: create_quarantined_dirs failed: {err}");
                     let _ = std::fs::remove_dir_all(&dir);
                     return;
                 }
@@ -367,6 +390,13 @@ pub fn spawn_lazy_paste(
         }
 
         let mut top_level_urls: Vec<SendRetained<NSURL>> = Vec::new();
+        // Share one bounded NSOperationQueue across all presenters in this
+        // batch instead of creating up to 1,000 queues per remote paste.
+        let batch_queue = unsafe {
+            let q = NSOperationQueue::new();
+            q.setMaxConcurrentOperationCount(4);
+            q
+        };
         // Stage PresenterState + LazyPresenter locally and commit atomically
         // on `runloop_thread` so a mid-loop error never leaks partial entries
         // into `REGISTRY`.
@@ -394,13 +424,15 @@ pub fn spawn_lazy_paste(
 
             let size = e.size.expect("checked above");
             if let Some(parent) = dst.parent() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    warn!(
-                        ?parent,
-                        "lazy paste: create_dir_all for file parent failed: {err}"
-                    );
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return;
+                if parent != dir {
+                    if let Err(err) = crate::file_promise::create_quarantined_dirs(&dir, parent) {
+                        warn!(
+                            ?parent,
+                            "lazy paste: create_quarantined_dirs for file parent failed: {err}"
+                        );
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return;
+                    }
                 }
             }
             let prealloc = {
@@ -414,7 +446,7 @@ pub fn spawn_lazy_paste(
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&dst)
                     .and_then(|f| {
-                        crate::file_promise::apply_quarantine_fd(f.as_raw_fd());
+                        crate::file_promise::apply_quarantine_fd(f.as_raw_fd())?;
                         f.set_len(size)
                     })
             };
@@ -430,12 +462,11 @@ pub fn spawn_lazy_paste(
             };
             let path_ns = NSString::from_str(dst_str);
             let url = unsafe { NSURL::fileURLWithPath(&path_ns) };
-            let queue = unsafe { NSOperationQueue::new() };
 
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let state = Arc::new(PresenterState {
                 url: url.clone(),
-                queue,
+                queue: batch_queue.clone(),
                 dst: dst.clone(),
                 index: e.index,
                 size,
@@ -447,11 +478,7 @@ pub fn spawn_lazy_paste(
 
             let presenter: Retained<LazyPresenter> =
                 unsafe { msg_send_id![LazyPresenter::class(), new] };
-            unsafe {
-                let ivars_ptr =
-                    (*presenter).ivars() as *const LazyPresenterIvars as *mut LazyPresenterIvars;
-                (*ivars_ptr).id = id;
-            }
+            presenter.ivars().id.store(id, Ordering::Release);
 
             if is_top_level {
                 top_level_urls.push(SendRetained(url));
@@ -554,6 +581,24 @@ fn drain_live_presenters_on_runloop() {
     }
 }
 
+/// Single serialized background worker for removing superseded paste temp dirs
+/// so rapid clipboard churn cannot spawn unbounded cleanup threads.
+fn enqueue_dir_cleanup(dir: PathBuf) {
+    static CLEANUP_TX: OnceLock<std::sync::mpsc::Sender<PathBuf>> = OnceLock::new();
+    let tx = CLEANUP_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+        let _ = std::thread::Builder::new()
+            .name("macrdp-paste-cleanup".into())
+            .spawn(move || {
+                while let Ok(path) = rx.recv() {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            });
+        tx
+    });
+    let _ = tx.send(dir);
+}
+
 fn cleanup_previous(current_temp_dir: &Arc<Mutex<Option<PathBuf>>>, sync_wait: bool) {
     // Advance generation first so any in-flight `spawn_blocking` prep or queued
     // `runloop_thread` registration aborts before touching LIVE_PRESENTERS.
@@ -568,9 +613,7 @@ fn cleanup_previous(current_temp_dir: &Arc<Mutex<Option<PathBuf>>>, sync_wait: b
             let _ = std::fs::remove_dir_all(&old);
         } else {
             // Avoid blocking the Tokio disconnect Drop path on recursive disk I/O.
-            std::thread::spawn(move || {
-                let _ = std::fs::remove_dir_all(&old);
-            });
+            enqueue_dir_cleanup(old);
         }
     }
 
@@ -734,14 +777,7 @@ fn cleanup_inner(
 }
 
 fn make_temp_dir() -> std::io::Result<PathBuf> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir =
-        std::env::temp_dir().join(format!("macrdp-lazy-paste-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    crate::file_promise::create_private_temp_dir("macrdp-lazy-paste-")
 }
 
 /// Reap lazy-paste temp dirs (`$TMPDIR/macrdp-lazy-paste-<pid>-<nanos>`) left by

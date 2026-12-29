@@ -79,4 +79,17 @@ final class PersonalPresetTests: XCTestCase {
         XCTAssertThrowsError(try PersonalPresetStore.encode([]))
         XCTAssertThrowsError(try PersonalPresetStore.decode(Data("{\"version\":1,\"presets\":[]}".utf8)))
     }
+
+    func testRejectsControlCharactersAndInvalidTypedValues() throws {
+        // NUL byte in any setting value must be rejected before config.env write.
+        let nulPayload = "{\"version\":1,\"presets\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Bad\",\"settings\":{\"PREFER_HEVC\":\"1\\u0000\"}}]}"
+        XCTAssertThrowsError(try PersonalPresetStore.decode(Data(nulPayload.utf8)))
+        // Non-numeric KEYFRAME_INTERVAL or non-0/1 boolean must be rejected.
+        let badInterval = "{\"version\":1,\"presets\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Bad\",\"settings\":{\"KEYFRAME_INTERVAL\":\"not-a-float\"}}]}"
+        XCTAssertThrowsError(try PersonalPresetStore.decode(Data(badInterval.utf8)))
+        let badBool = "{\"version\":1,\"presets\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Bad\",\"settings\":{\"ENABLE_H264\":\"yes\"}}]}"
+        XCTAssertThrowsError(try PersonalPresetStore.decode(Data(badBool.utf8)))
+        let badSize = "{\"version\":1,\"presets\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Bad\",\"settings\":{\"CAPTURE_SIZE\":\"1921x1080\"}}]}"
+        XCTAssertThrowsError(try PersonalPresetStore.decode(Data(badSize.utf8)))
+    }
 }

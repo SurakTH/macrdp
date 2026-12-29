@@ -148,8 +148,12 @@ fn run(handle: tokio::runtime::Handle, cfg: HealthConfig) {
                 "health-check watchdog: tokio runtime wedged across consecutive probes — \
                  exiting so launchd restarts a fresh process"
             );
-            // Flush is best-effort; the wedge is by definition unrecoverable
-            // in-process, and a restart is the only cure.
+            // Best-effort local socket cleanup + synchronous log flush so the
+            // fatal watchdog entry is persisted before forced exit.
+            crate::stats::shutdown_cleanup();
+            #[cfg(target_os = "macos")]
+            crate::cleanup_helper_ipc_dir();
+            crate::logging::flush_sync();
             std::process::exit(WATCHDOG_EXIT_CODE);
         }
     }

@@ -9,12 +9,14 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/ensure-release.sh"
 ensure_macrdp_release "$DIR"
 
+resolve_macrdp_bind_args "$@"
+
 LAN_FPS="${MACRDP_LAN_FPS:-60}"
 LAN_BITRATE="${MACRDP_LAN_BITRATE:-50}"
 LAN_TRANSPORT="${MACRDP_LAN_TRANSPORT:-tcp}"
 
 ARGS=(
-  --bind 0.0.0.0:3390
+  ${MACRDP_BIND_ARGS[@]+"${MACRDP_BIND_ARGS[@]}"}
   --enable-h264
   --hidpi
   --fps "$LAN_FPS"

@@ -28,6 +28,8 @@ SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SELF_DIR/.." && pwd)"
 APP_DIR="${APP_DIR:-/Applications}"
 BUNDLE_PREFIX="${BUNDLE_PREFIX:-io.github.surakth}"
+IDENTITY="${CODESIGN_IDENTITY:--}"
+if [ "$IDENTITY" = "-" ] || [ "$IDENTITY" = "macrdp-dev" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
 TMP_PARENT=""
 STAGE_DIR=""
 trap 'rm -rf "${TMP_PARENT:-}" "${STAGE_DIR:-}"' EXIT
@@ -83,7 +85,8 @@ if [ -z "$SRC" ]; then
     ( cd "$REPO_ROOT" && cargo build --release --manifest-path ifd-handler/Cargo.toml )
     DY="$REPO_ROOT/ifd-handler/target/release/libifd_macrdp.dylib"
     [ -f "$DY" ] || { echo "build failed: $DY missing" >&2; exit 1; }
-    VERSION="$(grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)"
+    VERSION="$("$REPO_ROOT/scripts/app-version.sh" --short)"
+    [ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
     SRC="$REPO_ROOT/target/ifd-macrdp.bundle"
     rm -rf "$SRC"; mkdir -p "$SRC/Contents/MacOS"
     python3 - "$REPO_ROOT/packaging/ifd-Info.plist" "$SRC/Contents/Info.plist" \
@@ -98,7 +101,9 @@ with open(sys.argv[2], 'wb') as f:
     plistlib.dump(pl, f)
 PYPLIST
     cp "$DY" "$SRC/Contents/MacOS/libifd_macrdp.dylib"
-    codesign -s - --force "$SRC/Contents/MacOS/libifd_macrdp.dylib" "$SRC"
+    codesign --force --options runtime "$TS" -s "$IDENTITY" "$SRC/Contents/MacOS/libifd_macrdp.dylib"
+    codesign --force --options runtime "$TS" -s "$IDENTITY" "$SRC"
+    codesign --verify --deep --strict "$SRC"
 fi
 echo "==> Source bundle: $SRC"
 
@@ -134,7 +139,9 @@ if [ -n "${IFD_VID:-}" ] || [ -n "${IFD_PID:-}" ]; then
     PL="$SRC_PATCHED/Contents/Info.plist"
     [ -n "${IFD_VID:-}" ] && /usr/libexec/PlistBuddy -c "Set :ifdVendorID:0 ${IFD_VID}" "$PL"
     [ -n "${IFD_PID:-}" ] && /usr/libexec/PlistBuddy -c "Set :ifdProductID:0 ${IFD_PID}" "$PL"
-    codesign -s - --force "$SRC_PATCHED/Contents/MacOS/libifd_macrdp.dylib" "$SRC_PATCHED"
+    codesign --force --options runtime "$TS" -s "$IDENTITY" "$SRC_PATCHED/Contents/MacOS/libifd_macrdp.dylib"
+    codesign --force --options runtime "$TS" -s "$IDENTITY" "$SRC_PATCHED"
+    codesign --verify --deep --strict "$SRC_PATCHED"
     SRC="$SRC_PATCHED"
     echo "==> USB trigger rebound: VID=${IFD_VID:-(unchanged)} PID=${IFD_PID:-(unchanged)}"
 fi
@@ -151,30 +158,48 @@ if [ -z "${IFD_VID:-}" ] && [ -z "${IFD_PID:-}" ]; then
         | sed 's/^[[:space:]]*/      /' | head -40 || true
 fi
 
-# 4. Stage the bundle into /tmp first. The repo / app may live under ~/Documents
-#    (or another TCC-protected location), and the root `cp` spawned by osascript
-#    can't read those — it would silently create an empty bundle. /tmp is always
-#    readable by root with no TCC gate.
+# 4. Verify signature and stage into /tmp as a tar archive with a SHA-256
+#    digest. The repo / app may live under ~/Documents (TCC-protected), so we
+#    stage in /tmp for root to read, and root copies into a private root-owned
+#    0700 dir and verifies the SHA-256 + signature before installing (closes
+#    unprivileged-to-root /tmp TOCTOU).
+codesign --verify --deep --strict "$SRC" || {
+    echo "ERROR: source bundle failed codesign verification: $SRC" >&2
+    exit 1
+}
 STAGE_DIR="$(mktemp -d /tmp/macrdp-ifd-stage.XXXXXX)"
 STAGED="$STAGE_DIR/ifd-macrdp.bundle"
 cp -R "$SRC" "$STAGED"
 xattr -cr "$STAGED" 2>/dev/null || true
+codesign --verify --deep --strict "$STAGED" || {
+    echo "ERROR: staged bundle failed codesign verification" >&2
+    exit 1
+}
+TAR_PATH="$STAGE_DIR/ifd.tar"
+COPYFILE_DISABLE=1 tar -cf "$TAR_PATH" -C "$STAGE_DIR" ifd-macrdp.bundle
+EXPECTED_SHA="$(shasum -a 256 "$TAR_PATH" | awk '{print $1}')"
+[[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || {
+    echo "ERROR: failed to compute SHA-256 of staged archive" >&2
+    exit 1
+}
 # Root-owned server identity is independent of /dev/console (which changes on
-# lock/logout). Keep it outside the signed bundle so its signature stays intact.
+# lock/logout). Keep it outside the signed bundle so its signature stays intact,
+# and pass the numeric UID directly via osascript argv instead of a /tmp file.
 SERVER_UID="${SUDO_UID:-$(id -u)}"
 [[ "$SERVER_UID" =~ ^[0-9]+$ ]] || { echo "Invalid server UID" >&2; exit 1; }
-printf '%s\n' "$SERVER_UID" > "$STAGE_DIR/server-uid"
 
-# 5. Install (privileged): copy in, fix ownership, restart slotd. All dynamic
-#    paths are passed via osascript argv + quoted form of (no string injection).
+# 5. Install (privileged): copy tar into root-owned 0700 dir, verify SHA-256 and
+#    signature, install atomically, write root-owned ifd-server.uid, restart slotd.
 echo "==> Installing to $DEST (admin required)"
-/usr/bin/osascript - "$DRIVERS" "$STAGED" "$DEST" "$STAGE_DIR/server-uid" <<'OSA' >/dev/null
+/usr/bin/osascript - "$DRIVERS" "$TAR_PATH" "$DEST" "$EXPECTED_SHA" "$SERVER_UID" <<'OSA' >/dev/null
 on run argv
     set driversDir to item 1 of argv
-    set stagedPath to item 2 of argv
+    set tarPath to item 2 of argv
     set destPath to item 3 of argv
-    set uidFile to item 4 of argv
-    set cmd to "mkdir -p " & quoted form of driversDir & " && rm -rf " & quoted form of destPath & " && cp -R " & quoted form of stagedPath & " " & quoted form of destPath & " && chown -R root:wheel " & quoted form of destPath & " && mkdir -p '/Library/Application Support/macrdp' && chown root:wheel '/Library/Application Support/macrdp' && chmod 755 '/Library/Application Support/macrdp' && rm -f '/Library/Application Support/macrdp/ifd-server.uid' && cp " & quoted form of uidFile & " '/Library/Application Support/macrdp/ifd-server.uid' && chown root:wheel '/Library/Application Support/macrdp/ifd-server.uid' && chmod 644 '/Library/Application Support/macrdp/ifd-server.uid' && (launchctl kill SIGKILL system/com.apple.ifdreader 2>/dev/null || launchctl kickstart -k system/com.apple.ifdreader 2>/dev/null || true)"
+    set expectedSha to item 4 of argv
+    set serverUid to item 5 of argv
+    set newDest to destPath & ".new"
+    set cmd to "set -eu; RTMP=\"$(mktemp -d /var/root/macrdp-ifd-install.XXXXXX)\"; trap 'rm -rf \"$RTMP\"' EXIT; chmod 700 \"$RTMP\"; cp " & quoted form of tarPath & " \"$RTMP/ifd.tar\"; ACTUAL=\"$(shasum -a 256 \"$RTMP/ifd.tar\" | awk '{print $1}')\"; [ \"$ACTUAL\" = " & quoted form of expectedSha & " ] || { echo 'SHA-256 mismatch on staged IFD bundle' >&2; exit 1; }; tar -xf \"$RTMP/ifd.tar\" -C \"$RTMP\"; codesign --verify --deep --strict \"$RTMP/ifd-macrdp.bundle\"; chown -R root:wheel \"$RTMP/ifd-macrdp.bundle\"; mkdir -p " & quoted form of driversDir & "; rm -rf " & quoted form of newDest & "; mv \"$RTMP/ifd-macrdp.bundle\" " & quoted form of newDest & "; rm -rf " & quoted form of destPath & "; mv " & quoted form of newDest & " " & quoted form of destPath & "; mkdir -p '/Library/Application Support/macrdp'; chown root:wheel '/Library/Application Support/macrdp'; chmod 755 '/Library/Application Support/macrdp'; printf '%s\\n' " & quoted form of serverUid & " > '/Library/Application Support/macrdp/ifd-server.uid.tmp'; chown root:wheel '/Library/Application Support/macrdp/ifd-server.uid.tmp'; chmod 644 '/Library/Application Support/macrdp/ifd-server.uid.tmp'; mv -f '/Library/Application Support/macrdp/ifd-server.uid.tmp' '/Library/Application Support/macrdp/ifd-server.uid'; (launchctl kill SIGKILL system/com.apple.ifdreader 2>/dev/null || launchctl kickstart -k system/com.apple.ifdreader 2>/dev/null || true)"
     do shell script cmd with administrator privileges
 end run
 OSA

@@ -25,7 +25,10 @@ mod surface;
 /// redirected, and off macOS.
 pub fn shutdown_cleanup() {
     #[cfg(target_os = "macos")]
-    surface::shutdown_cleanup();
+    {
+        surface::shutdown_cleanup();
+        smartcard::shutdown_cleanup();
+    }
 }
 
 /// Reap RDPDR NFS-mount leftovers from a PRIOR macrdp process that died

@@ -37,8 +37,8 @@ CAMERA_ID="$CONTROLLER_ID.camera"
 IDENTITY="${CODESIGN_IDENTITY:--}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/target}"
 
-VERSION="$(grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)"
-[ -n "$VERSION" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+VERSION="$("$REPO_ROOT/scripts/app-version.sh" --short)"
+[ -n "$VERSION" ] || { echo "could not read version via scripts/app-version.sh" >&2; exit 1; }
 
 # Team ID: explicit, else parse from the signing identity's cert (…(TEAMID)).
 if [ -z "${TEAM_ID:-}" ] && [ "$IDENTITY" != "-" ]; then
@@ -119,11 +119,11 @@ elif [ "$IDENTITY" != "-" ]; then
 fi
 
 # 3. Sign: executable (with entitlements + runtime), then the bundle.
-if [ "$IDENTITY" = "-" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
+if [ "$IDENTITY" = "-" ] || [ "$IDENTITY" = "macrdp-dev" ]; then TS="--timestamp=none"; else TS="--timestamp"; fi
 echo "==> codesign (hardened runtime, entitlements)"
 codesign --force --options runtime $TS --entitlements "$ENT" -s "$IDENTITY" "$EXT/Contents/MacOS/macrdpcamera"
 codesign --force --options runtime $TS --entitlements "$ENT" -s "$IDENTITY" "$EXT"
-codesign --verify --strict "$EXT"
+codesign --verify --deep --strict "$EXT"
 echo
 echo "Built: $EXT"
 codesign -dv --entitlements - "$EXT" 2>&1 | sed 's/^/    /' | head -20

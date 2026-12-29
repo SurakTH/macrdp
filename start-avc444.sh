@@ -12,6 +12,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/ensure-release.sh"
 ensure_macrdp_release "$DIR"
 
+resolve_macrdp_bind_args "$@"
+
 AVC444_FPS="${MACRDP_AVC444_FPS:-10}"
 AVC444_BITRATE="${MACRDP_AVC444_BITRATE:-60}"
 # Stability is the point of this preset. Set MACRDP_AVC444_ALL_INTRA=0 only
@@ -27,7 +29,7 @@ echo "WARNING: AVC444 is diagnostics-only; tested mstsc clients still show sever
 # carries two large H.264 pictures, and reliable in-order delivery is the most
 # stable default. Users can still append --enable-udp-multitransport explicitly.
 exec "$DIR/target/release/macrdp" \
-  --bind 0.0.0.0:3390 \
+  ${MACRDP_BIND_ARGS[@]+"${MACRDP_BIND_ARGS[@]}"} \
   --enable-h264 \
   --avc444 \
   --hidpi \

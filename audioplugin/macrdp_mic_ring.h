@@ -53,7 +53,7 @@
 // header's sizes for indexing — it validates them against the #defines above and
 // then indexes with the compile-time constants.
 typedef struct {
-    uint32_t magic;         // MACRDP_MIC_MAGIC while a session is live, else 0
+    _Atomic uint32_t magic; // MACRDP_MIC_MAGIC while a session is live, else 0
     uint32_t version;       // MACRDP_MIC_VERSION
     uint32_t sample_rate;   // MACRDP_MIC_SAMPLE_RATE
     uint32_t channels;      // MACRDP_MIC_CHANNELS

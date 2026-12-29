@@ -82,8 +82,23 @@ pub fn status_path(dir: &Path) -> PathBuf {
 /// Record `failure` for the controller. Best effort: a write error is logged by
 /// the caller's context and never stops the park.
 pub fn write(dir: &Path, failure: Failure, username: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
     std::fs::create_dir_all(dir)?;
-    std::fs::write(status_path(dir), status_contents(failure, username))
+    let path = status_path(dir);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(status_contents(failure, username).as_bytes())
 }
 
 /// Remove a stale status file after a successful check. A missing file is fine.

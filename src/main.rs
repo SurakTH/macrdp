@@ -172,6 +172,7 @@ fn primary_screen_geometry() -> ((f64, f64), (f64, f64)) {
 async fn ensure_screen_recording_access() -> Result<()> {
     use core_graphics::access::ScreenCaptureAccess;
     let tcc = ScreenCaptureAccess;
+    let permission_process = std::process::id();
     if !tcc.preflight() {
         // Request once. Checking again does not open another dialog.
         let granted = tcc.request();
@@ -179,19 +180,27 @@ async fn ensure_screen_recording_access() -> Result<()> {
             for _ in 0..3 {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 if tcc.preflight() {
-                    info!("Screen Recording permission already granted");
+                    info!(
+                        permission_process,
+                        "Screen Recording permission already granted"
+                    );
                     return Ok(());
                 }
             }
 
             warn!(
+                permission_process,
                 "Screen Recording permission NOT granted. Enable it for S MacRDP.app in \
                  System Settings → Privacy & Security, then restart macrdp."
             );
             if has_accessibility_access() {
-                info!("Accessibility permission already granted");
+                info!(
+                    permission_process,
+                    "Accessibility permission already granted"
+                );
             } else {
                 warn!(
+                    permission_process,
                     "Accessibility permission NOT granted. macrdp will appear in \
                      System Settings → Privacy & Security → Accessibility. Enable \
                      it, then RESTART macrdp."
@@ -206,7 +215,10 @@ async fn ensure_screen_recording_access() -> Result<()> {
             anyhow::bail!("Screen Recording permission is required");
         }
     }
-    info!("Screen Recording permission already granted");
+    info!(
+        permission_process,
+        "Screen Recording permission already granted"
+    );
     Ok(())
 }
 
@@ -477,9 +489,9 @@ struct Args {
     #[arg(long)]
     auto_unlock: bool,
 
-    /// Expose a loopback (127.0.0.1) read-only live-telemetry endpoint for the
-    /// menu-bar controller's Status pane (bitrate/RTT/fps). Default off. No disk
-    /// writes. macOS-only concern but cross-platform code.
+    /// Expose an owner-only (`0600` `AF_UNIX`) read-only live-telemetry socket
+    /// for the menu-bar controller's Status/Performance panes (bitrate/RTT/fps).
+    /// Default off. No disk writes. macOS-only concern but cross-platform code.
     #[arg(long)]
     stats_endpoint: bool,
 
@@ -1171,11 +1183,42 @@ fn private_helper_ipc_dir() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn cleanup_helper_ipc_dir() {
+pub(crate) fn cleanup_helper_ipc_dir() {
     let pid = std::process::id();
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("macrdp-ipc-{pid}")));
     let uid = unsafe { libc::geteuid() };
     let _ = std::fs::remove_dir_all(format!("/tmp/macrdp-ipc-{uid}-{pid}"));
+}
+
+/// Reap stale `macrdp-ipc-<pid>` helper socket directories left behind by a
+/// prior macrdp process that died uncleanly (SIGKILL / crash / watchdog exit).
+#[cfg(target_os = "macos")]
+fn reap_stale_helper_ipc_dirs() {
+    let my_pid = std::process::id() as i32;
+    crate::reaper::for_each_stale(
+        &std::env::temp_dir(),
+        "macrdp-ipc-",
+        true,
+        my_pid,
+        &crate::reaper::process_is_alive,
+        &mut |dir| {
+            let _ = std::fs::remove_dir_all(dir);
+            info!(stale_dir = ?dir, "reaped helper IPC dir from a dead prior macrdp process");
+        },
+    );
+    let uid = unsafe { libc::geteuid() };
+    let tmp_prefix = format!("macrdp-ipc-{uid}-");
+    crate::reaper::for_each_stale(
+        Path::new("/tmp"),
+        &tmp_prefix,
+        true,
+        my_pid,
+        &crate::reaper::process_is_alive,
+        &mut |dir| {
+            let _ = std::fs::remove_dir_all(dir);
+            info!(stale_dir = ?dir, "reaped fallback helper IPC dir from a dead prior macrdp process");
+        },
+    );
 }
 
 /// Spawn the shield helper. Unlike the HUD helper (cosmetic, so a miss is a
@@ -1577,6 +1620,31 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     // The submission budget is shared across every call for this lock (see
     // AUTO_UNLOCK_SUBMISSIONS's docs) — if an earlier call already spent it,
     // don't even wake/type; there is nothing left to safely submit with.
+    // Serialize concurrent reconnect edges: `attempt_auto_unlock` sleeps several
+    // seconds while typing and polling Return, so an overlapping trigger would
+    // interleave synthetic keystrokes and corrupt the password / burn attempts.
+    static AUTO_UNLOCK_IN_FLIGHT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if AUTO_UNLOCK_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        warn!("auto-unlock: another unlock attempt is already in flight — skipping duplicate");
+        return AutoUnlockOutcome::SkippedUnsafe;
+    }
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            AUTO_UNLOCK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _in_flight_guard = InFlightGuard;
+
     if AUTO_UNLOCK_SUBMISSIONS.load(std::sync::atomic::Ordering::SeqCst)
         >= AUTO_UNLOCK_MAX_SUBMISSIONS
     {
@@ -1656,9 +1724,10 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
     // sources, as live-tested; the lock screen ignores the doubled tap that
     // `input.rs::post_flags_changed` now avoids for apps.
     const VK_SHIFT: u16 = 0x38;
-    let post_flags = |flags: CGEventFlags| {
+    const VK_OPTION: u16 = 0x3A;
+    let post_flags = |vk: u16, flags: CGEventFlags| {
         for src in [&source, &source_hid] {
-            if let Ok(ev) = CGEvent::new_keyboard_event(src.clone(), VK_SHIFT, true) {
+            if let Ok(ev) = CGEvent::new_keyboard_event(src.clone(), vk, true) {
                 ev.set_flags(flags);
                 ev.set_type(CGEventType::FlagsChanged);
                 ev.post(CGEventTapLocation::HID);
@@ -1683,8 +1752,8 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
             }
         }
     };
-    post_flags(CGEventFlags::CGEventFlagShift);
-    post_flags(CGEventFlags::empty());
+    post_flags(VK_SHIFT, CGEventFlags::CGEventFlagShift);
+    post_flags(VK_SHIFT, CGEventFlags::empty());
     std::thread::sleep(std::time::Duration::from_millis(250));
     if let Some(outcome) = check_still_locked() {
         return outcome;
@@ -1737,13 +1806,22 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
         let shift = shift_b != 0;
         let option = option_b != 0;
         if let Some(outcome) = check_still_locked() {
-            if shift_held || option_held {
-                post_flags(CGEventFlags::empty());
+            if shift_held {
+                post_flags(VK_SHIFT, CGEventFlags::empty());
+            }
+            if option_held {
+                post_flags(VK_OPTION, CGEventFlags::empty());
             }
             return outcome;
         }
         if shift != shift_held || option != option_held {
-            post_flags(flags_for(shift, option));
+            let target_flags = flags_for(shift, option);
+            if shift != shift_held {
+                post_flags(VK_SHIFT, target_flags);
+            }
+            if option != option_held {
+                post_flags(VK_OPTION, target_flags);
+            }
             shift_held = shift;
             option_held = option;
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -1761,8 +1839,11 @@ fn attempt_auto_unlock(password: &str) -> AutoUnlockOutcome {
         // two identical adjacent characters aren't coalesced into one.
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    if shift_held || option_held {
-        post_flags(CGEventFlags::empty());
+    if shift_held {
+        post_flags(VK_SHIFT, CGEventFlags::empty());
+    }
+    if option_held {
+        post_flags(VK_OPTION, CGEventFlags::empty());
     }
     std::thread::sleep(std::time::Duration::from_millis(150));
 
@@ -2275,6 +2356,11 @@ fn main() -> Result<()> {
     if let Some(cfg_path) = args.config.clone() {
         let (parsed, env_overrides) = args_from_config_with_env(&cfg_path)?;
         for (env_var, val) in env_overrides {
+            if val.contains('\0') {
+                return Err(anyhow!(
+                    "config key bridging {env_var} contains a NUL byte; refusing to start"
+                ));
+            }
             std::env::set_var(env_var, val);
         }
         args = parsed;
@@ -2757,15 +2843,12 @@ fn args_from_config_with_env(path: &Path) -> Result<(Args, Vec<(&'static str, St
             "LOCK_ON_DISCONNECT_DELAY_MS",
             "MACRDP_LOCK_ON_DISCONNECT_DELAY_MS",
         ),
-        // Loopback live-telemetry endpoint port (--stats-endpoint). Read via
-        // getenv() in stats::default_port(); bridged like the USB/camera knobs
-        // above so STATS_PORT can be set from config.env.
+        // Live-telemetry AF_UNIX socket path override (--stats-endpoint).
         ("PREFER_HEVC", "MACRDP_EXPERIMENTAL_HEVC"),
         ("HEVC_HIGH_SPEED", "MACRDP_HEVC_HIGH_SPEED"),
         ("H264_MAIN_PROFILE", "MACRDP_H264_MAIN_PROFILE"),
         ("RESPONSIVE_CAPTURE", "MACRDP_RESPONSIVE_CAPTURE"),
         ("STATS_SOCKET", "MACRDP_STATS_SOCKET"),
-        ("STATS_PORT", "MACRDP_STATS_PORT"),
         ("AVC444_ALL_INTRA", "MACRDP_AVC444_ALL_INTRA"),
     ] {
         if let Some(val) = cfg.get(cfg_key) {
@@ -2932,6 +3015,7 @@ async fn async_main(mut args: Args, status_dir: Option<PathBuf>) -> Result<()> {
         rdpdr::reap_stale();
         file_promise::reap_stale();
         file_promise_lazy::reap_stale();
+        reap_stale_helper_ipc_dirs();
     });
 
     // Arm the health-check watchdog on the long-lived, launchd-watched process
@@ -3155,6 +3239,17 @@ async fn async_main(mut args: Args, status_dir: Option<PathBuf>) -> Result<()> {
         std::process::exit(0);
     });
 
+    // Enforce the --skip-auth loopback restriction BEFORE entering the
+    // credential/parking loop so a misconfigured `--skip-auth --keychain` on a
+    // non-loopback `--bind` fails fast instead of parking forever.
+    if args.skip_auth && !args.bind.ip().is_loopback() {
+        return Err(anyhow!(
+            "--skip-auth refused on non-loopback bind {} — \
+             remove --skip-auth or rebind to 127.0.0.1",
+            args.bind,
+        ));
+    }
+
     // Credentials first (#266): read and check the password BEFORE any setup
     // with side effects (sleep blocker, virtual display, helper processes), so a
     // wrong password costs nothing but the check itself. Under launchd a failure
@@ -3276,15 +3371,20 @@ async fn async_main(mut args: Args, status_dir: Option<PathBuf>) -> Result<()> {
         if !args.allow_sleep {
             prevent_sleep();
         }
+        let permission_process = std::process::id();
         if !ensure_accessibility_access() {
             warn!(
+                permission_process,
                 "Accessibility permission NOT granted. macrdp will appear in \
                  System Settings → Privacy & Security → Accessibility. Enable \
                  it, then RESTART macrdp. Without it, keyboard/mouse input \
                  from RDP clients is silently dropped."
             );
         } else {
-            info!("Accessibility permission already granted");
+            info!(
+                permission_process,
+                "Accessibility permission already granted"
+            );
         }
     }
     #[cfg(not(target_os = "macos"))]

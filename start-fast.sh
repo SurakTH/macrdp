@@ -7,12 +7,14 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/scripts/ensure-release.sh"
 ensure_macrdp_release "$DIR"
 
+resolve_macrdp_bind_args "$@"
+
 # Disable blank recovery drop loop (prevents mstsc reconnect loop)
 export MACRDP_BLANK_RECOVERY=0
 
 # Run macrdp with ultra-low latency flags (60 FPS reduces mstsc input delay)
 exec "$DIR/target/release/macrdp" \
-  --bind 0.0.0.0:3390 \
+  ${MACRDP_BIND_ARGS[@]+"${MACRDP_BIND_ARGS[@]}"} \
   --enable-h264 \
   --fps 60 \
   --bitrate 50 \

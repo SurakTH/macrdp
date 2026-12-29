@@ -114,31 +114,41 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
     init(localizedName: String) {
         super.init()
-        // A STABLE device UUID (not a random one per launch): consuming apps and
-        // macOS remember the device by id, and a fresh id every launch reads as a
-        // brand-new camera. Derived once from the bundle identity.
-        let deviceID = UUID(uuidString: "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F0")!
+        // Fork-specific STABLE device + stream UUIDs so S' MacRDP Camera never
+        // collides with upstream clintcan/macrdp and apps remember the camera
+        // consistently across launches.
+        let deviceID = UUID(uuidString: "9A4E2C1D-7B3F-4E8A-9C12-5D6E7F8A9B0C")!
+        let sourceStreamID = UUID(uuidString: "9A4E2C1D-7B3F-4E8A-9C12-5D6E7F8A9B01")!
+        let sinkStreamID = UUID(uuidString: "9A4E2C1D-7B3F-4E8A-9C12-5D6E7F8A9B02")!
         device = CMIOExtensionDevice(
             localizedName: localizedName, deviceID: deviceID, legacyDeviceID: nil, source: self)
 
         let dims = CMVideoDimensions(width: kWidth, height: kHeight)
-        CMVideoFormatDescriptionCreate(
+        let descStatus = CMVideoFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
             codecType: kPixelFormat,
             width: dims.width, height: dims.height,
             extensions: nil, formatDescriptionOut: &_videoDescription)
+        guard descStatus == noErr, let videoDescription = _videoDescription else {
+            os_log(.fault, log: logger, "CMVideoFormatDescriptionCreate failed: %d", descStatus)
+            fatalError("CMVideoFormatDescriptionCreate failed: \(descStatus)")
+        }
 
         let pixelBufferAttributes: NSDictionary = [
             kCVPixelBufferWidthKey: dims.width,
             kCVPixelBufferHeightKey: dims.height,
-            kCVPixelBufferPixelFormatTypeKey: _videoDescription.mediaSubType,
+            kCVPixelBufferPixelFormatTypeKey: videoDescription.mediaSubType,
             kCVPixelBufferIOSurfacePropertiesKey: [String: Any]() as NSDictionary,
         ]
-        CVPixelBufferPoolCreate(
+        let poolStatus = CVPixelBufferPoolCreate(
             kCFAllocatorDefault, nil, pixelBufferAttributes, &_bufferPool)
+        guard poolStatus == kCVReturnSuccess, _bufferPool != nil else {
+            os_log(.fault, log: logger, "CVPixelBufferPoolCreate failed: %d", poolStatus)
+            fatalError("CVPixelBufferPoolCreate failed: \(poolStatus)")
+        }
 
         let videoStreamFormat = CMIOExtensionStreamFormat(
-            formatDescription: _videoDescription,
+            formatDescription: videoDescription,
             maxFrameDuration: CMTime(value: 1, timescale: Int32(kFrameRate)),
             minFrameDuration: CMTime(value: 1, timescale: Int32(kFrameRate)),
             validFrameDurations: nil)
@@ -146,12 +156,12 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
         _streamSource = MacrdpCameraStreamSource(
             localizedName: "macrdp Camera.Video",
-            streamID: UUID(),
+            streamID: sourceStreamID,
             streamFormat: videoStreamFormat,
             device: device)
         _streamSink = MacrdpCameraStreamSink(
             localizedName: "macrdp Camera.Video.Sink",
-            streamID: UUID(),
+            streamID: sinkStreamID,
             streamFormat: videoStreamFormat,
             device: device)
         do {
@@ -325,7 +335,11 @@ final class MacrdpCameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
                 self._streamSink.stream.notifyScheduledOutputChanged(
                     CMIOExtensionScheduledOutput(
                         sequenceNumber: seq, hostTimeInNanoseconds: hostNs))
-                self.consumeBuffer(client, generation: generation, consecutiveErrors: 0)
+                // Re-arm asynchronously on `_timerQueue` so synchronous CMIO
+                // callbacks on a ready queue can never recurse unboundedly.
+                self._timerQueue.async { [weak self] in
+                    self?.consumeBuffer(client, generation: generation, consecutiveErrors: 0)
+                }
                 return
             }
 
@@ -553,8 +567,14 @@ final class MacrdpCameraStreamSink: NSObject, CMIOExtensionStreamSource {
             .default, log: logger, "sink authorizedToStartStream: signingID=%{public}@ pid=%d",
             client.signingID ?? "nil", client.pid)
         _clientLock.lock()
+        defer { _clientLock.unlock() }
+        // Only allow one active sink producer at a time so a second client
+        // cannot overwrite `_client` and desynchronize the consume loop.
+        if let existing = _client, existing != client {
+            os_log(.default, log: logger, "sink rejecting concurrent second producer pid=%d", client.pid)
+            return false
+        }
         _client = client
-        _clientLock.unlock()
         return true
     }
 

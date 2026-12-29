@@ -18,7 +18,7 @@
     <key>CFBundleExecutable</key>
     <string>macrdp-mic</string>
     <key>CFBundleIdentifier</key>
-    <string>com.clintcan.macrdp.mic</string>
+    <string>__BUNDLE_ID__</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -26,7 +26,7 @@
     <key>CFBundlePackageType</key>
     <string>BNDL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>__VERSION__</string>
     <key>CFBundleVersion</key>
     <string>__BUILD__</string>
     <key>CFPlugInFactories</key>

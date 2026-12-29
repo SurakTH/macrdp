@@ -62,8 +62,9 @@ ensure_macrdp_release() {
       return 1
     fi
     if command -v codesign >/dev/null 2>&1; then
-      # Normalize Cargo's linker signature so macOS TCC permissions remain
-      # associated with a stable executable identity across rebuilds.
+      # Apply a consistent ad-hoc signature for this build. Full TCC grant
+      # persistence across rebuilds requires a persistent signing certificate
+      # (Developer ID or local "macrdp-dev" via packaging/make-app.sh).
       if ! codesign -s - --force "$binary"; then
         echo "macrdp: release code signing failed" >&2
         return 1
@@ -74,5 +75,44 @@ ensure_macrdp_release() {
   if [[ ! -x "$binary" ]]; then
     echo "macrdp: build completed but $binary was not created" >&2
     return 1
+  fi
+}
+
+# Resolve default --bind argument for preset launchers unless the caller already
+# supplied --bind / --bind=.... Defaults to loopback (127.0.0.1:3390) to match
+# macrdp's secure-by-default CLI; pass `--bind 0.0.0.0:3390` or set
+# `MACRDP_BIND=0.0.0.0:3390` to listen on the LAN.
+resolve_macrdp_bind_args() {
+  MACRDP_BIND_ARGS=()
+  local has_bind=0
+  local has_allow_ip=0
+  local resolved_bind="${MACRDP_BIND:-127.0.0.1:3390}"
+  local arg
+  local prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--bind" ]]; then
+      resolved_bind="$arg"
+      prev=""
+      continue
+    fi
+    case "$arg" in
+      --bind)
+        has_bind=1
+        prev="--bind"
+        ;;
+      --bind=*)
+        has_bind=1
+        resolved_bind="${arg#--bind=}"
+        ;;
+      --allow-ip|--allow-ip=*)
+        has_allow_ip=1
+        ;;
+    esac
+  done
+  if (( ! has_bind )); then
+    MACRDP_BIND_ARGS=(--bind "$resolved_bind")
+  fi
+  if [[ "$resolved_bind" == 0.0.0.0:* || "$resolved_bind" == "[::]:"* || "$resolved_bind" == ":::"* ]] && (( ! has_allow_ip )); then
+    echo "macrdp: binding to all interfaces ($resolved_bind) without --allow-ip; restrict to LAN/VPN or pass --allow-ip" >&2
   fi
 }

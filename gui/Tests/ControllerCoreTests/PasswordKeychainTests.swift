@@ -70,4 +70,44 @@ final class PasswordKeychainTests: XCTestCase {
         })
         XCTAssertEqual(status, errSecInteractionNotAllowed)
     }
+
+    func testReplaceACLRollsBackSecretWhenReaddWithUpdatedACLFails() {
+        var addCalls = 0
+        var sawRollback = false
+        var deleted = false
+        let status = PasswordKeychain.save(
+            account: "test-account",
+            password: "secret-value",
+            replaceACL: true,
+            includeSelfInACL: false,
+            add: { attributes in
+                addCalls += 1
+                let values = attributes as NSDictionary
+                switch addCalls {
+                case 1:
+                    return errSecDuplicateItem
+                case 2:
+                    XCTAssertNotNil(values[kSecAttrAccess])
+                    return errSecInternalError
+                case 3:
+                    XCTAssertNil(values[kSecAttrAccess], "Rollback should restore secret without failing ACL")
+                    XCTAssertEqual(values[kSecValueData] as? Data, Data("secret-value".utf8))
+                    sawRollback = true
+                    return errSecSuccess
+                default:
+                    XCTFail("Unexpected add call \(addCalls)")
+                    return errSecInternalError
+                }
+            },
+            update: { _, _ in errSecSuccess },
+            delete: { _ in
+                deleted = true
+                return errSecSuccess
+            }
+        )
+        XCTAssertTrue(deleted)
+        XCTAssertTrue(sawRollback)
+        XCTAssertEqual(addCalls, 3)
+        XCTAssertEqual(status, errSecInternalError)
+    }
 }

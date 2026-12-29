@@ -24,7 +24,37 @@ enum UpdateCheckError: LocalizedError, Equatable {
     }
 }
 
+private final class GitHubUpdateSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Reject non-HTTPS or cross-host redirects outside api.github.com.
+        guard let url = request.url,
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "api.github.com" else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 struct UpdateChecker {
+    private static let maxResponseBytes = 256 * 1024
+    private static let delegate = GitHubUpdateSessionDelegate()
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 15
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }()
+
     static func checkLatestRelease(
         comparison: VersionComparison,
         completion: @escaping (Result<ReleaseUpdateStatus, UpdateCheckError>) -> Void
@@ -37,14 +67,15 @@ struct UpdateChecker {
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("S-MacRDP-Controller/\(comparison.controller.displayVersion)", forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        session.dataTask(with: request) { data, response, error in
             let result: Result<ReleaseUpdateStatus, UpdateCheckError>
             if let error {
                 result = .failure(.network(error.localizedDescription))
             } else if let http = response as? HTTPURLResponse {
                 switch http.statusCode {
                 case 200:
-                    if let data, let release = LatestReleaseInfo.parseGitHubReleaseJSON(data) {
+                    if let data, data.count <= maxResponseBytes,
+                       let release = LatestReleaseInfo.parseGitHubReleaseJSON(data) {
                         result = .success(ReleaseUpdateStatus.evaluate(comparison: comparison, latest: release))
                     } else {
                         result = .failure(.invalidResponse)

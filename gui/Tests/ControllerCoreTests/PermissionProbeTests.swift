@@ -34,6 +34,41 @@ final class PermissionProbeTests: XCTestCase {
         XCTAssertEqual(empty.source, .unavailable)
     }
 
+    func testParseFromLogScopesToRunningPIDWhenTaggedAndFallsBackWhenUntagged() {
+        let taggedLines = [
+            "WARN macrdp: Screen Recording permission NOT granted. permission_process=100",
+            "WARN macrdp: Accessibility permission NOT granted. permission_process=100",
+            "INFO macrdp: Screen Recording permission already granted permission_process=200",
+            "INFO macrdp: Accessibility permission already granted permission_process=200",
+        ]
+        let pid200 = PermissionProbeParser.parseFromLog(taggedLines, pid: 200)
+        XCTAssertEqual(pid200.screenRecording, true)
+        XCTAssertEqual(pid200.accessibility, true)
+        XCTAssertEqual(pid200.source, .serverLog)
+
+        let pid100 = PermissionProbeParser.parseFromLog(taggedLines, pid: 100)
+        XCTAssertEqual(pid100.screenRecording, false)
+        XCTAssertEqual(pid100.accessibility, false)
+
+        // Unknown newer PID must not inherit stale PID 100/200 results.
+        let pid300 = PermissionProbeParser.parseFromLog(taggedLines, pid: 300)
+        XCTAssertNil(pid300.screenRecording)
+        XCTAssertNil(pid300.accessibility)
+        XCTAssertEqual(pid300.source, .unavailable)
+
+        // Prefix collision check: pid 10 must not match permission_process=100.
+        let pid10 = PermissionProbeParser.parseFromLog(taggedLines, pid: 10)
+        XCTAssertEqual(pid10.source, .unavailable)
+
+        // Legacy untagged log still parses when pid is passed.
+        let legacyLines = [
+            "INFO macrdp: Screen Recording permission already granted",
+        ]
+        let legacy = PermissionProbeParser.parseFromLog(legacyLines, pid: 400)
+        XCTAssertEqual(legacy.screenRecording, true)
+        XCTAssertEqual(legacy.source, .serverLog)
+    }
+
     func testNeedsRestartToApplyOnlyTriggersWhenRunningServerMissedScreenRecording() {
         let liveGranted = PermissionCheckResult(
             screenRecording: true, accessibility: true, source: .liveProbe
