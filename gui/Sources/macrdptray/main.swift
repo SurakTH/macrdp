@@ -517,7 +517,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
     /// check to S MacRDP.app itself without showing a Dock icon or permission
     /// prompt. Falls back to scanning the server log on older server builds.
     func probePermissions(runningPID: Int? = nil) -> PermissionCheckResult {
-        if let serverApp = locateServerApp(),
+        if let serverApp = locateServerApp(bypassSignatureCache: true),
            let live = runLivePermissionProbe(serverApp: serverApp) {
             return live
         }
