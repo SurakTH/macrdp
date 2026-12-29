@@ -2165,6 +2165,24 @@ impl GraphicsPipelineServer {
         //
         // Observed: macOS Windows App and mstsc on Windows 11 both initiate
         // this sequence. MS-RDPEGFX does not document the recovery flow
+        // Parse and validate client raw caps FIRST — before clearing any live
+        // surface/frame state on a mid-session re-advertise — so a malformed
+        // CapabilitiesAdvertise PDU cannot wedge an active video session.
+        // Silently skip unknown versions for negotiation purposes (the raw form
+        // is still observable in `pdu`), but abort on parse failures for known
+        // versions instead of negotiating as if the client never advertised them.
+        let mut parsed_client_caps = Vec::with_capacity(pdu.0.len());
+        for raw in &pdu.0 {
+            match raw.parsed() {
+                Ok(Some(cap)) => parsed_client_caps.push(cap),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(error = ?e, "Received malformed client capability set; aborting capability negotiation");
+                    return;
+                }
+            }
+        }
+
         // explicitly, but the empirical pattern is CapsAdvertise ->
         // CacheImportOffer -> expect server to emit CapsConfirm +
         // ResetGraphics + CreateSurface(id=0) + MapSurfaceToOutput + IDR.
@@ -2181,24 +2199,15 @@ impl GraphicsPipelineServer {
 
         self.handler.capabilities_advertise(&pdu);
         let mut server_caps = self.handler.preferred_capabilities();
-        if self.handler.enable_hevc420() { server_caps.push(CapabilitySet::Hevc420V112); }
-
-        // Parse client raw caps into typed. Silently skip unknown versions for
-        // negotiation purposes (the raw form is still observable in `pdu`), but
-        // treat parse failures for known versions as malformed input instead of
-        // negotiating as if the client never advertised them.
-        let mut client_caps = Vec::with_capacity(pdu.0.len());
-        for raw in &pdu.0 {
-            match raw.parsed() {
-                Ok(Some(CapabilitySet::Hevc420V112)) if !self.handler.enable_hevc420() => {}
-                Ok(Some(cap)) => client_caps.push(cap),
-                Ok(None) => {}
-                Err(e) => {
-                    warn!(error = ?e, "Received malformed client capability set; aborting capability negotiation");
-                    return;
-                }
-            }
+        let allow_hevc = self.handler.enable_hevc420();
+        if allow_hevc {
+            server_caps.push(CapabilitySet::Hevc420V112);
         }
+
+        let client_caps: Vec<CapabilitySet> = parsed_client_caps
+            .into_iter()
+            .filter(|cap| allow_hevc || !matches!(cap, CapabilitySet::Hevc420V112))
+            .collect();
 
         // When no version overlaps with server preferences, confirm the client's
         // highest-priority capability to avoid confirming a version the client
@@ -2763,5 +2772,40 @@ mod tests {
             tracker.begin_frame(ts);
         }
         assert!(tracker.in_flight() as usize <= MAX_TRACKED_UNACKNOWLEDGED);
+    }
+
+    #[test]
+    fn mid_session_malformed_caps_advertise_preserves_existing_surfaces() {
+        use crate::pdu::{CapabilityVersion, RawCapabilitySet};
+
+        struct NoopHandler;
+        impl GraphicsPipelineHandler for NoopHandler {
+            fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+            fn on_ready(&mut self, _negotiated: &CapabilitySet) {}
+        }
+
+        let mut server = GraphicsPipelineServer::new(Box::new(NoopHandler));
+        // Complete initial valid negotiation and create a surface.
+        let valid_pdu = CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::empty(),
+        }]);
+        server.handle_capabilities_advertise(valid_pdu);
+        assert_eq!(server.state, ServerState::Ready);
+        let sid = server.create_surface(640, 480).expect("create surface");
+        assert!(server.surfaces.get(sid).is_some());
+
+        // Send a malformed mid-session V10 capset (empty body — invalid).
+        let bad_pdu = CapabilitiesAdvertisePdu(vec![RawCapabilitySet::new(
+            CapabilityVersion::V10,
+            Vec::new(),
+        )]);
+        server.handle_capabilities_advertise(bad_pdu);
+
+        // Existing surface and Ready state must remain intact.
+        assert_eq!(server.state, ServerState::Ready);
+        assert!(
+            server.surfaces.get(sid).is_some(),
+            "malformed re-advertise must not wipe live surfaces"
+        );
     }
 }

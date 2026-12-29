@@ -14,7 +14,8 @@
 //! [`FecFlags`]: crate::pdu::FecFlags
 
 use ironrdp_core::{
-    decode_cursor, encode_cursor, ensure_size, DecodeResult, EncodeResult, ReadCursor, WriteCursor,
+    decode_cursor, encode_cursor, ensure_size, DecodeResult, Encode, EncodeResult, ReadCursor,
+    WriteCursor,
 };
 
 use crate::pdu::{
@@ -161,8 +162,11 @@ impl Datagram {
     }
 
     pub fn encode(&self) -> EncodeResult<Vec<u8>> {
-        // Worst-case size; the cursor encoder only writes what's present.
-        let cap = 8 + 8 + 8 + 4 + 32 + 36 + self.source.as_ref().map_or(0, |s| s.payload.len());
+        // Compute exact worst-case size including variable-length ACK vectors
+        // so large receive windows never fail with NotEnoughBytes.
+        let ack_len = self.ack_vector.as_ref().map_or(0, Encode::size);
+        let payload_len = self.source.as_ref().map_or(0, |s| s.payload.len());
+        let cap = 8 + 8 + 8 + ack_len + 32 + 36 + payload_len;
         let mut buf = vec![0u8; cap];
         let written = {
             let mut cursor = WriteCursor::new(&mut buf);
@@ -493,5 +497,25 @@ mod tests {
             ex.cookie_hash.is_some(),
             "V3 carries the SHA-256 cookie hash"
         );
+    }
+
+    #[test]
+    fn encode_large_ack_vector_does_not_overflow_capacity() {
+        use crate::pdu::{AckVectorElement, VectorElementState};
+        // > 80 elements exceeds the old hardcoded 4-byte ack_vector allowance.
+        let elements: Vec<AckVectorElement> = (0..120)
+            .map(|i| AckVectorElement {
+                state: if i % 2 == 0 {
+                    VectorElementState::Received
+                } else {
+                    VectorElementState::NotYetReceived
+                },
+                run_length: 1,
+            })
+            .collect();
+        let dg = Datagram::ack(10, 256, AckVectorHeader { elements });
+        let bytes = dg.encode().expect("large ack vector must encode cleanly");
+        let decoded = Datagram::decode(&bytes).expect("round-trip decode");
+        assert_eq!(decoded.ack_vector.unwrap().elements.len(), 120);
     }
 }

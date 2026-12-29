@@ -321,7 +321,7 @@ fn open_private_log(path: &Path, truncate: bool) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts.open(path)?;
     #[cfg(unix)]

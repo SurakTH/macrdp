@@ -203,6 +203,10 @@ fn acks_our_isn(ack: u32, isn: u32, send_next: u32) -> bool {
     seq_leq(isn, ack) && ack != send_next && seq_leq(ack, send_next)
 }
 
+/// Hard cap on buffered outbound bytes awaiting window space so a stalled peer
+/// advertising a tiny receive window cannot grow `out_queue` unboundedly.
+const MAX_OUT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
 impl RdpeudpState {
     pub fn new(role: Role, cfg: Config) -> Self {
         Self {
@@ -264,7 +268,11 @@ impl RdpeudpState {
 
     /// Queue application bytes for reliable delivery, then pump.
     pub fn enqueue(&mut self, now_ms: u64, data: &[u8]) -> StepOutput {
-        self.out_queue.extend(data.iter().copied());
+        let room = MAX_OUT_QUEUE_BYTES.saturating_sub(self.out_queue.len());
+        if room > 0 {
+            let take = data.len().min(room);
+            self.out_queue.extend(data[..take].iter().copied());
+        }
         let mut out = StepOutput::default();
         self.pump(now_ms, &mut out);
         out
@@ -287,17 +295,21 @@ impl RdpeudpState {
         // Learn the peer's first sequence number from its SYN / SYN+ACK.
         if let Some(syn) = &dg.syn {
             self.peer_recv_window = self.peer_recv_window.max(dg.fec.recv_window).max(1);
-            self.peer_isn = syn.initial_seq;
-            // Negotiate the data-path version from the client's SYNEX (V3 = upgrade
-            // to RDPEUDP2). A SYN with no SYNEX leaves the V2 default.
-            if let Some(ex) = &dg.syn_ex {
-                self.negotiated_version = ex.udp_version;
-            }
-            if !self.have_peer_seq {
-                // The peer's SYN occupies `initial_seq`; its first source packet is
-                // `initial_seq + 1` (the SYN consumes a sequence number, like TCP).
-                self.recv_next = syn.initial_seq.wrapping_add(1);
-                self.have_peer_seq = true;
+            // Ignore SYN metadata mutations once Established so a duplicate or
+            // spoofed SYN cannot corrupt `peer_isn` or `negotiated_version`.
+            if self.state != ConnState::Established {
+                self.peer_isn = syn.initial_seq;
+                // Negotiate the data-path version from the client's SYNEX (V3 = upgrade
+                // to RDPEUDP2). A SYN with no SYNEX leaves the V2 default.
+                if let Some(ex) = &dg.syn_ex {
+                    self.negotiated_version = ex.udp_version;
+                }
+                if !self.have_peer_seq {
+                    // The peer's SYN occupies `initial_seq`; its first source packet is
+                    // `initial_seq + 1` (the SYN consumes a sequence number, like TCP).
+                    self.recv_next = syn.initial_seq.wrapping_add(1);
+                    self.have_peer_seq = true;
+                }
             }
             match self.role {
                 // Server: a (possibly duplicate) SYN — (re)send SYN+ACK. The open
@@ -319,19 +331,31 @@ impl RdpeudpState {
                 }
             }
         } else {
-            self.peer_recv_window = dg.fec.recv_window.max(1);
-            if self.state == ConnState::SynReceived {
-                // Return routability: only a peer that received our SYN+ACK knows
-                // the ISN it carried. Anything else is dropped unprocessed.
-                if !acks_our_isn(
-                    dg.fec.snd_source_ack as u32,
-                    self.cfg.initial_seq,
-                    self.send_next,
-                ) {
-                    return;
+            match self.state {
+                // Never accept non-SYN datagrams before the SYN handshake has
+                // started (return-routability guard for GHSA-hj29-c88f-pgxc).
+                ConnState::Listen | ConnState::SynSent => return,
+                ConnState::SynReceived => {
+                    // Return routability: only a peer that received our SYN+ACK knows
+                    // the ISN it carried. Anything else is dropped unprocessed.
+                    if !acks_our_isn(
+                        dg.fec.snd_source_ack as u32,
+                        self.cfg.initial_seq,
+                        self.send_next,
+                    ) {
+                        return;
+                    }
+                    self.state = ConnState::Established;
                 }
-                self.state = ConnState::Established;
+                ConnState::Established => {}
             }
+            self.peer_recv_window = dg.fec.recv_window.max(1);
+        }
+
+        // Only process ACKs and deliver source data once the handshake has
+        // completed (`Established`).
+        if self.state != ConnState::Established {
+            return;
         }
 
         // Release packets the peer has cumulatively acknowledged.
@@ -1605,5 +1629,97 @@ mod tests {
             1,
         );
         assert!(res.is_ok(), "{}", res.err().unwrap());
+    }
+
+    /// Regression test (GHSA-hj29-c88f-pgxc): a spoofed non-SYN DATA datagram
+    /// arriving while the server is still in `ConnState::Listen` must be
+    /// dropped without delivering payload or adopting peer sequence state.
+    #[test]
+    fn server_drops_non_syn_data_in_listen_state() {
+        use crate::datagram::SourcePacket;
+        use crate::pdu::{AckVectorHeader, SourcePayloadHeader};
+
+        let mut server = RdpeudpState::new(Role::Server, Config::default());
+        let data_dg = Datagram::data(
+            0,
+            64,
+            AckVectorHeader {
+                elements: Vec::new(),
+            },
+            SourcePacket {
+                header: SourcePayloadHeader {
+                    sn_coded: 0x1234,
+                    sn_source_start: 0x1234,
+                },
+                payload: b"spoofed-client-hello".to_vec(),
+            },
+        )
+        .encode()
+        .unwrap();
+        let out = server.step(10, Some(&data_dg));
+        assert!(!server.is_established());
+        assert!(
+            out.delivered.is_empty(),
+            "must not deliver unhandshook data"
+        );
+        assert!(
+            out.to_send.is_empty(),
+            "must not emit ACK for unhandshook data"
+        );
+        assert_eq!(server.recv_next(), 0);
+    }
+
+    /// A duplicate SYN arriving after the connection is Established must not
+    /// overwrite `peer_isn` or `negotiated_version`.
+    #[test]
+    fn duplicate_syn_after_established_does_not_corrupt_peer_isn() {
+        let mut client = RdpeudpState::new(
+            Role::Client,
+            Config {
+                initial_seq: 1000,
+                ..Config::default()
+            },
+        );
+        let mut server = RdpeudpState::new(
+            Role::Server,
+            Config {
+                initial_seq: 9000,
+                ..Config::default()
+            },
+        );
+        let syn = client.start(0).to_send.pop().unwrap();
+        let syn_ack = server.step(0, Some(&syn)).to_send.pop().unwrap();
+        let ack = client.step(0, Some(&syn_ack)).to_send.pop().unwrap();
+        server.step(0, Some(&ack));
+        assert!(server.is_established());
+        let orig_isn = server.peer_isn;
+        let orig_ver = server.negotiated_version();
+
+        let spoofed_syn = Datagram::syn(
+            -1,
+            64,
+            crate::pdu::SynData {
+                initial_seq: 0xDEAD_BEEF,
+                upstream_mtu: 1232,
+                downstream_mtu: 1232,
+            },
+            None,
+            None,
+        )
+        .encode()
+        .unwrap();
+        server.step(10, Some(&spoofed_syn));
+        assert_eq!(server.peer_isn, orig_isn);
+        assert_eq!(server.negotiated_version(), orig_ver);
+    }
+
+    #[test]
+    fn enqueue_caps_out_queue_size() {
+        let mut state = RdpeudpState::new(Role::Server, Config::default());
+        let chunk = vec![0x42u8; 1024 * 1024];
+        for _ in 0..8 {
+            state.enqueue(0, &chunk);
+        }
+        assert!(state.out_queue.len() <= MAX_OUT_QUEUE_BYTES);
     }
 }

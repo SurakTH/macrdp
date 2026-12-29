@@ -52,6 +52,8 @@ mod pam_impl {
     }
 
     const PAM_SUCCESS: c_int = 0;
+    // OpenPAM / macOS `/usr/include/security/pam_constants.h`: PAM_CONV_ERR = 6.
+    const PAM_CONV_ERR: c_int = 6;
     // Asks for the password (echo off). Used to know when to return the
     // stored password as the response.
     const PAM_PROMPT_ECHO_OFF: c_int = 1;
@@ -89,12 +91,12 @@ mod pam_impl {
         appdata_ptr: *mut c_void,
     ) -> c_int {
         if num_msg <= 0 || msgs.is_null() || out_resp.is_null() || appdata_ptr.is_null() {
-            return 1; // PAM_CONV_ERR
+            return PAM_CONV_ERR;
         }
         let arr = unsafe { libc::calloc(num_msg as usize, std::mem::size_of::<PamResponse>()) }
             as *mut PamResponse;
         if arr.is_null() {
-            return 1;
+            return PAM_CONV_ERR;
         }
         let pw_bytes = unsafe { &*(appdata_ptr as *const Vec<u8>) };
         for i in 0..(num_msg as isize) {
@@ -106,18 +108,20 @@ mod pam_impl {
             if style == PAM_PROMPT_ECHO_OFF {
                 let buf = unsafe { libc::malloc(pw_bytes.len()) } as *mut c_char;
                 if buf.is_null() {
-                    // Wipe and free any earlier response allocations before failing.
+                    // Wipe (volatile via zeroize) and free earlier allocations before failing.
+                    use zeroize::Zeroize as _;
                     for j in 0..i {
                         let prev = unsafe { (*arr.offset(j)).resp };
                         if !prev.is_null() {
                             unsafe {
-                                std::ptr::write_bytes(prev, 0, pw_bytes.len());
+                                std::slice::from_raw_parts_mut(prev.cast::<u8>(), pw_bytes.len())
+                                    .zeroize();
                                 libc::free(prev as *mut c_void);
                             }
                         }
                     }
                     unsafe { libc::free(arr as *mut c_void) };
-                    return 1;
+                    return PAM_CONV_ERR;
                 }
                 unsafe {
                     std::ptr::copy_nonoverlapping(

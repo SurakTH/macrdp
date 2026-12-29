@@ -219,9 +219,25 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
         if !result.is_null() {
             unsafe { CFRelease(result) };
         }
+        // Only invoke the `/usr/bin/security` fallback on ad-hoc/Homebrew
+        // builds when the default login Keychain is actually unlocked. If the
+        // Keychain is locked (common right after boot) or this binary carries
+        // a valid Developer ID signature (strict ACL intentionally omits
+        // `/usr/bin/security`), spawning `security` would pop a blocking modal
+        // dialog and defeat headless park-and-poll recovery (#266).
+        if running_binary_is_developer_signed() {
+            return Err(anyhow!(
+                "keychain entry inaccessible on Developer ID build (OSStatus {status}; re-save password in S' MacRDP Controller)"
+            ));
+        }
+        if !default_keychain_is_unlocked() {
+            return Err(anyhow!(
+                "login Keychain is locked (OSStatus {status}); waiting for Keychain unlock"
+            ));
+        }
         tracing::warn!(
             status,
-            "direct Keychain lookup denied by ACL (re-save password in S' MacRDP Controller to refresh ACL); trying /usr/bin/security fallback"
+            "direct Keychain lookup denied by ACL (re-save password in S' MacRDP Controller to refresh ACL); trying bounded /usr/bin/security fallback"
         );
         return read_password_via_security_cli(username).with_context(|| {
             format!(
@@ -276,8 +292,87 @@ pub(crate) fn read_password_from_keychain(username: &str) -> Result<Zeroizing<St
 }
 
 #[cfg(target_os = "macos")]
+fn default_keychain_is_unlocked() -> bool {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    use std::ptr;
+
+    const K_SEC_UNLOCK_STATE_STATUS: u32 = 1;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainCopyDefault(keychain: *mut CFTypeRef) -> i32;
+        fn SecKeychainGetStatus(keychain: CFTypeRef, status: *mut u32) -> i32;
+    }
+
+    unsafe {
+        let mut kc: CFTypeRef = ptr::null();
+        if SecKeychainCopyDefault(&mut kc) != 0 || kc.is_null() {
+            return false;
+        }
+        let mut st: u32 = 0;
+        let rc = SecKeychainGetStatus(kc, &mut st);
+        CFRelease(kc);
+        rc == 0 && (st & K_SEC_UNLOCK_STATE_STATUS) != 0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn running_binary_is_developer_signed() -> bool {
+    use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
+    use core_foundation::dictionary::{CFDictionaryGetValue, CFDictionaryRef};
+    use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const K_SEC_CS_SIGNING_INFORMATION: u32 = 2;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecCodeInfoTeamIdentifier: CFStringRef;
+        fn SecCodeCopySelf(flags: u32, self_code: *mut CFTypeRef) -> i32;
+        fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, requirement: CFTypeRef) -> i32;
+        fn SecCodeCopySigningInformation(
+            code: CFTypeRef,
+            flags: u32,
+            information: *mut CFDictionaryRef,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut code: CFTypeRef = ptr::null();
+        if SecCodeCopySelf(0, &mut code) != 0 || code.is_null() {
+            return false;
+        }
+        let valid = SecCodeCheckValidity(code, 0, ptr::null()) == 0;
+        let mut info: CFDictionaryRef = ptr::null();
+        let has_team = if valid
+            && SecCodeCopySigningInformation(code, K_SEC_CS_SIGNING_INFORMATION, &mut info) == 0
+            && !info.is_null()
+        {
+            let val = CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier as *const c_void);
+            let non_empty = if !val.is_null() && CFGetTypeID(val) == CFStringGetTypeID() {
+                let s = CFString::wrap_under_get_rule(val as CFStringRef);
+                !s.to_string().is_empty()
+            } else {
+                false
+            };
+            CFRelease(info as CFTypeRef);
+            non_empty
+        } else {
+            false
+        };
+        CFRelease(code);
+        has_team
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn read_password_via_security_cli(username: &str) -> Result<Zeroizing<String>> {
-    let out = std::process::Command::new("/usr/bin/security")
+    use std::time::{Duration, Instant};
+
+    const FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let mut child = std::process::Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
@@ -287,16 +382,64 @@ fn read_password_via_security_cli(username: &str) -> Result<Zeroizing<String>> {
             "-w",
         ])
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .context("spawn /usr/bin/security")?;
-    let mut stdout = Zeroizing::new(out.stdout);
-    if !out.status.success() {
+
+    let Some(mut pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(anyhow!("/usr/bin/security stdout pipe unavailable"));
+    };
+
+    // Read stdout on a short helper thread into a fixed-size Zeroizing buffer
+    // (no Vec reallocation) while enforcing a strict deadline so a prompt can
+    // never hang headless startup.
+    let reader = std::thread::spawn(move || -> std::io::Result<(Zeroizing<Vec<u8>>, usize)> {
+        let mut buf = Zeroizing::new(vec![0u8; MAX_PASSWORD_FILE_BYTES + 1]);
+        let mut len = 0usize;
+        while len < buf.len() {
+            match pipe.read(&mut buf[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((buf, len))
+    });
+
+    let deadline = Instant::now() + FALLBACK_TIMEOUT;
+    let status = loop {
+        match child.try_wait().context("waiting on /usr/bin/security")? {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!(
+                    "/usr/bin/security timed out after {}s",
+                    FALLBACK_TIMEOUT.as_secs()
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let (mut buf, len) = reader
+        .join()
+        .map_err(|_| anyhow!("security stdout reader panicked"))?
+        .context("reading /usr/bin/security stdout")?;
+    if !status.success() {
+        return Err(anyhow!("/usr/bin/security exited with status {status}"));
+    }
+    if len > MAX_PASSWORD_FILE_BYTES {
         return Err(anyhow!(
-            "/usr/bin/security exited with status {}",
-            out.status
+            "keychain password exceeds {MAX_PASSWORD_FILE_BYTES} bytes"
         ));
     }
-    let raw = std::mem::take(&mut *stdout);
+    buf.truncate(len);
+    let raw = std::mem::take(&mut *buf);
     let mut s = match String::from_utf8(raw) {
         Ok(s) => Zeroizing::new(s),
         Err(e) => {

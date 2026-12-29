@@ -122,6 +122,26 @@ impl Decode<'_> for TunnelHeader {
     }
 }
 
+/// Fallible variant of [`peek_pdu_len`] that distinguishes incomplete headers
+/// (`Ok(None)`) from malformed `HeaderLength < 4` (`Err`), allowing stream
+/// readers to tear down corrupt tunnels instead of stalling framing.
+pub fn try_peek_pdu_len(buf: &[u8]) -> DecodeResult<Option<usize>> {
+    if buf.len() < TunnelHeader::FIXED_PART_SIZE {
+        return Ok(None);
+    }
+    let payload_length = u16::from_le_bytes([buf[1], buf[2]]);
+    let header_length = buf[3];
+    if usize::from(header_length) < TunnelHeader::FIXED_PART_SIZE {
+        return Err(invalid_field_err!(
+            "HeaderLength",
+            "tunnel header length smaller than fixed 4-byte header"
+        ));
+    }
+    Ok(Some(
+        usize::from(header_length) + usize::from(payload_length),
+    ))
+}
+
 /// Frame a tunnel PDU from a (possibly partial) buffer: peek just the fixed
 /// 4-byte header and return the **total on-wire length** of the PDU it starts
 /// (`HeaderLength + PayloadLength`). `None` if fewer than 4 bytes are buffered
@@ -129,15 +149,7 @@ impl Decode<'_> for TunnelHeader {
 /// stream reader detect when a whole PDU is present before decoding it, without
 /// the sub-header decode ambiguity (need-more-bytes vs malformed).
 pub fn peek_pdu_len(buf: &[u8]) -> Option<usize> {
-    if buf.len() < TunnelHeader::FIXED_PART_SIZE {
-        return None;
-    }
-    let payload_length = u16::from_le_bytes([buf[1], buf[2]]);
-    let header_length = buf[3];
-    if usize::from(header_length) < TunnelHeader::FIXED_PART_SIZE {
-        return None;
-    }
-    Some(usize::from(header_length) + usize::from(payload_length))
+    try_peek_pdu_len(buf).ok().flatten()
 }
 
 /// The `Action` of a buffered tunnel PDU (low 4 bits of the first byte), or
@@ -427,5 +439,16 @@ mod tests {
         assert_eq!(header.action, action::CREATE_RESPONSE);
         assert_eq!(header.payload_length, 4);
         assert_eq!(header.total_len(), Some(8));
+    }
+
+    #[test]
+    fn try_peek_pdu_len_distinguishes_short_and_malformed_headers() {
+        assert_eq!(try_peek_pdu_len(&[0x00, 0x01]).unwrap(), None);
+        // HeaderLength = 2 < 4 is malformed (must Err, not None).
+        assert!(try_peek_pdu_len(&[action::DATA, 0x04, 0x00, 0x02]).is_err());
+        assert_eq!(
+            try_peek_pdu_len(&[action::DATA, 0x04, 0x00, 0x04]).unwrap(),
+            Some(8)
+        );
     }
 }
