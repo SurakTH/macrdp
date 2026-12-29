@@ -27,6 +27,12 @@ v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-laten
 
 ## Fork releases
 
+### v0.10.9.11
+
+Restores **S' MacRDP Controller** as a full `.regular` macOS application (persistent Dock icon with running indicator, `⌘+Tab`, and standard `NSWindow` Settings) while embedding a dedicated `LSUIElement=true` Menu Bar Helper (`Contents/Helpers/S MacRDP Menu.app`) over private anonymous stdin/stdout NDJSON pipes with a `kqueue` parent-exit watchdog. Keeps the Menu Bar dropdown clickable across native macOS Full Screen Spaces on **macOS 14–15 and macOS 26 (Tahoe) / 27** without Space-switching bugs or termination deadlocks, adds macOS 14–27 cooperative activation (`NSApp.yieldActivation(to:)`) and `AppIcon.icns` in `S MacRDP Menu.app` for macOS 26/27 **System Settings → Menu Bar**, and cleans up remaining `s-macrdp` isolation paths.
+
+[Download v0.10.9.11](https://github.com/SurakTH/macrdp/releases/tag/v0.10.9.11) or read the [full release notes](docs/releases/v0.10.9.11.md).
+
 ### v0.10.9.10
 
 Fixes **S' MacRDP Controller**'s menu bar icon so clicking Start, Stop, Restart, Quit, or **Show S' MacRDP Controller…** works reliably across native macOS Full Screen Spaces without switching back to a Desktop Space, and delivers a comprehensive full-codebase security, memory-safety, and reliability hardening pass across protocol, media/FFI, GUI, installers, launchers, and CI. Keeps the Controller permanently in `.accessory` mode with explicit `NSStatusBarButton` activation + `popUp` and an `NSPanel` Settings window (`fullScreenAuxiliary`), adds PID-scoped permission logging and custom `LOG_DIR` support, closes `/tmp` TOCTOU windows in the privileged audio/IFD installers via SHA-256 + `codesign --verify --deep --strict`, defaults CLI launchers (`start*.sh`) to loopback `127.0.0.1:3390`, hardens RDPEUDP/EGFX/RDPDR-NFSv3/Quarantine/USB/CoreAudio HAL/Keychain/AuthGuard (including IPv6 `/64` rate-limit bucketing), and tightens CI/security/release workflows.
