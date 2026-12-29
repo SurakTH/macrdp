@@ -264,6 +264,8 @@ jobs:
           APP_DIR="$RUNNER_TEMP/controllerout" CODESIGN_IDENTITY="-" gui/make-tray-app.sh
           test -x "target/S MacRDP Controller.app/Contents/MacOS/macrdptray" \
             || { echo "Controller executable not embedded in the app"; exit 1; }
+          test -x "target/S MacRDP Controller.app/Contents/Helpers/S MacRDP Menu.app/Contents/MacOS/macrdpmenu" \
+            || { echo "Menu Bar helper executable not embedded in Controller app"; exit 1; }
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' \
             "target/S MacRDP Controller.app/Contents/Info.plist")" = "S' MacRDP Controller"
           CTRL_VER="$(/usr/libexec/PlistBuddy -c 'Print :MacRDPDisplayVersion' \
@@ -272,7 +274,7 @@ jobs:
             "target/S MacRDP.app/Contents/Info.plist")"
           test -n "$CTRL_VER" && test "$CTRL_VER" = "$APP_VER" \
             || { echo "Controller ($CTRL_VER) and server ($APP_VER) versions disagree"; exit 1; }
-          codesign --verify --strict "target/S MacRDP Controller.app"
+          codesign --verify --deep --strict "target/S MacRDP Controller.app"
 
       - name: Stage app artifact
         id: stageapp

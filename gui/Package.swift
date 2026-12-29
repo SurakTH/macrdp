@@ -30,6 +30,11 @@ let package = Package(
             path: "Sources/macrdptray",
             linkerSettings: [.linkedFramework("SystemExtensions")]
         ),
+        .executableTarget(
+            name: "macrdpmenu",
+            dependencies: ["ControllerCore"],
+            path: "Sources/macrdpmenu"
+        ),
         .executableTarget(name: "macrdphud", path: "Sources/macrdphud"),
         .executableTarget(name: "macrdpshield", path: "Sources/macrdpshield"),
         .executableTarget(

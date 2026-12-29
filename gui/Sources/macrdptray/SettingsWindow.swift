@@ -5,10 +5,11 @@ import SwiftUI
 import Network
 
 // The tabbed Settings window opened by "Show S' MacRDP Controller…". A SwiftUI
-// view hosted in an NSPanel so it can open over native Full Screen Spaces
-// while the controller stays permanently in .accessory mode (no Dock icon, no
-// activation-policy toggling that breaks NSStatusItem clicks in Full Screen).
-// Standard editing shortcuts (Cmd+C/V/X/A/Z/W/Q) still work via NSApp.mainMenu.
+// view hosted in a standard NSWindow. The Controller runs permanently as a
+// `.regular` macOS app (Dock icon, Cmd+Tab, standard window behavior), while
+// the Menu Bar status item lives in an embedded `LSUIElement` helper app
+// (`S MacRDP Menu.app`) so Menu Bar dropdown clicks always work in Full Screen
+// Spaces without Space-switching or focus bugs.
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let model: SettingsModel
@@ -17,20 +18,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     init(controller: AppController, onClose: @escaping () -> Void) {
         self.model = SettingsModel(controller: controller)
         self.onClose = onClose
-        let panel = NSPanel(
+        let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 820, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
-        panel.minSize = NSSize(width: 740, height: 650)
-        panel.title = controller.controllerVersionInfo().windowTitle
-        panel.contentViewController = NSHostingController(rootView: SettingsView(model: model))
-        panel.isReleasedWhenClosed = false
-        panel.hidesOnDeactivate = false
-        panel.isFloatingPanel = false
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        panel.center()
-        super.init(window: panel)
-        panel.delegate = self
+        window.minSize = NSSize(width: 740, height: 650)
+        window.title = controller.controllerVersionInfo().windowTitle
+        window.contentViewController = NSHostingController(rootView: SettingsView(model: model))
+        window.isReleasedWhenClosed = false
+        window.center()
+        super.init(window: window)
+        window.delegate = self
     }
 
     @available(*, unavailable)
@@ -38,7 +36,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func show() {
         NSApp.activate(ignoringOtherApps: true)
-        window?.orderFrontRegardless()
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -717,8 +714,7 @@ extension AppController {
 
     /// The standard macOS About panel, populated with the app version + a short
     /// description + the live server status. Resolves version metadata off the
-    /// main thread and stays in `.accessory` mode so Full Screen Space clicks
-    /// are never disrupted.
+    /// main thread before presenting the panel.
     @objc func showAbout() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }

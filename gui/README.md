@@ -28,8 +28,9 @@ open "/Applications/S MacRDP Controller.app"        # Settings opens; menu icon 
 ```
 
 Built with plain SwiftPM (no `.xcodeproj`): `swift build -c release` produces
-the executable, `make-tray-app.sh` wraps it into a signed `LSUIElement` bundle
-in `target/` and installs it.
+the `macrdptray` and `macrdpmenu` executables, and `make-tray-app.sh` wraps them
+into a signed `.regular` Controller app bundle (embedding the `LSUIElement`
+Menu Bar Helper `S MacRDP Menu.app`) in `target/` and installs it.
 
 The bundle-ID prefix is configurable with `BUNDLE_PREFIX` (default `io.github.surakth`)
 — the controller becomes `$BUNDLE_PREFIX.macrdp.controller` and derives the
@@ -209,7 +210,7 @@ The Mac App Store is not viable for the server it controls (private
 `CGVirtualDisplay` API + system-wide input/capture) — ship a direct download.
 
 ## Notes
-- The controller runs permanently as a menu-bar agent (`.accessory`, `LSUIElement = true`) with an `NSPanel` Settings window (`fullScreenAuxiliary`) so the menu-bar icon and Settings window remain clickable and accessible across native macOS Full Screen Spaces without switching back to a Desktop Space.
+- The controller runs permanently as a standard `.regular` macOS app (persistent Dock icon, `⌘+Tab`, and normal `NSWindow` Settings), while an embedded `LSUIElement = true` helper bundle (`Contents/Helpers/S MacRDP Menu.app`) owns the Menu Bar `NSStatusItem` over private anonymous pipes so clicking the Menu Bar icon works reliably across native macOS Full Screen Spaces without Space-switching bugs.
 - To auto-launch the controller at login: System Settings → General →
   Login Items → add `S MacRDP Controller.app` (the server itself already
   autostarts via its own LaunchAgent).

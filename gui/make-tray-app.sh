@@ -1,11 +1,13 @@
 #!/bin/bash
-# Build the macrdp Controller menu-bar app: `swift build` the SwiftPM
-# executable, wrap it in macrdp Controller.app (LSUIElement, signed), install it.
+# Build the S' MacRDP Controller app: `swift build` the SwiftPM executables
+# (`macrdptray` + embedded `macrdpmenu` helper), wrap them into
+# `S MacRDP Controller.app` (regular Dock app with an embedded LSUIElement
+# Menu Bar Helper), sign, and install.
 #
 # Env overrides:
 #   APP_DIR=/Applications              # install location (default /Applications)
 #   CODESIGN_IDENTITY="-"             # "-" = ad-hoc; or a Developer ID name
-#   SKIP_BUILD=1                       # reuse gui/.build/release/macrdptray
+#   SKIP_BUILD=1                       # reuse gui/.build/release/macrdptray + macrdpmenu
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -63,18 +65,20 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
             fi
         fi
     fi
-    echo "==> swift build -c release --product macrdptray"
-    ( cd "$GUI_DIR" && swift build -c release --product macrdptray )
+    echo "==> swift build -c release --product macrdptray && --product macrdpmenu"
+    ( cd "$GUI_DIR" && swift build -c release --product macrdptray && swift build -c release --product macrdpmenu )
 else
-    echo "==> reusing existing release macrdptray (SKIP_BUILD=1)"
+    echo "==> reusing existing release macrdptray + macrdpmenu (SKIP_BUILD=1)"
 fi
 BIN="$GUI_DIR/.build/release/macrdptray"
+MENU_BIN="$GUI_DIR/.build/release/macrdpmenu"
 [ -x "$BIN" ] || { echo "build produced no binary at $BIN" >&2; exit 1; }
+[ -x "$MENU_BIN" ] || { echo "build produced no binary at $MENU_BIN" >&2; exit 1; }
 
 STAGE="$REPO_ROOT/target/$APP_NAME"   # target/ is gitignored
 echo "==> staging $STAGE"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
+mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources" "$STAGE/Contents/Helpers"
 
 python3 - "$STAGE/Contents/Info.plist" \
     "$CONTROLLER_ID" "$VERSION" "$DISPLAY_VERSION" "$GIT_COMMIT" <<'PYPLIST'
@@ -94,7 +98,6 @@ spec = {
     'LSApplicationCategoryType': 'public.app-category.utilities',
     'LSMinimumSystemVersion': '13.0',
     'LSMultipleInstancesProhibited': True,
-    'LSUIElement': True,
     'NSHighResolutionCapable': True,
     'NSHumanReadableCopyright': 'macrdp contributors; MIT OR Apache-2.0',
 }
@@ -105,6 +108,37 @@ PYPLIST
 cp "$BIN" "$STAGE/Contents/MacOS/macrdptray"
 chmod +x "$STAGE/Contents/MacOS/macrdptray"
 
+# Embedded Menu Bar Helper (LSUIElement=true) so NSStatusItem stays clickable
+# in every native Full Screen Space while the main Controller stays a full
+# .regular Dock app.
+MENU_APP="$STAGE/Contents/Helpers/S MacRDP Menu.app"
+mkdir -p "$MENU_APP/Contents/MacOS"
+python3 - "$MENU_APP/Contents/Info.plist" \
+    "$CONTROLLER_ID.menu" "$VERSION" "$DISPLAY_VERSION" "$GIT_COMMIT" <<'PYMENUPLIST'
+import plistlib, sys
+dst, menu_id, version, display_version, git_commit = sys.argv[1:6]
+spec = {
+    'CFBundleName': "S' MacRDP Menu",
+    'CFBundleDisplayName': "S' MacRDP Menu",
+    'CFBundleIdentifier': menu_id,
+    'CFBundleExecutable': 'macrdpmenu',
+    'CFBundlePackageType': 'APPL',
+    'CFBundleVersion': version,
+    'CFBundleShortVersionString': version,
+    'MacRDPDisplayVersion': display_version,
+    'MacRDPGitCommit': git_commit,
+    'CFBundleDevelopmentRegion': 'en',
+    'LSMinimumSystemVersion': '13.0',
+    'LSUIElement': True,
+    'NSHighResolutionCapable': True,
+    'NSHumanReadableCopyright': 'macrdp contributors; MIT OR Apache-2.0',
+}
+with open(dst, 'wb') as f:
+    plistlib.dump(spec, f)
+PYMENUPLIST
+cp "$MENU_BIN" "$MENU_APP/Contents/MacOS/macrdpmenu"
+chmod +x "$MENU_APP/Contents/MacOS/macrdpmenu"
+
 # App icon (optional): packaging/macrdpController.png or packaging/icon.png.
 ICON_SRC=""
 for c in "$REPO_ROOT/packaging/macrdpController.png" "$REPO_ROOT/packaging/icon.png"; do
@@ -114,6 +148,12 @@ if [ -n "$ICON_SRC" ]; then
     "$REPO_ROOT/packaging/make-icns.sh" "$ICON_SRC" "$STAGE/Contents/Resources/AppIcon.icns"
     /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$STAGE/Contents/Info.plist" \
         2>/dev/null || /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile AppIcon' "$STAGE/Contents/Info.plist"
+    # Mirror AppIcon into the embedded Menu Bar Helper so macOS 26/27
+    # System Settings -> Menu Bar shows the proper icon next to "S' MacRDP Menu".
+    mkdir -p "$MENU_APP/Contents/Resources"
+    cp "$STAGE/Contents/Resources/AppIcon.icns" "$MENU_APP/Contents/Resources/AppIcon.icns"
+    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$MENU_APP/Contents/Info.plist" \
+        2>/dev/null || /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile AppIcon' "$MENU_APP/Contents/Info.plist"
     echo "==> app icon: $(basename "$ICON_SRC")"
 fi
 
@@ -159,10 +199,13 @@ if [ "${CAMERA_EXTENSION:-0}" = "1" ]; then
 fi
 
 echo "==> codesign (hardened runtime, ts: $TS$CTRL_ENT_LABEL)"
+# Sign embedded helper bundle inside-out before sealing the outer Controller app.
+codesign --force --options runtime "$TS" -s "$IDENTITY" "$MENU_APP/Contents/MacOS/macrdpmenu"
+codesign --force --options runtime "$TS" -s "$IDENTITY" "$MENU_APP"
 codesign --force --options runtime "$TS" ${CTRL_ENT_ARGS[@]+"${CTRL_ENT_ARGS[@]}"} -s "$IDENTITY" "$STAGE/Contents/MacOS/macrdptray"
-# NOTE: no --deep on the sign — the embedded .systemextension is already signed
-# with its OWN entitlements; a --deep re-sign would strip them. Signing the outer
-# bundle seals the pre-signed extension by reference.
+# NOTE: no --deep on the sign — the embedded helpers / .systemextension are
+# already signed with their OWN entitlements; a --deep re-sign would strip them.
+# Signing the outer bundle seals the pre-signed nested bundles by reference.
 codesign --force --options runtime "$TS" ${CTRL_ENT_ARGS[@]+"${CTRL_ENT_ARGS[@]}"} -s "$IDENTITY" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 

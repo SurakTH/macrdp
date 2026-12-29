@@ -248,7 +248,8 @@ for plist in \
     "$SERVER_APP/Contents/Info.plist" \
     "$SERVER_APP/Contents/Resources/ifd-macrdp.bundle/Contents/Info.plist" \
     "$SERVER_APP/Contents/Resources/macrdp-mic.driver/Contents/Info.plist" \
-    "$CTRL_APP/Contents/Info.plist"; do
+    "$CTRL_APP/Contents/Info.plist" \
+    "$CTRL_APP/Contents/Helpers/S MacRDP Menu.app/Contents/Info.plist"; do
     plutil -lint "$plist" >/dev/null || fail "invalid plist: $plist"
 done
 pass "all staged Info.plist files passed plutil -lint"

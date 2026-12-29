@@ -1,8 +1,11 @@
 import AppKit
 import ControllerCore
 import Darwin
+import os
 import Security
 import UniformTypeIdentifiers
+
+private let trayLogger = Logger(subsystem: "io.github.surakth.macrdp.controller", category: "menubar")
 
 enum ServerAction: Equatable {
     case start
@@ -79,9 +82,11 @@ private struct StartupLogMarker {
 // grants belong to the macrdp binary.
 
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unchecked Sendable {
-    // Lazy so the controller can be instantiated for the headless --install-agent
-    // path without touching the status bar (which needs a GUI app context).
-    lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    // Lazy fallback status item used only when running unbundled without the
+    // embedded `S MacRDP Menu.app` helper.
+    lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var menuBarBridge: MenuBarHelperBridge?
+    private var usesMenuBarHelper = false
 
     /// The server's LaunchAgent label, derived from this controller's own bundle
     /// id by stripping the ".controller" suffix — so whatever BUNDLE_PREFIX the
@@ -146,33 +151,73 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
     var settingsWindowController: SettingsWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Stay permanently in .accessory mode (matching LSUIElement=true) — never
-        // toggle to .regular, which breaks NSStatusItem clicks in Full Screen
-        // Spaces on macOS 14–27. installMainMenu() still enables Cmd+C/V/X/A/Z/W/Q.
-        NSApp.setActivationPolicy(.accessory)
+        signal(SIGPIPE, SIG_IGN)
+        // Run permanently as a standard `.regular` macOS application (persistent
+        // Dock icon, Cmd+Tab, normal NSWindow). The Menu Bar icon lives in the
+        // embedded `LSUIElement` helper (`S MacRDP Menu.app`) so Full Screen
+        // Space clicks always open the dropdown without activation-policy bugs.
+        NSApp.setActivationPolicy(.regular)
         installMainMenu()
-        if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "S' MacRDP Controller")
-            button.image?.isTemplate = true
-            button.target = self
-            button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
-            button.window?.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
+
+        let bridge = MenuBarHelperBridge { [weak self] action in
+            self?.handleMenuBarAction(action)
         }
-        statusItem.menu = nil
-        statusMenu.delegate = self
+        if bridge.start() {
+            menuBarBridge = bridge
+            usesMenuBarHelper = true
+        } else {
+            // Unbundled `swift run` fallback if `macrdpmenu` isn't beside us.
+            let bundleID = Bundle.main.bundleIdentifier ?? "io.github.surakth.macrdp.controller"
+            statusItem.autosaveName = "\(bundleID).statusItem"
+            if let button = statusItem.button {
+                button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "S' MacRDP Controller")
+                button.image?.isTemplate = true
+            }
+            statusMenu.delegate = self
+            statusItem.menu = statusMenu
+        }
+
         cachedVersionComparison = VersionComparison(controller: controllerVersionInfo(), server: nil)
         rebuildMenu()
         refreshGlyph()
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshGlyph()
         }
-        // A Finder launch must visibly do something. The controller can stay a
-        // menu-bar app after the window closes, but its initial launch opens the
-        // Settings/Status window instead of appearing to do nothing.
         DispatchQueue.main.async { [weak self] in
             self?.showSettings()
             self?.showMissingPasswordPromptIfNeeded()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        menuBarBridge?.stop()
+    }
+
+    /// Run a block directly on the Main CFRunLoop (outside DispatchQueue.main's
+    /// serial drain) so completion replies still execute inside nested modal
+    /// runloops such as `-[NSApplication _shouldTerminate]`.
+    private static func runOnMainRunLoop(_ block: @escaping () -> Void) {
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue, block)
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    /// Reply to an async `applicationShouldTerminate` check and wake AppKit's
+    /// main event loop immediately so background Quit (e.g. from `macrdpmenu`
+    /// while another app is Full Screen) never stalls waiting for the next event.
+    private static func replyToTermination(_ shouldTerminate: Bool) {
+        NSApp.reply(toApplicationShouldTerminate: shouldTerminate)
+        if let wakeup = NSEvent.otherEvent(
+            with: .applicationDefined,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            subtype: 0,
+            data1: 0,
+            data2: 0
+        ) {
+            NSApp.postEvent(wakeup, atStart: true)
         }
     }
 
@@ -203,7 +248,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
         terminating = true
         lifecycleQueue.async { [weak self] in
             guard let self else {
-                DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+                Self.runOnMainRunLoop { Self.replyToTermination(true) }
                 return
             }
             let st = self.agentState()
@@ -216,9 +261,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
             } else {
                 conn = .none
             }
-            DispatchQueue.main.async { [weak self] in
+            Self.runOnMainRunLoop { [weak self] in
                 guard let self else {
-                    NSApp.reply(toApplicationShouldTerminate: true)
+                    Self.replyToTermination(true)
                     return
                 }
                 self.cachedAgentState = st
@@ -250,12 +295,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
                     case .alertSecondButtonReturn:
                         self.quitStopsServer = false
                         self.terminating = false
-                        NSApp.reply(toApplicationShouldTerminate: true)
+                        Self.replyToTermination(true)
                         return
                     default:
                         self.quitStopsServer = true
                         self.terminating = false
-                        NSApp.reply(toApplicationShouldTerminate: false)
+                        Self.replyToTermination(false)
                         return
                     }
                 } else if latestUnsaved {
@@ -268,7 +313,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
                     if a.runModal() != .alertFirstButtonReturn {
                         self.quitStopsServer = true
                         self.terminating = false
-                        NSApp.reply(toApplicationShouldTerminate: false)
+                        Self.replyToTermination(false)
                         return
                     }
                 }
@@ -276,11 +321,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
                 if serverActive {
                     self.lifecycleQueue.async { [weak self] in
                         guard let self else {
-                            DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+                            Self.runOnMainRunLoop { Self.replyToTermination(true) }
                             return
                         }
                         let stopResult = self.stopServerNow()
-                        DispatchQueue.main.async {
+                        Self.runOnMainRunLoop {
                             if stopResult.running || !stopResult.success {
                                 let errAlert = NSAlert()
                                 errAlert.alertStyle = .critical
@@ -293,14 +338,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
                                 NSApp.activate(ignoringOtherApps: true)
                                 let quitAnyway = errAlert.runModal() == .alertSecondButtonReturn
                                 self.terminating = false
-                                NSApp.reply(toApplicationShouldTerminate: quitAnyway)
+                                Self.replyToTermination(quitAnyway)
                             } else {
-                                NSApp.reply(toApplicationShouldTerminate: true)
+                                Self.replyToTermination(true)
                             }
                         }
                     }
                 } else {
-                    NSApp.reply(toApplicationShouldTerminate: true)
+                    Self.replyToTermination(true)
                 }
             }
         }
@@ -356,14 +401,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
                 self.settingsWindowController?.model.updateKeychainPasswordPresent(hasPassword)
                 self.settingsWindowController?.model.updateServerRunning(st.pid != nil)
                 self.glyphRefreshInFlight = false
-                let running = st.pid != nil
-                // Dim the menu-bar icon when the server isn't running so state
-                // is glanceable without opening the menu.
-                self.statusItem.button?.alphaValue = running ? 1.0 : 0.4
-                self.statusItem.button?.toolTip = running
-                    ? "S' MacRDP Controller: running (pid \(st.pid!))"
-                    : (st.loaded
-                        ? "S' MacRDP Controller: stopped" : "S' MacRDP Controller: not installed")
+                self.rebuildMenu()
             }
         }
     }
@@ -433,7 +471,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
     private func runLivePermissionProbe(serverApp: URL) -> PermissionCheckResult? {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory
-            .appendingPathComponent("macrdp-perm-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("s-macrdp-perm-\(UUID().uuidString)", isDirectory: true)
         do {
             try fm.createDirectory(
                 at: tempDir,
@@ -485,16 +523,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
 
     func menuNeedsUpdate(_ menu: NSMenu) { rebuildMenu() }
 
-    /// Explicitly activate this .accessory app and pop up `statusMenu` anchored
-    /// to the status bar button so clicks work reliably over native Full Screen
-    /// Spaces without switching back to a Desktop Space.
-    @objc func statusItemClicked(_ sender: NSStatusBarButton) {
-        rebuildMenu()
-        NSApp.activate(ignoringOtherApps: true)
-        sender.highlight(true)
-        let y = sender.isFlipped ? sender.bounds.maxY + 4 : -4
-        statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: sender)
-        sender.highlight(false)
+    private func handleMenuBarAction(_ action: MenuBarAction) {
+        trayLogger.notice("handleMenuBarAction: \(action.rawValue, privacy: .public)")
+        switch action {
+        case .showSettings:
+            showSettings()
+        case .setPassword:
+            setPassword()
+        case .start:
+            start()
+        case .stop:
+            stop()
+        case .restart:
+            restart()
+        case .checkForUpdates:
+            checkForUpdatesMenuAction()
+        case .quitControllerOnly:
+            quitControllerOnly()
+        case .quitWithServer:
+            quitWithServer()
+        }
     }
 
     func controllerVersionInfo() -> AppVersionInfo {
@@ -509,12 +557,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
         VersionComparison(controller: controllerVersionInfo(), server: serverVersionInfo())
     }
 
-    func rebuildMenu() {
-        let menu = statusMenu
-        menu.removeAllItems()
-
-        // Use only background-refreshed snapshots so opening the status-bar menu
-        // never performs synchronous disk I/O or subprocess spawns on main.
+    private func makeMenuBarSnapshot() -> MenuBarSnapshot {
+        // Use only background-refreshed snapshots so rebuilding the menu never
+        // performs synchronous disk I/O or subprocess spawns on main.
         let st = cachedAgentState
         let version = cachedVersionComparison
         let verSuffix = version.controller.displayVersion == "?" ? "" : " \(version.controller.formatted)"
@@ -527,20 +572,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
                 : "S' MacRDP Controller\(verSuffix) — running (pid \(pid))"
         }
         else { header = "S' MacRDP Controller\(verSuffix) — stopped" }
-        let h = NSMenuItem(title: header, action: nil, keyEquivalent: "")
+        let running = st.pid != nil
+        let tooltip = running
+            ? "S' MacRDP Controller: running (pid \(st.pid!))"
+            : (st.loaded ? "S' MacRDP Controller: stopped" : "S' MacRDP Controller: not installed")
+        return MenuBarSnapshot(
+            header: header,
+            running: running,
+            loaded: st.loaded,
+            tooltip: tooltip,
+            hasKeychainPassword: cachedHasKeychainPassword,
+            lastServerError: running ? nil : cachedLastServerError,
+            versionMismatch: version.menuMismatchItem,
+            busyTitle: activeServerAction?.progressTitle
+        )
+    }
+
+    func rebuildMenu() {
+        let snapshot = makeMenuBarSnapshot()
+        if usesMenuBarHelper {
+            menuBarBridge?.send(snapshot)
+            return
+        }
+
+        statusItem.button?.alphaValue = snapshot.running ? 1.0 : 0.4
+        statusItem.button?.toolTip = snapshot.tooltip
+
+        let menu = statusMenu
+        menu.removeAllItems()
+
+        let h = NSMenuItem(title: snapshot.header, action: nil, keyEquivalent: "")
         h.isEnabled = false
         menu.addItem(h)
         // Surface missing password or server error right under the header so a
         // silent wait/crash-loop isn't invisible.
-        if !cachedHasKeychainPassword {
+        if !snapshot.hasKeychainPassword {
             menu.addItem(item("⚠️ Account password not set — Set Password…", #selector(setPassword)))
         }
-        if st.pid == nil, let err = cachedLastServerError {
+        if !snapshot.running, let err = snapshot.lastServerError {
             let e = NSMenuItem(title: "⚠️ \(err)", action: nil, keyEquivalent: "")
             e.isEnabled = false
             menu.addItem(e)
         }
-        if let mismatch = version.menuMismatchItem {
+        if let mismatch = snapshot.versionMismatch {
             let m = NSMenuItem(title: mismatch, action: nil, keyEquivalent: "")
             m.isEnabled = false
             menu.addItem(m)
@@ -551,23 +625,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unc
         menu.addItem(item("Show S' MacRDP Controller…", #selector(showSettings)))
         menu.addItem(.separator())
 
-        let running = st.pid != nil
-        if let action = activeServerAction {
-            let busy = NSMenuItem(title: action.progressTitle, action: nil, keyEquivalent: "")
+        if let busyTitle = snapshot.busyTitle {
+            let busy = NSMenuItem(title: busyTitle, action: nil, keyEquivalent: "")
             busy.isEnabled = false
             menu.addItem(busy)
-        } else if running {
+        } else if snapshot.running {
             menu.addItem(item("Stop", #selector(stop)))
             menu.addItem(item("Restart", #selector(restart)))
         } else {
             // Start self-installs the LaunchAgent + onboards the password on
             // first run, so it's always actionable (no Terminal step needed).
-            menu.addItem(item(st.loaded ? "Start" : "Start (first run sets up)", #selector(start)))
+            menu.addItem(item(snapshot.loaded ? "Start" : "Start (first run sets up)", #selector(start)))
         }
         menu.addItem(.separator())
         menu.addItem(item("Check for Updates…", #selector(checkForUpdatesMenuAction)))
         menu.addItem(.separator())
-        if st.loaded {
+        if snapshot.loaded {
             menu.addItem(item("Quit Controller Only (Keep Server Running)", #selector(quitControllerOnly)))
             menu.addItem(item("Quit S' MacRDP (Stop Server)", #selector(quitWithServer)))
         } else {

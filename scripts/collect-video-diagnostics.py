@@ -25,10 +25,10 @@ def default_socket_path():
     if len(str(primary).encode("utf-8")) < 100:
         return primary
     uid = os.geteuid()
-    fallback = Path(tempfile.gettempdir()) / f"macrdp-stats-{uid}" / "stats.sock"
+    fallback = Path(tempfile.gettempdir()) / f"s-macrdp-stats-{uid}" / "stats.sock"
     if len(str(fallback).encode("utf-8")) < 100:
         return fallback
-    return Path(f"/tmp/macrdp-stats-{uid}/stats.sock")
+    return Path(f"/tmp/s-macrdp-stats-{uid}/stats.sock")
 
 
 def read_snapshot(sock_path):

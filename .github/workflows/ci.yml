@@ -170,6 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           ( cd gui && swift build -c release --product macrdptray )
+          ( cd gui && swift build -c release --product macrdpmenu )
           ( cd gui && swift build -c release --product macrdphud )
           ( cd gui && swift build -c release --product macrdpshield )
           ( cd gui && swift build -c release --product macrdpcamera )
