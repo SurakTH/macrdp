@@ -181,23 +181,44 @@ fn inspect_luma(image_buffer: CvImageBufferRef, dump_seq: Option<u64>) -> Option
         }
         let avg = if n > 0 { sum as f64 / n as f64 } else { 0.0 };
 
-        // Grayscale PNG of the full Y plane (first few frames only).
+        // Grayscale PNG of the full Y plane (first few frames only), written
+        // exclusively with 0600 + O_NOFOLLOW to avoid symlink/permission issues.
         if let Some(seq) = dump_seq {
-            let mut gray = vec![0u8; w * h];
-            for row in 0..h {
-                let src = base.add(row * stride);
-                let dst = &mut gray[row * w..row * w + w];
-                std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), w);
-            }
-            let path = std::env::temp_dir().join(format!(
-                "macrdp-camera-frame-{}-{seq}.png",
-                std::process::id()
-            ));
-            match image::save_buffer(&path, &gray, w as u32, h as u32, image::ColorType::L8) {
-                Ok(()) => {
-                    tracing::info!(path = %path.display(), "camera Phase-2b: wrote a decoded grayscale frame PNG")
+            if w <= 4096 && h <= 2160 {
+                let mut gray = vec![0u8; w * h];
+                for row in 0..h {
+                    let src = base.add(row * stride);
+                    let dst = &mut gray[row * w..row * w + w];
+                    std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), w);
                 }
-                Err(e) => tracing::warn!(error = %e, "camera: frame PNG write failed"),
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = std::env::temp_dir().join(format!(
+                    "macrdp-camera-frame-{}-{seq}-{nanos}.png",
+                    std::process::id()
+                ));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                let write_res = opts.open(&path).and_then(|file| {
+                    use image::ImageEncoder as _;
+                    let encoder = image::codecs::png::PngEncoder::new(file);
+                    encoder
+                        .write_image(&gray, w as u32, h as u32, image::ExtendedColorType::L8)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                });
+                match write_res {
+                    Ok(()) => {
+                        tracing::info!(path = %path.display(), "camera Phase-2b: wrote a decoded grayscale frame PNG")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "camera: frame PNG write failed"),
+                }
             }
         }
         CVPixelBufferUnlockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
@@ -301,7 +322,12 @@ pub struct H264Decoder {
     /// Boxed callback state; raw ptr handed to the session as its ref-con.
     cb_state: *mut CallbackState,
     warned: bool,
+    /// Last time a VTDecompressionSession was built, to rate-limit malicious
+    /// per-frame SPS/PPS cycling that would otherwise thrash VideoToolbox.
+    last_session_build: Option<Instant>,
 }
+
+const MIN_SESSION_REBUILD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 // SAFETY: the CF/VT handles are only touched from the single owning task (the DVC
 // device processor's thread); we never share the decoder across threads.
@@ -325,6 +351,7 @@ impl H264Decoder {
             session: ptr::null(),
             cb_state,
             warned: false,
+            last_session_build: None,
         })
     }
 
@@ -362,12 +389,26 @@ impl H264Decoder {
         }
 
         if params_changed && !self.session.is_null() {
+            if self
+                .last_session_build
+                .is_some_and(|t| t.elapsed() < MIN_SESSION_REBUILD_INTERVAL)
+            {
+                // Rate-limit session teardown/recreation against per-frame SPS/PPS cycling.
+                return;
+            }
             self.teardown_session();
             self.warned = false;
         }
 
         if self.session.is_null() {
             if let (Some(_), Some(_)) = (&self.sps, &self.pps) {
+                if self
+                    .last_session_build
+                    .is_some_and(|t| t.elapsed() < MIN_SESSION_REBUILD_INTERVAL)
+                {
+                    return;
+                }
+                self.last_session_build = Some(Instant::now());
                 if let Err(e) = self.build_session() {
                     if !self.warned {
                         self.warned = true;

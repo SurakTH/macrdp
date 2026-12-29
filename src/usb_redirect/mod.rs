@@ -162,14 +162,121 @@ fn release_device(key: &str) {
         .remove(key);
 }
 
+/// USB descriptor / class policy helpers — enforce a default-deny filter on
+/// high-risk kernel USB classes (HID keyboard/mouse bypassing macOS synthetic
+/// input/TCC boundaries, CDC/network interfaces enabling local route injection,
+/// hubs, wireless controllers, and vendor-specific classes) unless explicitly
+/// allowed via `MACRDP_USB_ALLOW_ALL_CLASSES=1` or `MACRDP_USB_ALLOW_CLASSES`.
+const USB_DESC_TYPE_INTERFACE: u8 = 0x04;
+const USB_CLASS_CDC: u8 = 0x02;
+const USB_CLASS_HID: u8 = 0x03;
+const USB_CLASS_HUB: u8 = 0x09;
+const USB_CLASS_CDC_DATA: u8 = 0x0A;
+const USB_CLASS_WIRELESS: u8 = 0xE0;
+const USB_CLASS_VENDOR: u8 = 0xFF;
+
+fn parse_allowed_usb_classes(raw: Option<&str>) -> HashSet<u8> {
+    let mut set = HashSet::new();
+    let Some(raw) = raw else { return set };
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            u8::from_str_radix(hex, 16).ok()
+        } else {
+            tok.parse::<u8>().ok()
+        };
+        if let Some(code) = parsed {
+            set.insert(code);
+        }
+    }
+    set
+}
+
+fn is_restricted_usb_class(class: u8) -> bool {
+    matches!(
+        class,
+        USB_CLASS_CDC
+            | USB_CLASS_HID
+            | USB_CLASS_HUB
+            | USB_CLASS_CDC_DATA
+            | USB_CLASS_WIRELESS
+            | USB_CLASS_VENDOR
+    )
+}
+
+/// Extract every `bInterfaceClass` present in a raw USB Configuration
+/// Descriptor bundle, validating descriptor lengths to stay strictly in bounds.
+fn extract_interface_classes(config_desc: &[u8]) -> Result<Vec<u8>, String> {
+    if config_desc.len() < 9 || config_desc[0] < 9 || config_desc[1] != 0x02 {
+        return Err("malformed configuration descriptor".to_owned());
+    }
+    let declared_total = u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize;
+    let limit = declared_total.min(config_desc.len());
+    let mut classes = Vec::new();
+    let mut off = 0usize;
+    while off + 2 <= limit {
+        let blen = config_desc[off] as usize;
+        let btype = config_desc[off + 1];
+        if blen < 2 || off + blen > limit {
+            return Err("truncated descriptor inside configuration bundle".to_owned());
+        }
+        if btype == USB_DESC_TYPE_INTERFACE {
+            if blen < 9 {
+                return Err("short interface descriptor".to_owned());
+            }
+            classes.push(config_desc[off + 5]);
+        }
+        off += blen;
+    }
+    Ok(classes)
+}
+
+fn check_usb_class_policy_with(
+    device_class: u8,
+    config_desc: &[u8],
+    allow_all: bool,
+    explicit_allow: &HashSet<u8>,
+) -> Result<(), String> {
+    if allow_all {
+        return Ok(());
+    }
+    if device_class != 0
+        && is_restricted_usb_class(device_class)
+        && !explicit_allow.contains(&device_class)
+    {
+        return Err(format!(
+            "USB device class {device_class:#04x} is blocked by default \
+             (set MACRDP_USB_ALLOW_CLASSES={device_class:#04x} or MACRDP_USB_ALLOW_ALL_CLASSES=1 to opt in)"
+        ));
+    }
+    let iface_classes = extract_interface_classes(config_desc)?;
+    for cls in iface_classes {
+        if is_restricted_usb_class(cls) && !explicit_allow.contains(&cls) {
+            return Err(format!(
+                "USB interface class {cls:#04x} is blocked by default \
+                 (set MACRDP_USB_ALLOW_CLASSES={cls:#04x} or MACRDP_USB_ALLOW_ALL_CLASSES=1 to opt in)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_usb_class_policy(device_class: u8, config_desc: &[u8]) -> Result<(), String> {
+    let allow_all = std::env::var("MACRDP_USB_ALLOW_ALL_CLASSES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let explicit =
+        parse_allowed_usb_classes(std::env::var("MACRDP_USB_ALLOW_CLASSES").ok().as_deref());
+    check_usb_class_policy_with(device_class, config_desc, allow_all, &explicit)
+}
+
 /// Presenting-side driver for one redirected USB device, called (with a
 /// [`UsbHandle`] onto it) when the client announces it. Fetches the device
 /// descriptor first (proving the transfer path cross-platform) and dedups on its
 /// hardware identity so one physical device gets one controller (see
 /// [`PRESENTED_DEVICES`]), then hands the handle to [`imp::present_device`] — which
-/// on the entitled macOS build creates a UserHCI controller and answers the
-/// kernel's EP0 transfers by driving this same handle, so the client's device
-/// enumerates locally in `ioreg`.
+/// on the entitled macOS build inspects & caches descriptors, enforces the
+/// device/interface class policy, creates a UserHCI controller, and answers the
+/// kernel's EP0 transfers by driving this same handle.
 fn drive_device(handle: UsbHandle) {
     tokio::spawn(async move {
         // Fetch the descriptor BEFORE claiming: the dedup key is the device's stable
@@ -222,7 +329,7 @@ fn drive_device(handle: UsbHandle) {
             device_class = desc.device_class,
             "USB redirection: device descriptor received (transfer round-trip GO)"
         );
-        imp::present_device(handle).await;
+        imp::present_device(handle, desc.device_class).await;
         release_device(&key);
         info!(identity = %key, "USB redirection: presentation ended — dedup slot released");
     });
@@ -238,7 +345,11 @@ mod imp {
 
     // ---- USB standard-request constants ----
     const USB_REQ_GET_DESCRIPTOR: u8 = 0x06;
+    const USB_DESCRIPTOR_TYPE_DEVICE: u8 = 1;
     const USB_DESCRIPTOR_TYPE_CONFIGURATION: u8 = 2;
+    const MAX_CONFIG_DESCRIPTOR_BYTES: usize = 4096;
+    const MAX_QUEUED_TRANSFERS: usize = 256;
+    const MAX_CONCURRENT_TRANSFERS: usize = 64;
     /// bmRequestType of a standard, device-recipient, device-to-host request —
     /// the exact shape of a standard `GET_DESCRIPTOR`. Class/vendor or
     /// interface/endpoint-directed INs (Get Max LUN `0xa1`, HID report-descriptor
@@ -332,11 +443,11 @@ mod imp {
         },
     }
 
-    /// The ctx handed to the C callbacks: the channel into the driver loop. Leaked
-    /// for the controller's lifetime (a late callback after teardown is harmless —
-    /// the send just fails once the receiver is gone). Bounded per presented device.
+    /// The ctx handed to the C callbacks: a bounded channel into the driver
+    /// loop. Leaked for the controller's lifetime (a late callback after
+    /// teardown is harmless — `try_send` just drops once the receiver is gone).
     struct CallbackCtx {
-        tx: tokio::sync::mpsc::UnboundedSender<TransferReq>,
+        tx: tokio::sync::mpsc::Sender<TransferReq>,
     }
 
     extern "C" fn control_in_cb(ctx: *mut c_void, token: u64, setup8: *const u8, max_len: u32) {
@@ -345,7 +456,7 @@ mod imp {
         let ctx = unsafe { &*(ctx as *const CallbackCtx) };
         let mut setup = [0u8; 8];
         unsafe { std::ptr::copy_nonoverlapping(setup8, setup.as_mut_ptr(), 8) };
-        let _ = ctx.tx.send(TransferReq::ControlIn {
+        let _ = ctx.tx.try_send(TransferReq::ControlIn {
             token,
             setup,
             max_len,
@@ -369,7 +480,9 @@ mod imp {
         } else {
             Vec::new()
         };
-        let _ = ctx.tx.send(TransferReq::ControlOut { token, setup, data });
+        let _ = ctx
+            .tx
+            .try_send(TransferReq::ControlOut { token, setup, data });
     }
 
     extern "C" fn bulk_cb(
@@ -389,7 +502,7 @@ mod imp {
         } else {
             Vec::new()
         };
-        let _ = ctx.tx.send(TransferReq::Bulk {
+        let _ = ctx.tx.try_send(TransferReq::Bulk {
             token,
             endpoint_address: endpoint_address as u8,
             is_in,
@@ -408,18 +521,13 @@ mod imp {
     unsafe impl Send for ControllerHandle {}
     unsafe impl Sync for ControllerHandle {}
     impl ControllerHandle {
-        /// Complete an IN transfer (control-IN or bulk-IN): `bytes` are copied into
-        /// the kernel's transfer buffer.
-        fn complete_in(&self, token: u64, bytes: &[u8], status: i32) {
-            unsafe {
-                macrdp_usb_complete_transfer(
-                    self.0,
-                    token,
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
-                    status,
-                )
-            };
+        /// Complete an IN transfer (control-IN or bulk-IN): `bytes` are clamped
+        /// to `max_len` before crossing FFI so an oversized client URB cannot
+        /// trigger redundant multi-MB copies or u32 truncation.
+        fn complete_in(&self, token: u64, bytes: &[u8], max_len: u32, status: i32) {
+            let clamped = &bytes[..bytes.len().min(max_len as usize)];
+            let len = u32::try_from(clamped.len()).unwrap_or(u32::MAX);
+            unsafe { macrdp_usb_complete_transfer(self.0, token, clamped.as_ptr(), len, status) };
         }
 
         /// Complete an OUT transfer: no data to copy back; `moved` is the number of
@@ -430,25 +538,79 @@ mod imp {
     }
     impl Drop for ControllerHandle {
         fn drop(&mut self) {
-            unsafe { macrdp_usb_controller_destroy(self.0) };
+            let raw = self.0;
+            self.0 = std::ptr::null_mut();
+            if raw.is_null() {
+                return;
+            }
+            // Offload `macrdp_usb_controller_destroy` (`dispatch_sync` + `[iface destroy]`)
+            // when dropped on a Tokio async worker so we never stall the reactor.
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let raw_addr = raw as usize;
+                rt.spawn_blocking(move || unsafe {
+                    macrdp_usb_controller_destroy(raw_addr as *mut c_void);
+                });
+            } else {
+                unsafe { macrdp_usb_controller_destroy(raw) };
+            }
         }
     }
 
-    /// Present the client's device locally: create the UserHCI controller and
-    /// service its transfers (EP0 control IN/OUT + bulk/interrupt) from the client
-    /// over `handle`. A no-op (logs once) when the controller can't be created —
-    /// e.g. a plain `cargo` build without the
-    /// `com.apple.developer.usb.host-controller-interface` entitlement. Runs until
-    /// `handle.closed()` fires (the owning device processor dropped on disconnect),
-    /// then destroys the controller; every in-flight transfer await also races
-    /// `closed()` inside `UsbHandle`, so a disconnect mid-transfer can't wedge the
-    /// teardown. Fuller lifecycle (mid-session retract / multi-device) is deferred.
-    pub async fn present_device(handle: UsbHandle) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TransferReq>();
-        // Leak the ctx (a small, bounded per-presentation allocation) so a C
-        // callback that races teardown stays memory-safe — the send just fails
-        // once `rx` is dropped. Freeing it needs a guaranteed-drained queue,
-        // which the controller destroy doesn't promise; not worth the risk.
+    /// Present the client's device locally: first fetch + validate raw Device
+    /// and Configuration descriptors against the USB class security policy
+    /// (BEFORE creating any kernel UserHCI controller), then create the
+    /// controller and service bounded transfers while serving cached validated
+    /// descriptors for EP0 enumeration so a client cannot swap descriptors.
+    pub async fn present_device(handle: UsbHandle, device_class: u8) {
+        // Fetch raw Device Descriptor + full Configuration Descriptor + pipes
+        // BEFORE instantiating `IOUSBHostControllerInterface` so blocked classes
+        // or stalling peers never touch the macOS kernel USB stack.
+        let cached_dev_desc = match tokio::time::timeout(
+            super::USB_DESCRIPTOR_TIMEOUT,
+            handle.get_descriptor(USB_DESCRIPTOR_TYPE_DEVICE, 0, 0, 18),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) if bytes.len() >= 18 => bytes,
+            Ok(Ok(bytes)) => {
+                warn!(
+                    len = bytes.len(),
+                    "USB redirection: short raw device descriptor — refusing to present"
+                );
+                return;
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "USB redirection: raw device-descriptor fetch failed — refusing to present");
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    "USB redirection: raw device-descriptor fetch timed out — refusing to present"
+                );
+                return;
+            }
+        };
+
+        let (cached_cfg_desc, pipes_res) = match fetch_and_select_client_config(&handle).await {
+            Ok((cfg_desc, pipes_res)) => (cfg_desc, pipes_res),
+            Err(e) => {
+                warn!(error = %e, "USB redirection: configuration descriptor fetch failed — refusing to present");
+                return;
+            }
+        };
+
+        if let Err(reason) = super::check_usb_class_policy(device_class, &cached_cfg_desc) {
+            warn!(reason = %reason, "USB redirection: blocked device by USB class policy");
+            return;
+        }
+        // Also validate the device class byte inside the cached raw descriptor
+        // so it matches the checked descriptor.
+        if let Err(reason) = super::check_usb_class_policy(cached_dev_desc[4], &cached_cfg_desc) {
+            warn!(reason = %reason, "USB redirection: blocked device by raw descriptor class policy");
+            return;
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<TransferReq>(MAX_QUEUED_TRANSFERS);
         let ctx = Box::into_raw(Box::new(CallbackCtx { tx }));
         let mut err: c_int = 0;
         let raw = unsafe {
@@ -464,23 +626,12 @@ mod imp {
             warn!(err, "USB redirection: UserHCI controller unavailable (needs the entitled build) — not presenting");
             return;
         }
-        // Arc so per-transfer service tasks can complete after the loop exits; the
-        // ObjC controller is destroyed only when the last in-flight task drops its
-        // clone, so a completion can never race the destroy.
         let controller = std::sync::Arc::new(ControllerHandle(raw));
         info!("USB redirection: UserHCI controller created — presenting the client's device (watch `ioreg -p IOUSB`)");
 
-        // Configure the client's device + learn its endpoint pipe handles — the
-        // prerequisite for bulk transfers (which address the endpoint by the pipe
-        // handle SelectConfiguration returns). `pipe_map` maps a bulk endpoint's
-        // address (e.g. 0x01 OUT, 0x82 IN) to its client pipe handle. Best-effort:
-        // control-only enumeration still works without it (bulk just can't run).
         let mut pipe_map: HashMap<u8, u32> = HashMap::new();
-        // Non-bulk (interrupt) IN endpoints must not HALT on a transient failure —
-        // see the bulk-IN error arm below. Track them so mass-storage BULK pipes
-        // keep the strict stall.
         let mut interrupt_eps: HashSet<u8> = HashSet::new();
-        match select_client_config(&handle).await {
+        match pipes_res {
             Ok(pipes) => {
                 for p in &pipes {
                     info!(
@@ -504,16 +655,10 @@ mod imp {
             }
         }
 
-        // Service each raised transfer in ITS OWN task, so endpoints don't block
-        // each other — the ObjC ring walk already serializes per endpoint (at most
-        // one outstanding forwarded transfer each), and cross-endpoint concurrency
-        // is how a real host controller behaves. Serializing everything through one
-        // await was a deadlock-by-design for any device with a long-outstanding
-        // transfer (an interrupt-IN idles until the device has data — HID) and let a
-        // wedged bulk block the mass-storage RESET control-OUT queued behind it —
-        // the exact recovery it exists for. A transfer failure stalls just that
-        // transfer (the class driver retries / resets); teardown is solely
-        // handle.closed() (link death), which also aborts every in-flight await.
+        let cached_dev_desc = std::sync::Arc::new(cached_dev_desc);
+        let cached_cfg_desc = std::sync::Arc::new(cached_cfg_desc);
+        let in_flight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRANSFERS));
+
         loop {
             let req = tokio::select! {
                 maybe = rx.recv() => match maybe {
@@ -525,6 +670,25 @@ mod imp {
                     break;
                 }
             };
+            let Ok(permit) = std::sync::Arc::clone(&in_flight).try_acquire_owned() else {
+                warn!("USB redirection: max concurrent transfer cap reached — stalling transfer");
+                match req {
+                    TransferReq::ControlIn { token, .. } => {
+                        controller.complete_in(token, &[], 0, STATUS_STALL);
+                    }
+                    TransferReq::ControlOut { token, .. } => {
+                        controller.complete_out(token, 0, STATUS_STALL);
+                    }
+                    TransferReq::Bulk { token, is_in, .. } => {
+                        if is_in {
+                            controller.complete_in(token, &[], 0, STATUS_STALL);
+                        } else {
+                            controller.complete_out(token, 0, STATUS_STALL);
+                        }
+                    }
+                }
+                continue;
+            };
             match req {
                 TransferReq::ControlIn {
                     token,
@@ -533,16 +697,30 @@ mod imp {
                 } => {
                     let handle = handle.clone();
                     let controller = std::sync::Arc::clone(&controller);
+                    let cached_dev_desc = std::sync::Arc::clone(&cached_dev_desc);
+                    let cached_cfg_desc = std::sync::Arc::clone(&cached_cfg_desc);
                     tokio::spawn(async move {
-                        // A standard device-recipient GET_DESCRIPTOR rides the
-                        // dedicated descriptor URB (the verified enumeration path);
-                        // every other IN (class/vendor like Get Max LUN, or
-                        // interface-directed like a HID report-descriptor read)
-                        // forwards generically with its raw SETUP preserved.
+                        let _permit = permit;
+                        // Serve our pre-validated Device and Configuration[0]
+                        // descriptors from cache so a malicious client cannot
+                        // swap device/interface classes after policy inspection.
+                        if setup[0] == USB_BMREQ_STANDARD_DEVICE_IN
+                            && setup[1] == USB_REQ_GET_DESCRIPTOR
+                        {
+                            let desc_type = setup[3];
+                            let desc_idx = setup[2];
+                            if desc_type == USB_DESCRIPTOR_TYPE_DEVICE && desc_idx == 0 {
+                                controller.complete_in(token, &cached_dev_desc, max_len, STATUS_OK);
+                                return;
+                            }
+                            if desc_type == USB_DESCRIPTOR_TYPE_CONFIGURATION && desc_idx == 0 {
+                                controller.complete_in(token, &cached_cfg_desc, max_len, STATUS_OK);
+                                return;
+                            }
+                        }
                         let result = if setup[0] == USB_BMREQ_STANDARD_DEVICE_IN
                             && setup[1] == USB_REQ_GET_DESCRIPTOR
                         {
-                            // GET_DESCRIPTOR wValue: high byte = type, low = index.
                             let lang_id = u16::from_le_bytes([setup[4], setup[5]]);
                             handle
                                 .get_descriptor(setup[3], setup[2], lang_id, max_len)
@@ -551,7 +729,7 @@ mod imp {
                             handle.control_transfer_in(setup, max_len).await
                         };
                         match result {
-                            Ok(bytes) => controller.complete_in(token, &bytes, STATUS_OK),
+                            Ok(bytes) => controller.complete_in(token, &bytes, max_len, STATUS_OK),
                             Err(e) => {
                                 warn!(
                                     error = %e,
@@ -562,17 +740,16 @@ mod imp {
                                     windex = format_args!("{:#06x}", u16::from_le_bytes([setup[4], setup[5]])),
                                     "USB redirection: control-IN forward failed — stalling"
                                 );
-                                controller.complete_in(token, &[], STATUS_STALL);
+                                controller.complete_in(token, &[], 0, STATUS_STALL);
                             }
                         }
                     });
                 }
                 TransferReq::ControlOut { token, setup, data } => {
-                    // Forward a host->device EP0 request to the real device (e.g. a
-                    // mass-storage Bulk-Only Reset / Clear-Feature(HALT)).
                     let handle = handle.clone();
                     let controller = std::sync::Arc::clone(&controller);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         match handle.control_transfer_out(setup, data).await {
                             Ok(()) => controller.complete_out(token, 0, STATUS_OK),
                             Err(e) => {
@@ -609,33 +786,20 @@ mod imp {
                     let handle = handle.clone();
                     let controller = std::sync::Arc::clone(&controller);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if is_in {
                             match handle.bulk_transfer_in(pipe, length).await {
-                                Ok(bytes) => controller.complete_in(token, &bytes, STATUS_OK),
+                                Ok(bytes) => {
+                                    controller.complete_in(token, &bytes, length, STATUS_OK)
+                                }
                                 Err(e) => {
-                                    // An INTERRUPT-IN endpoint must not HALT on a
-                                    // transient device failure. mstsc intermittently
-                                    // fails an interrupt read with hresult 0x8007001f
-                                    // (ERROR_GEN_FAILURE); completing that as a STALL
-                                    // makes the macOS class driver give up polling the
-                                    // pipe — e.g. a redirected gamepad goes dead
-                                    // ("hang") after a few seconds. Treat a transient
-                                    // failure as an EMPTY poll (0 bytes, success) so the
-                                    // OS keeps the pipe alive and re-polls (interrupt
-                                    // "no data ready" semantics — one dropped report is
-                                    // imperceptible, and the next poll gets fresh state).
-                                    // Link death (channel closed) is fatal → stall so
-                                    // teardown proceeds. BULK endpoints (mass storage)
-                                    // keep the strict stall: a real bulk error must
-                                    // surface, and faking a short read would corrupt the
-                                    // transfer.
                                     let fatal = e.to_string().contains("channel closed");
                                     if is_interrupt && !fatal {
                                         info!(error = %e, endpoint = format_args!("{:#04x}", endpoint_address), "USB redirection: interrupt-IN transient failure — completing as an empty poll to keep the pipe alive");
-                                        controller.complete_in(token, &[], STATUS_OK);
+                                        controller.complete_in(token, &[], 0, STATUS_OK);
                                     } else {
                                         warn!(error = %e, endpoint = format_args!("{:#04x}", endpoint_address), requested = length, "USB redirection: bulk IN failed — stalling");
-                                        controller.complete_in(token, &[], STATUS_STALL);
+                                        controller.complete_in(token, &[], 0, STATUS_STALL);
                                     }
                                 }
                             }
@@ -656,51 +820,57 @@ mod imp {
         drop(controller);
     }
 
-    /// Fetch the full configuration descriptor (header first for `wTotalLength`,
-    /// then the whole thing) and SelectConfiguration on the client, returning the
-    /// opened endpoint pipes.
-    async fn select_client_config(handle: &UsbHandle) -> anyhow::Result<Vec<UsbPipe>> {
+    /// Fetch the full configuration descriptor (both steps bounded by
+    /// `USB_DESCRIPTOR_TIMEOUT` and capped at `MAX_CONFIG_DESCRIPTOR_BYTES`)
+    /// and attempt `SelectConfiguration` on the client.
+    async fn fetch_and_select_client_config(
+        handle: &UsbHandle,
+    ) -> anyhow::Result<(Vec<u8>, anyhow::Result<Vec<UsbPipe>>)> {
         info!("USB redirection: fetching configuration-descriptor header");
-        let hdr = handle
-            .get_descriptor(USB_DESCRIPTOR_TYPE_CONFIGURATION, 0, 0, 9)
-            .await?;
+        let hdr = tokio::time::timeout(
+            super::USB_DESCRIPTOR_TIMEOUT,
+            handle.get_descriptor(USB_DESCRIPTOR_TYPE_CONFIGURATION, 0, 0, 9),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("configuration-descriptor header fetch timed out"))??;
         if hdr.len() < 4 {
             anyhow::bail!(
                 "short configuration-descriptor header ({} bytes)",
                 hdr.len()
             );
         }
-        let total_len = u16::from_le_bytes([hdr[2], hdr[3]]);
+        let total_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+        if !(9..=MAX_CONFIG_DESCRIPTOR_BYTES).contains(&total_len) {
+            anyhow::bail!(
+                "configuration descriptor total_len {total_len} out of bounds (9..={MAX_CONFIG_DESCRIPTOR_BYTES})"
+            );
+        }
         info!(
             total_len,
             "USB redirection: fetching full configuration descriptor"
         );
-        let full = handle
-            .get_descriptor(
-                USB_DESCRIPTOR_TYPE_CONFIGURATION,
-                0,
-                0,
-                u32::from(total_len),
-            )
-            .await?;
+        let full = tokio::time::timeout(
+            super::USB_DESCRIPTOR_TIMEOUT,
+            handle.get_descriptor(USB_DESCRIPTOR_TYPE_CONFIGURATION, 0, 0, total_len as u32),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("full configuration-descriptor fetch timed out"))??;
         info!(
             bytes = full.len(),
             "USB redirection: sending SelectConfiguration"
         );
-        // A client that can't configure the device (e.g. a macOS client whose
-        // kernel driver holds a mass-storage interface, so libusb can't claim it)
-        // may fail the URB without a completion — bound the wait so we don't hang.
-        match tokio::time::timeout(
+        let pipes_res = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             handle.select_configuration(&full),
         )
         .await
         {
             Ok(result) => result,
-            Err(_) => anyhow::bail!(
+            Err(_) => Err(anyhow::anyhow!(
                 "SelectConfiguration timed out — client did not complete it (interface claimable?)"
-            ),
-        }
+            )),
+        };
+        Ok((full, pipes_res))
     }
 }
 
@@ -713,7 +883,7 @@ mod imp {
         1
     }
 
-    pub async fn present_device(_handle: UsbHandle) {
+    pub async fn present_device(_handle: UsbHandle, _device_class: u8) {
         // USB presenting is macOS-only (IOUSBHost UserHCI); no-op elsewhere.
     }
 }
@@ -757,5 +927,45 @@ mod tests {
         );
         release_device(a);
         release_device(b);
+    }
+
+    #[test]
+    fn usb_class_policy_blocks_hid_cdc_hub_and_vendor_by_default() {
+        use super::{check_usb_class_policy_with, parse_allowed_usb_classes};
+        let mk_cfg = |iface_class: u8| -> Vec<u8> {
+            vec![
+                0x09,
+                0x02,
+                0x12,
+                0x00,
+                0x01,
+                0x01,
+                0x00,
+                0x80,
+                0x32,
+                0x09,
+                0x04,
+                0x00,
+                0x00,
+                0x00,
+                iface_class,
+                0x00,
+                0x00,
+                0x00,
+            ]
+        };
+        let empty = parse_allowed_usb_classes(None);
+        // Mass storage (0x08) and SmartCard (0x0B) allowed by default.
+        assert!(check_usb_class_policy_with(0x00, &mk_cfg(0x08), false, &empty).is_ok());
+        assert!(check_usb_class_policy_with(0x00, &mk_cfg(0x0B), false, &empty).is_ok());
+        // HID (0x03), CDC (0x02), Hub (0x09), Vendor (0xFF) blocked by default.
+        assert!(check_usb_class_policy_with(0x00, &mk_cfg(0x03), false, &empty).is_err());
+        assert!(check_usb_class_policy_with(0x00, &mk_cfg(0x02), false, &empty).is_err());
+        assert!(check_usb_class_policy_with(0x09, &mk_cfg(0x09), false, &empty).is_err());
+        assert!(check_usb_class_policy_with(0xFF, &mk_cfg(0xFF), false, &empty).is_err());
+        // Explicit allowlist and allow_all override work.
+        let allow_hid = parse_allowed_usb_classes(Some("0x03"));
+        assert!(check_usb_class_policy_with(0x00, &mk_cfg(0x03), false, &allow_hid).is_ok());
+        assert!(check_usb_class_policy_with(0xFF, &mk_cfg(0xFF), true, &empty).is_ok());
     }
 }

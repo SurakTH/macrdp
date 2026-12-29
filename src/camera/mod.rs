@@ -59,26 +59,46 @@ pub(crate) fn camera_dump_enabled() -> bool {
     )
 }
 
-/// Stable UID of the "macrdp Camera" virtual device — MUST match the `deviceID`
-/// UUID the CoreMediaIO extension sets (`gui/Sources/macrdpcamera/main.swift`). The
-/// sink-feed producer (`feed.rs`) matches the CMIO device on this exact string.
+/// Stable UIDs of the "macrdp Camera" virtual device — primary is S' MacRDP's
+/// fork-specific UUID (matching `gui/Sources/macrdpcamera/main.swift`), with
+/// the legacy upstream UUID kept as fallback so previously-activated extensions
+/// continue to work without requiring immediate reinstallation.
 #[cfg(target_os = "macos")]
-const MACRDP_CAMERA_DEVICE_UID: &str = "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F0";
+pub(super) const MACRDP_CAMERA_DEVICE_UIDS: &[&str] = &[
+    "9A4E2C1D-7B3F-4E8A-9C12-5D6E7F8A9B0C",
+    "6F1B2C3D-4E5A-6B7C-8D9E-A0B1C2D3E4F0",
+];
 
-/// Phase-2a verification sink: writes the raw H.264 **Annex-B elementary stream**
-/// to a file so it can be played back (`ffplay`/VLC) to confirm the redirected
-/// webcam is a real, decodable, live image — zero decode code, just I/O. Capped so
-/// it can't fill the disk. On macOS this also drives the VideoToolbox decoder
-/// (`decode.rs`) — the Phase-2b path that produces `CVPixelBuffer`s for Phase 3.
+/// Cap on a single incoming H.264 access unit (4 MiB) so an untrusted client
+/// cannot queue multi-hundred-MiB allocations in the decode worker.
+#[cfg(target_os = "macos")]
+const MAX_CAMERA_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum accepted webcam frame dimensions (4K UHD) to prevent unbounded
+/// decoder / PNG-dump allocations from spoofed media types.
+#[cfg(target_os = "macos")]
+const MAX_CAMERA_WIDTH: u32 = 4096;
+#[cfg(target_os = "macos")]
+const MAX_CAMERA_HEIGHT: u32 = 2160;
+
+#[cfg(target_os = "macos")]
+enum CameraWorkerCmd {
+    Reset { width: u32, height: u32 },
+    Frame(Vec<u8>),
+}
+
+/// Phase-2a/2b/3b decode worker: single persistent thread per `CameraSink` that
+/// owns `H264Decoder` + `CameraFeed`. Media-type renegotiations enqueue a
+/// `Reset` command so the old CMIO sink is always stopped before the new one
+/// starts, WITHOUT blocking the Tokio async DVC task on `thread::join()`.
 #[cfg(target_os = "macos")]
 struct CameraDecodeWorker {
     queue: std::sync::Arc<(std::sync::Mutex<CameraDecodeQueue>, std::sync::Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
 struct CameraDecodeQueue {
-    frames: std::collections::VecDeque<Vec<u8>>,
+    cmds: std::collections::VecDeque<CameraWorkerCmd>,
     closed: bool,
 }
 
@@ -87,71 +107,117 @@ impl CameraDecodeWorker {
     const MAX_QUEUED_FRAMES: usize = 8;
 
     fn spawn(width: u32, height: u32) -> Self {
+        let mut cmds = std::collections::VecDeque::with_capacity(Self::MAX_QUEUED_FRAMES + 1);
+        cmds.push_back(CameraWorkerCmd::Reset { width, height });
         let queue = std::sync::Arc::new((
             std::sync::Mutex::new(CameraDecodeQueue {
-                frames: std::collections::VecDeque::with_capacity(Self::MAX_QUEUED_FRAMES),
+                cmds,
                 closed: false,
             }),
             std::sync::Condvar::new(),
         ));
         let worker_queue = std::sync::Arc::clone(&queue);
-        let thread = std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("macrdp-camera-decode".into())
             .spawn(move || {
-                let feed = match feed::CameraFeed::new() {
-                    Ok(f) => Some(f),
-                    Err(e) => {
-                        tracing::info!(
-                            error = %e,
-                            "camera Phase-3b: no sink feed (extension inactive?) — decoding only"
-                        );
-                        None
-                    }
-                };
-                let mut decoder = match decode::H264Decoder::new(width, height, feed) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "camera: VideoToolbox decoder init failed");
-                        let (lock, _) = &*worker_queue;
-                        if let Ok(mut q) = lock.lock() {
-                            q.closed = true;
-                            q.frames.clear();
-                        }
-                        return;
-                    }
-                };
+                let mut decoder: Option<decode::H264Decoder> = None;
                 loop {
-                    let frame = {
+                    let cmd = {
                         let (lock, cv) = &*worker_queue;
-                        let mut q = lock.lock().unwrap();
-                        while q.frames.is_empty() && !q.closed {
-                            q = cv.wait(q).unwrap();
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.cmds.is_empty() && !q.closed {
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                         if q.closed {
                             break;
                         }
-                        q.frames.pop_front()
+                        q.cmds.pop_front()
                     };
-                    if let Some(au) = frame {
-                        decoder.decode(&au);
+                    match cmd {
+                        Some(CameraWorkerCmd::Reset { width, height }) => {
+                            // Drop old decoder + CMIO feed BEFORE opening the new one.
+                            decoder = None;
+                            if width == 0
+                                || height == 0
+                                || width > MAX_CAMERA_WIDTH
+                                || height > MAX_CAMERA_HEIGHT
+                            {
+                                tracing::warn!(
+                                    width,
+                                    height,
+                                    "camera: rejecting out-of-range dimensions"
+                                );
+                                continue;
+                            }
+                            let feed = match feed::CameraFeed::new() {
+                                Ok(f) => Some(f),
+                                Err(e) => {
+                                    tracing::info!(
+                                        error = %e,
+                                        "camera Phase-3b: no sink feed (extension inactive?) — decoding only"
+                                    );
+                                    None
+                                }
+                            };
+                            match decode::H264Decoder::new(width, height, feed) {
+                                Ok(d) => decoder = Some(d),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "camera: VideoToolbox decoder init failed"
+                                    );
+                                }
+                            }
+                        }
+                        Some(CameraWorkerCmd::Frame(au)) => {
+                            if let Some(d) = decoder.as_mut() {
+                                d.decode(&au);
+                            }
+                        }
+                        None => {}
                     }
                 }
                 drop(decoder);
-            })
-            .ok();
-        Self { queue, thread }
+            });
+        Self { queue }
     }
 
-    fn enqueue(&self, data: &[u8]) {
+    fn reset(&self, width: u32, height: u32) {
         let (lock, cv) = &*self.queue;
-        let mut q = lock.lock().unwrap();
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return;
         }
-        if q.frames.len() >= Self::MAX_QUEUED_FRAMES {
-            q.frames.pop_front();
+        q.cmds.clear();
+        q.cmds.push_back(CameraWorkerCmd::Reset { width, height });
+        cv.notify_one();
+    }
+
+    fn enqueue(&self, data: &[u8]) {
+        if data.is_empty() || data.len() > MAX_CAMERA_SAMPLE_BYTES {
+            return;
         }
-        q.frames.push_back(data.to_vec());
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return;
+        }
+        // Evict the oldest pending Frame (never a pending Reset) when full.
+        let frame_count = q
+            .cmds
+            .iter()
+            .filter(|c| matches!(c, CameraWorkerCmd::Frame(_)))
+            .count();
+        if frame_count >= Self::MAX_QUEUED_FRAMES {
+            if let Some(pos) = q
+                .cmds
+                .iter()
+                .position(|c| matches!(c, CameraWorkerCmd::Frame(_)))
+            {
+                q.cmds.remove(pos);
+            }
+        }
+        q.cmds.push_back(CameraWorkerCmd::Frame(data.to_vec()));
         cv.notify_one();
     }
 }
@@ -160,16 +226,10 @@ impl CameraDecodeWorker {
 impl Drop for CameraDecodeWorker {
     fn drop(&mut self) {
         let (lock, cv) = &*self.queue;
-        if let Ok(mut q) = lock.lock() {
-            q.closed = true;
-            q.frames.clear();
-            cv.notify_all();
-        }
-        // Wait for the worker to drop `H264Decoder`/`CameraFeed` (stopping the
-        // CMIO sink stream) before any renegotiated feed starts a new stream.
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.cmds.clear();
+        cv.notify_all();
     }
 }
 
@@ -177,17 +237,21 @@ struct CameraSink {
     format: u8,
     width: u32,
     height: u32,
-    /// Raw-stream dump (Phase 2a). `None` once the cap is hit or on open failure.
+    /// Raw-stream dump (Phase 2a). `None` once the session cap is hit or on open failure.
     dump: Option<std::fs::File>,
+    /// Session-wide cumulative dumped bytes (never reset across `on_media_type`).
     dumped_bytes: u64,
+    dump_files_created: u32,
     frames: u64,
     dump_path: std::path::PathBuf,
     #[cfg(target_os = "macos")]
     worker: Option<CameraDecodeWorker>,
 }
 
-/// Cap the raw-stream dump (~10 MiB ≈ 25–30 s at 1080p20) so it can't grow forever.
+/// Session-wide cap on the raw-stream dump (~10 MiB ≈ 25–30 s at 1080p20) so
+/// renegotiation cycling cannot bypass the cap and exhaust disk.
 const DUMP_CAP_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_DUMP_FILES: u32 = 8;
 
 impl CameraSink {
     fn new() -> Self {
@@ -197,6 +261,7 @@ impl CameraSink {
             height: 0,
             dump: None,
             dumped_bytes: 0,
+            dump_files_created: 0,
             frames: 0,
             dump_path: std::path::PathBuf::new(),
             #[cfg(target_os = "macos")]
@@ -207,29 +272,37 @@ impl CameraSink {
 
 impl CameraSampleSink for CameraSink {
     fn on_media_type(&mut self, format: u8, width: u32, height: u32) {
-        // Tear down any previous decoder/CMIO feed FIRST so its Drop stops the
-        // old stream BEFORE a renegotiated media type starts a fresh one (and
-        // non-H.264 switches never feed garbage into a stale H.264 decoder).
-        #[cfg(target_os = "macos")]
-        {
-            self.worker = None;
-        }
         self.dump = None;
-        self.dumped_bytes = 0;
         self.format = format;
         self.width = width;
         self.height = height;
         // Opt-in raw-stream dump (H.264 only — MJPG/raw would need a different
         // container/verification). Off unless MACRDP_CAMERA_DUMP=1.
-        if format == FORMAT_H264 && camera_dump_enabled() {
+        if format == FORMAT_H264
+            && camera_dump_enabled()
+            && self.dumped_bytes < DUMP_CAP_BYTES
+            && self.dump_files_created < MAX_DUMP_FILES
+        {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
             let path = std::env::temp_dir().join(format!(
-                "macrdp-camera-{}-{}x{}.h264",
+                "macrdp-camera-{}-{}x{}-{nanos}.h264",
                 std::process::id(),
                 width,
                 height
             ));
-            match std::fs::File::create(&path) {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(&path) {
                 Ok(f) => {
+                    self.dump_files_created += 1;
                     tracing::info!(
                         path = %path.display(),
                         width,
@@ -241,39 +314,45 @@ impl CameraSampleSink for CameraSink {
                 }
                 Err(e) => tracing::warn!(error = %e, "camera: could not open the H.264 dump file"),
             }
-        } else if camera_dump_enabled() {
+        } else if camera_dump_enabled() && format != FORMAT_H264 {
             tracing::info!(
                 format = format_args!("0x{format:02x}"),
                 "camera: non-H.264 format — raw-stream dump skipped"
             );
         }
-        // Phase 2b/3b (macOS): stand up the VideoToolbox decoder for H.264, and
-        // (Phase 3b) a CoreMediaIO sink feed to present the decoded frames as the
-        // "macrdp Camera". The feed is best-effort — if the camera system extension
-        // isn't installed/active there's no device to feed, so we just decode.
+        // Phase 2b/3b (macOS): stand up or reset the persistent decode worker
+        // without blocking Tokio on `thread::join()`.
         #[cfg(target_os = "macos")]
         if format == FORMAT_H264 {
-            self.worker = Some(CameraDecodeWorker::spawn(width, height));
+            if let Some(w) = self.worker.as_ref() {
+                w.reset(width, height);
+            } else {
+                self.worker = Some(CameraDecodeWorker::spawn(width, height));
+            }
+        } else {
+            self.worker = None;
         }
     }
 
     fn on_sample(&mut self, data: &[u8]) {
         self.frames += 1;
-        // Phase 2a: append the Annex-B access unit to the dump (until capped).
+        // Phase 2a: append the Annex-B access unit to the dump (until session cap).
         if let Some(f) = self.dump.as_mut() {
             use std::io::Write;
             if self.dumped_bytes < DUMP_CAP_BYTES {
-                if let Err(e) = f.write_all(data) {
+                let remaining = (DUMP_CAP_BYTES - self.dumped_bytes) as usize;
+                let slice = &data[..data.len().min(remaining)];
+                if let Err(e) = f.write_all(slice) {
                     tracing::warn!(error = %e, "camera: H.264 dump write failed — stopping dump");
                     self.dump = None;
                 } else {
-                    self.dumped_bytes += data.len() as u64;
+                    self.dumped_bytes = self.dumped_bytes.saturating_add(slice.len() as u64);
                     if self.dumped_bytes >= DUMP_CAP_BYTES {
                         tracing::info!(
                             path = %self.dump_path.display(),
                             frames = self.frames,
                             bytes = self.dumped_bytes,
-                            "camera Phase-2a: H.264 dump reached its cap — play it to confirm a live image"
+                            "camera Phase-2a: H.264 dump reached its session cap — play it to confirm a live image"
                         );
                         let _ = f.flush();
                         self.dump = None;

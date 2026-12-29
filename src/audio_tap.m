@@ -59,10 +59,11 @@ static OSStatus receiveAudio(AudioObjectID device, const AudioTimeStamp *now,
         slot->count = count;
     } else if (right && left->mNumberChannels == 1 && right->mNumberChannels == 1 &&
                right->mData && right->mDataByteSize == left->mDataByteSize) {
+        if ((left->mDataByteSize % sizeof(float)) != 0) return noErr;
         uint32_t count = left->mDataByteSize / sizeof(float);
         if (count == 0 || count > TapMaxFrames) return noErr;
-        memcpy(slot->left, left->mData, left->mDataByteSize);
-        memcpy(slot->right, right->mData, right->mDataByteSize);
+        memcpy(slot->left, left->mData, (size_t)count * sizeof(float));
+        memcpy(slot->right, right->mData, (size_t)count * sizeof(float));
         slot->count = count;
     } else {
         return noErr;
@@ -189,7 +190,9 @@ MacAudioTap *macrdp_audio_tap_open(OSStatus *error) {
 
 uint32_t macrdp_audio_tap_read(MacAudioTap *tap, float *left, float *right, uint32_t capacity, uint64_t *ageNanos) {
     uint32_t read = atomic_load_explicit(&tap->readIndex, memory_order_relaxed);
-    uint32_t write = atomic_load_explicit(&tap->writeIndex, memory_order_acquire);
+    // SeqCst load pairs with macrdp_audio_tap_clear_signal() + producer's
+    // seq_cst fence so Dekker wakeup cannot be reordered under formal C11.
+    uint32_t write = atomic_load_explicit(&tap->writeIndex, memory_order_seq_cst);
     if (write == read) return 0;
     // If the reader fell behind, prioritize recent samples. The producer
     // cannot overwrite any of these slots until readIndex advances.

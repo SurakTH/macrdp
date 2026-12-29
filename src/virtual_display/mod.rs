@@ -1734,10 +1734,30 @@ mod macos {
         /// Always returns 0 (nothing to report synchronously); failures are
         /// logged from the thread.
         pub fn reassert_blanking(&self) -> usize {
+            static REFIT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if REFIT_IN_FLIGHT
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return 0;
+            }
             let vd = self.virtual_id;
             let active = self.refit_active.clone();
             std::thread::spawn(move || {
-                let active = active.lock().expect("shield refit mutex poisoned");
+                struct Guard;
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        REFIT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = Guard;
+                let active = active.lock().unwrap_or_else(|e| e.into_inner());
                 if !*active {
                     return;
                 }
@@ -1758,10 +1778,7 @@ mod macos {
 
             // Lower the shields first so the panels are usable again even if
             // the arrangement restore below fails.
-            *self
-                .refit_active
-                .lock()
-                .expect("shield refit mutex poisoned") = false;
+            *self.refit_active.lock().unwrap_or_else(|e| e.into_inner()) = false;
             if let Err(e) = crate::shield::hide() {
                 tracing::warn!(
                     "could not lower the shield windows: {e:#} — they will vanish \

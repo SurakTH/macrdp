@@ -1960,6 +1960,21 @@ mod macos {
         extern "C" {
             static kCGDisplayStreamYCbCrMatrix_ITU_R_709_2: *const CFStringOpaque;
         }
+        // Compile-time guard: `SCStreamConfiguration` must stay pointer-sized
+        // and pointer-aligned so the layout pun below cannot silently corrupt
+        // memory if `screencapturekit` changes its representation.
+        const {
+            assert!(
+                std::mem::size_of::<SCStreamConfiguration>()
+                    == std::mem::size_of::<*mut objc2::runtime::AnyObject>(),
+                "SCStreamConfiguration must remain pointer-sized"
+            );
+            assert!(
+                std::mem::align_of::<SCStreamConfiguration>()
+                    == std::mem::align_of::<*mut objc2::runtime::AnyObject>(),
+                "SCStreamConfiguration alignment must match Obj-C object pointer"
+            );
+        }
         // SAFETY: `SCStreamConfiguration` is `#[repr(transparent)]` over the
         // retained `SCStreamConfiguration *`, so this reads that pointer; it
         // stays valid while `config` is borrowed. `setColorMatrix:` takes a
@@ -1967,6 +1982,9 @@ mod macos {
         unsafe {
             let obj =
                 *(config as *const SCStreamConfiguration as *const *mut objc2::runtime::AnyObject);
+            if obj.is_null() {
+                return;
+            }
             let matrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
             let () = objc2::msg_send![obj, setColorMatrix: matrix];
         }

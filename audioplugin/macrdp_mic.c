@@ -114,6 +114,7 @@ static _Atomic UInt64 gClockSeed = 1;
 // suspended whenever idle (`!gDeviceRunning && gRing == NULL && gRetired == NULL`)
 // so coreaudiod incurs zero idle wakeups.
 static _Atomic(MacrdpMicRing*) gRing = NULL;
+static _Atomic uint32_t gActiveReaders = 0;  // live DoIOOperation readers referencing gRing
 static MacrdpMicRing* gRetired = NULL;       // feed queue only
 static uint64_t gRetiredAt = 0;              // mach_absolute_time of the retirement
 static uint64_t gRetireGraceTicks = 0;       // 500 ms in host ticks (set at Initialize)
@@ -124,7 +125,7 @@ static Boolean gFeedTimerResumed = false;    // feed queue only
 static void ensure_log(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        gLog = os_log_create("com.clintcan.macrdp.mic", "plugin");
+        gLog = os_log_create("io.github.surakth.macrdp.mic", "plugin");
     });
 }
 
@@ -173,7 +174,7 @@ static MacrdpMicRing* feed_map(void) {
         close(fd);
         return NULL;
     }
-    if ((size_t)st.st_size < sizeof(MacrdpMicRing) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    if (st.st_size < 0 || (size_t)st.st_size < sizeof(MacrdpMicRing) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
         if (!sLoggedReject) {
             os_log(gLog, "macrdp-mic: ignoring a feed with size %lld / mode %o",
                    (long long)st.st_size, (unsigned)(st.st_mode & 0777));
@@ -189,7 +190,7 @@ static MacrdpMicRing* feed_map(void) {
         return NULL;
     }
     MacrdpMicRing* ring = (MacrdpMicRing*)p;
-    uint32_t magic = atomic_load_explicit((_Atomic uint32_t*)&ring->magic, memory_order_acquire);
+    uint32_t magic = atomic_load_explicit(&ring->magic, memory_order_acquire);
     if (magic != MACRDP_MIC_MAGIC || ring->version != MACRDP_MIC_VERSION ||
         ring->sample_rate != MACRDP_MIC_SAMPLE_RATE || ring->channels != MACRDP_MIC_CHANNELS ||
         ring->ring_frames != MACRDP_MIC_RING_FRAMES || ring->session_id == 0) {
@@ -218,6 +219,7 @@ static uint64_t feed_current_session_id(void) {
     if (fstat(fd, &st) != 0 ||
         !active_console_uid(&consoleUid) ||
         st.st_uid != consoleUid ||
+        st.st_size < 0 ||
         (size_t)st.st_size < sizeof(MacrdpMicRing) ||
         (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
         close(fd);
@@ -229,7 +231,7 @@ static uint64_t feed_current_session_id(void) {
         return 0;
     }
     const MacrdpMicRing* ring = (const MacrdpMicRing*)p;
-    uint32_t magic = atomic_load_explicit((_Atomic uint32_t*)&ring->magic, memory_order_acquire);
+    uint32_t magic = atomic_load_explicit(&ring->magic, memory_order_acquire);
     uint64_t id = (magic == MACRDP_MIC_MAGIC && ring->version == MACRDP_MIC_VERSION)
         ? ring->session_id
         : 0;
@@ -254,10 +256,11 @@ static void feed_publish(MacrdpMicRing* next) {
 // Once a second on the feed queue while active/retiring, and immediately on StartIO.
 static void feed_tick(void) {
     if (gRetired != NULL) {
-        // Unmap a retired mapping only once it has been retired for 500 ms — far
-        // longer than any IO cycle that loaded the pointer before the swap. Until
-        // then, publish nothing new (there is one retirement slot).
-        if (mach_absolute_time() - gRetiredAt < gRetireGraceTicks) {
+        // Unmap a retired mapping only once both the grace period has elapsed
+        // AND no DoIOOperation callback is actively reading a loaded ring
+        // pointer (eliminating UAF even if the RT thread is preempted >500 ms).
+        if (mach_absolute_time() - gRetiredAt < gRetireGraceTicks ||
+            atomic_load_explicit(&gActiveReaders, memory_order_acquire) != 0) {
             return;
         }
         munmap((void*)gRetired, sizeof(MacrdpMicRing));
@@ -282,7 +285,7 @@ static void feed_tick(void) {
         return;
     }
     if (cur != NULL) {
-        uint32_t magic = atomic_load_explicit((_Atomic uint32_t*)&cur->magic, memory_order_acquire);
+        uint32_t magic = atomic_load_explicit(&cur->magic, memory_order_acquire);
         // Still the live session's segment: nothing to do.
         if (magic == MACRDP_MIC_MAGIC && feed_current_session_id() == cur->session_id) {
             return;
@@ -306,7 +309,7 @@ static void feed_ensure_timer_running(void) {
 }
 
 static void feed_start_timer(void) {
-    gFeedQueue = dispatch_queue_create("com.clintcan.macrdp.mic.feed", DISPATCH_QUEUE_SERIAL);
+    gFeedQueue = dispatch_queue_create("io.github.surakth.macrdp.mic.feed", DISPATCH_QUEUE_SERIAL);
     gFeedTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gFeedQueue);
     dispatch_source_set_timer(gFeedTimer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
                               NSEC_PER_SEC, NSEC_PER_SEC / 10);
@@ -985,11 +988,12 @@ static OSStatus MacRDPMic_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
     // segment's contents can't steer a read outside the mapping.
     static uint64_t sSession = 0;   // the segment sRead belongs to
     static uint64_t sRead = 0;
+    atomic_fetch_add_explicit(&gActiveReaders, 1, memory_order_acq_rel);
     MacrdpMicRing* ring = atomic_load_explicit(&gRing, memory_order_acquire);
     // Acquire-load the magic so the header the writer published before it is
     // visible; 0 means the session ended.
     uint32_t magic = (ring != NULL)
-        ? atomic_load_explicit((_Atomic uint32_t*)&ring->magic, memory_order_acquire)
+        ? atomic_load_explicit(&ring->magic, memory_order_acquire)
         : 0u;
     if (ring != NULL && magic == MACRDP_MIC_MAGIC) {
         const uint64_t cap = MACRDP_MIC_RING_FRAMES;       // power of two
@@ -1039,8 +1043,10 @@ static OSStatus MacRDPMic_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
             }
         }
         sRead = r + toRead;
+        atomic_fetch_sub_explicit(&gActiveReaders, 1, memory_order_release);
         return noErr;
     }
+    atomic_fetch_sub_explicit(&gActiveReaders, 1, memory_order_release);
 
     // No feed mapped/valid.
 #if MACRDP_MIC_FALLBACK_TONE

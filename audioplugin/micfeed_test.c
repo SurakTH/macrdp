@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     ring->channels = MACRDP_MIC_CHANNELS;
     ring->ring_frames = MACRDP_MIC_RING_FRAMES;
     ring->session_id = session_id;
-    atomic_store_explicit((_Atomic uint32_t*)&ring->magic, MACRDP_MIC_MAGIC, memory_order_release);
+    atomic_store_explicit(&ring->magic, MACRDP_MIC_MAGIC, memory_order_release);
 
     printf("micfeed_test: feeding %.0f Hz @ %.2f into %s for %.0f s\n",
            FEED_HZ, FEED_AMPL, MACRDP_MIC_SHM_NAME, seconds);
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
 
     printf("micfeed_test: done, wrote %llu frames\n", (unsigned long long)written);
     // End the feed like macrdp does: clear the magic, wipe, unlink.
-    atomic_store_explicit((_Atomic uint32_t*)&ring->magic, 0, memory_order_release);
+    atomic_store_explicit(&ring->magic, 0, memory_order_release);
     memset(ring->samples, 0, sizeof(ring->samples));
     shm_unlink(MACRDP_MIC_SHM_NAME);
     munmap(ring, sizeof(MacrdpMicRing));
