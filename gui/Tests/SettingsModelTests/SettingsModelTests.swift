@@ -957,4 +957,45 @@ final class SettingsModelTests: XCTestCase {
         // Importing does not overwrite the active draft.
         XCTAssertEqual(model.bitrateMbps, "77")
     }
+
+    func testPersonalPresetPreservesNumericKeyframeAndFlushSettings() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PersonalPresetStore(url: dir.appendingPathComponent("presets.json"))
+        let legacy = PersonalPreset(name: "Partial", settings: ["ENABLE_H264": "1", "TCP_VIDEO_BACKPRESSURE": "1"])
+        try store.save([legacy])
+
+        var initial = PerformanceProfile.h264_1080.settings
+        initial["KEYFRAME_INTERVAL"] = "3.5"
+        initial["FLUSH_FRAMES"] = "4"
+        initial["ENABLE_AAC"] = "1"
+        initial["STATS_ENDPOINT"] = "1"
+        initial["ALT_SPACE_SPOTLIGHT"] = "1"
+
+        let model = SettingsModel(controller: controller, initialConfig: initial, presetStore: store)
+        model.personalPresetName = "Tuned"
+        model.savePersonalPreset()
+        XCTAssertNil(model.presetError)
+        let savedID = try XCTUnwrap(model.personalPresetID)
+
+        // Mutate via another profile, then reload the saved preset: numeric values must round-trip intact.
+        model.applyProfile(.h264_1080)
+        XCTAssertEqual(model.draft["KEYFRAME_INTERVAL"], "2.0")
+        XCTAssertEqual(model.draft["FLUSH_FRAMES"], "2")
+        model.selectPersonalPreset(savedID)
+        model.loadPersonalPreset()
+        XCTAssertNil(model.presetError)
+        XCTAssertEqual(model.draft["KEYFRAME_INTERVAL"], "3.5")
+        XCTAssertEqual(model.draft["FLUSH_FRAMES"], "4")
+
+        // Loading a partial legacy preset without KEYFRAME_INTERVAL / FLUSH_FRAMES resets them
+        // to "" (server default) while preserving independent non-video boolean switches.
+        model.selectPersonalPreset(legacy.id)
+        model.loadPersonalPreset()
+        XCTAssertEqual(model.draft["KEYFRAME_INTERVAL"], "")
+        XCTAssertEqual(model.draft["FLUSH_FRAMES"], "")
+        XCTAssertTrue(model.bool("ENABLE_AAC"))
+        XCTAssertTrue(model.bool("STATS_ENDPOINT"))
+        XCTAssertTrue(model.bool("ALT_SPACE_SPOTLIGHT"))
+    }
 }

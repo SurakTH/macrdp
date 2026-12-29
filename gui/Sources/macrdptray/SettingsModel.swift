@@ -887,12 +887,15 @@ final class SettingsModel: ObservableObject {
 
     // MARK: - Performance profiles
 
+    // Boolean ("0"/"1") toggles only: savePersonalPreset() serializes each key
+    // via `bool(key) ? "1" : "0"`, and loadPersonalPreset() preserves the draft
+    // value when an older/partial preset omits the key.
     private static let presetSwitches = [
         "CAPTURE_NV12", "REVERSE_SCROLL", "ALT_Q_QUIT", "ALT_BACKTICK_SWITCH",
         "ALT_SPACE_SPOTLIGHT", "ENABLE_LOSSY_AUDIO", "AUDIO_CORE_TAP",
         "ENABLE_AAC", "MAP_CTRL_TO_CMD", "ALT_TAB_SWITCH", "UNMINIMIZE",
         "BLANK_RECOVERY", "STATS_ENDPOINT", "ENABLE_UDP_MULTITRANSPORT",
-        "UDP_MIGRATE_EGFX", "KEYFRAME_INTERVAL", "FLUSH_FRAMES",
+        "UDP_MIGRATE_EGFX",
     ]
 
     func applyProfile(_ profile: PerformanceProfile) {
