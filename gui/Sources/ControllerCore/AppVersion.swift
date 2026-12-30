@@ -176,7 +176,7 @@ public struct LatestReleaseInfo: Equatable, Sendable {
 
     public static let defaultReleasePageURL = URL(string: "https://github.com/SurakTH/macrdp/releases/latest")!
     public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/SurakTH/macrdp/releases/latest")!
-    public static let homebrewUpgradeCommand = "brew upgrade --cask s-macrdp"
+    public static let homebrewUpgradeCommand = "brew update && brew upgrade --cask s-macrdp"
 
     public init(tagName: String, version: String, releaseURL: URL) {
         self.tagName = tagName

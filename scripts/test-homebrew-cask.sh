@@ -23,6 +23,7 @@ for expected in \
     'version "0.10.9.5"' \
     "sha256 \"$SAMPLE_SHA\"" \
     'url "https://github.com/SurakTH/macrdp/releases/download/v0.10.9.5/s-macrdp-v0.10.9.5-aarch64-apple-darwin.dmg"' \
+    'depends_on macos: :sonoma' \
     'app "S MacRDP.app"' \
     'app "S MacRDP Controller.app"' \
     'uninstall launchctl: "io.github.surakth.macrdp"' \
@@ -35,6 +36,11 @@ done
 
 if grep -Fq -- '--no-quarantine' "$CASK"; then
     echo "test-homebrew-cask: Cask must not recommend --no-quarantine" >&2
+    exit 1
+fi
+
+if grep -Fq 'depends_on macos: ">=' "$CASK"; then
+    echo "test-homebrew-cask: Cask must not use deprecated string comparison format for depends_on macos:" >&2
     exit 1
 fi
 

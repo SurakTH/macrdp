@@ -159,7 +159,7 @@ brew install --cask s-macrdp
 To upgrade later:
 
 ```bash
-brew upgrade --cask s-macrdp
+brew update && brew upgrade --cask s-macrdp
 ```
 
 Community CI builds are ad-hoc signed rather than Apple-notarized. On first launch, if macOS Gatekeeper asks to confirm opening the apps, right-click `S MacRDP.app` and `S MacRDP Controller.app` in `/Applications` and choose **Open** (or allow them in **System Settings → Privacy & Security → Open Anyway**).

@@ -71,7 +71,7 @@ cask "s-macrdp" do
   homepage "https://github.com/SurakTH/macrdp"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "S MacRDP.app"
   app "S MacRDP Controller.app"
